@@ -14,6 +14,7 @@ texts moved to ``info.py``.
 """
 from __future__ import annotations
 
+import re
 import time
 
 from telethon import TelegramClient, events
@@ -26,11 +27,14 @@ from Userbot.helpers.utils import (
     batch_delete,
     classify_message,
     flood_seconds,
+    get_file_extension,
 )
 from Userbot.modules._infra.base import Module
 from Userbot.modules.packages.clearer.filters import (
     TYPE_FILTERS,
     VALID_ARGS,
+    FILE_FORMAT_PATTERN,
+    FileFormatFilter,
 )
 
 
@@ -75,13 +79,15 @@ class Clearer(Module):
         # ── STRICT VALIDATION ─────────────────────────────────────────────
         # If any argument is invalid, silently ignore the command.
         # This prevents false positives like `clear fvjnfvo`.
+        # Also accepts file format filters: file[zip,pdf] or file(zip,pdf)
         for arg in args:
-            if arg not in VALID_ARGS:
+            if not self._is_valid_arg(arg):
                 return
 
-        # Determine filter scope
+        # Determine filter scope and file format filter
         scope: str = "all"  # all | self | bot
         type_args: list[str] = []
+        file_format_filter: FileFormatFilter | None = None
 
         for arg in args:
             if arg in TYPE_FILTERS:
@@ -90,6 +96,10 @@ class Clearer(Module):
                 scope = "self"
             elif arg == "bot":
                 scope = "bot"
+            elif self._is_file_format_arg(arg):
+                file_format_filter = self._parse_file_format_arg(arg)
+                # The base "file" type must be included for the format filter to apply
+                type_args.append("file")
 
         # BUG FIX (v3.0.1): a combined command like `clear txt link pic` must
         # process all three types. The previous version tracked "the active
@@ -122,7 +132,7 @@ class Clearer(Module):
 
         self._active_clears.add(event.chat_id)
         try:
-            await self._run_clear(client, event, target_types, scope)
+            await self._run_clear(client, event, target_types, scope, file_format_filter)
         except FLOOD_ERRORS as exc:
             # v3.0.11: previously _run_clear swallowed this internally and
             # reported partial scan results as if they were complete. Now
@@ -146,6 +156,7 @@ class Clearer(Module):
         event,
         target_types: set[str],
         scope: str,
+        file_format_filter: FileFormatFilter | None = None,
     ) -> None:
         """Scan chat history and delete messages matching the filter.
 
@@ -255,6 +266,22 @@ class Clearer(Module):
                 msg_type = classify_message(msg)
                 if msg_type not in target_types:
                     continue
+
+                # File format filter (v3.2.14): apply extension-based filtering for "file" type
+                if msg_type == "file" and file_format_filter is not None:
+                    ext = get_file_extension(msg.media)
+                    if ext is None:
+                        # No extension: keep in exclude mode, skip in include mode
+                        if file_format_filter.mode == "include":
+                            continue
+                    else:
+                        ext_lower = ext.lstrip(".").lower()
+                        if file_format_filter.mode == "include":
+                            if ext_lower not in file_format_filter.extensions:
+                                continue
+                        else:  # exclude mode
+                            if ext_lower in file_format_filter.extensions:
+                                continue
 
                 to_delete.append(msg.id)
                 matched_by_type[msg_type] = matched_by_type.get(msg_type, 0) + 1
@@ -455,6 +482,50 @@ class Clearer(Module):
         except Exception:
             self._bot_peer_cache[sender_id] = False
             return False
+
+    @staticmethod
+    def _is_valid_arg(arg: str) -> bool:
+        """Check if a command argument is valid.
+
+        Accepts standard VALID_ARGS plus file format patterns: file[...] and file(...)
+        """
+        if arg in VALID_ARGS:
+            return True
+        # File format filters: file[zip,pdf] or file(zip,pdf)
+        return bool(re.match(FILE_FORMAT_PATTERN, arg))
+
+    @staticmethod
+    def _is_file_format_arg(arg: str) -> bool:
+        """Check if argument is a file format filter (file[...] or file(...))."""
+        return bool(re.match(FILE_FORMAT_PATTERN, arg))
+
+    @staticmethod
+    def _parse_file_format_arg(arg: str) -> FileFormatFilter:
+        """
+        Parse file format filter argument.
+
+        Args:
+            arg: String like "file[zip,pdf]" (include) or "file(zip,pdf)" (exclude)
+
+        Returns:
+            FileFormatFilter with mode and extensions
+        """
+        # Determine mode: [ = include, ( = exclude
+        if arg.startswith("file["):
+            mode = "include"
+            content = arg[5:-1]  # Remove "file[" and "]"
+        else:  # file(
+            mode = "exclude"
+            content = arg[5:-1]  # Remove "file(" and ")"
+
+        # Parse extensions: split by comma, normalize
+        extensions = set()
+        for ext in content.split(","):
+            ext = ext.strip().lower().lstrip(".")
+            if ext:  # Skip empty
+                extensions.add(ext)
+
+        return FileFormatFilter(mode=mode, extensions=frozenset(extensions))
 
     @staticmethod
     def _format_type_label(target_types: set[str]) -> str:

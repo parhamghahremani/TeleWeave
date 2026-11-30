@@ -17,6 +17,8 @@ cannot drift from the filter table again.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 from Userbot.helpers.utils import MEDIA_TYPES, MESSAGE_TYPES
 
 # ── Type filters ─────────────────────────────────────────────────────────────
@@ -65,3 +67,22 @@ VALID_ARGS: frozenset[str] = frozenset(
         "self", "bot",
     }
 )
+
+
+# ── File format filters ────────────────────────────────────────────────────────
+
+#: Regex pattern to match file format filter arguments: file[...] or file(...)
+FILE_FORMAT_PATTERN: str = r"^file[\(\[].+[\)\]]$"
+
+
+@dataclass(frozen=True, slots=True)
+class FileFormatFilter:
+    """
+    Filter for file-type messages based on file extension.
+
+    Attributes:
+        mode: "include" (square brackets) or "exclude" (parentheses)
+        extensions: Frozen set of lowercase extensions without dot (e.g., {"zip", "pdf"})
+    """
+    mode: str          # "include" | "exclude"
+    extensions: frozenset[str]

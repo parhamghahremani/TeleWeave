@@ -47,7 +47,14 @@ _version_file = Path(__file__).parent.parent / "VERSION"
 # v3.2.7: same four hand-maintained copies bumped together again. This version
 # stays pinned at 3.2.7 until the whole CF-proxy plan is implemented and
 # verified (per the owner's instruction) — every fix lands inside it.
-_FALLBACK_VERSION = "3.2.13"
+# v3.2.8: bumped to 3.2.8 (installer + CI fixes)
+# v3.2.9: bumped to 3.2.9 (legacy migration tests)
+# v3.2.10: bumped to 3.2.10 (installer fixes)
+# v3.2.11: bumped to 3.2.11 (CI workflow fixes)
+# v3.2.12: bumped to 3.2.12 (migration finalization)
+# v3.2.13: bumped to 3.2.13 (TeleWeave migration complete)
+# v3.2.14: bumped to 3.2.14 (file format filters for clearer module)
+_FALLBACK_VERSION = "3.2.14"
 
 try:
     __version__ = _version_file.read_text(encoding="utf-8").strip() or _FALLBACK_VERSION

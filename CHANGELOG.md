@@ -5,6 +5,36 @@ Format follows [Semantic Versioning](https://semver.org): **MAJOR.MINOR.PATCH**
 
 ---
 
+## [3.2.14] — 2026-12-01
+
+**Source:** AI + project owner — File format filtering for `clearer` module.
+
+### ✨ Added — File Format Filtering for `clear file`
+
+New syntax to filter `file` type by extension:
+
+- **Include mode** (square brackets): `clear file[zip]`, `clear file[zip,pdf]`
+  - Only messages with matching extensions are deleted
+- **Exclude mode** (parentheses): `clear file(zip)`, `clear file(zip,pdf)`
+  - All file-type messages EXCEPT matching extensions are deleted
+
+**Behavior details:**
+- Case-insensitive: `[ZIP]` = `[zip]` = `[.zip]`
+- Whitespace tolerant: `[ zip , pdf ]` works
+- Files without extension: kept in include mode, deleted in exclude mode
+- Combines with other types and scopes: `clear file[zip] txt self`
+- Backward compatible: `clear file` (no args) still deletes all files
+
+### 📝 Updated
+- `clearer` module help texts (`help_text`, `help_extra`) with new syntax examples
+
+### 🔧 Technical
+- Added `FileFormatFilter` dataclass in `filters.py`
+- Extended command parser in `handlers.py` with two-phase validation
+- Applied extension check in scan loop using existing `get_file_extension()`
+
+---
+
 ## [3.2.13] — 2026-11-27
 
 **Source:** AI + project owner — Complete architecture migration from `userbot_own` to `TeleWeave/Userbot` v3.2.13. Package rename, distribution name, CLI command, and all documentation updated.
