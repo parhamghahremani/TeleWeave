@@ -69,6 +69,7 @@ from Userbot.modules.packages.join_left.const import (
     _EDIT_THROTTLE,
     _FLOOD_PAD,
     _INVITE_CACHE_TTL,
+    _INVITE_CACHE_SHORT_TTL,
     _JITTER_FACTOR,
     _LEFT_INTER_DELAY,
     _LEFT_MAX_FW_RETRIES,
@@ -76,6 +77,7 @@ from Userbot.modules.packages.join_left.const import (
     _MAX_FLOODWAIT_RETRIES,
     _PENDING_MAX_SWEEPS,
     _SMART_DELAYS,
+    _SWEEP_ROUND_DELAY,
     _SWEEP_ROUND_DELAY,
     _SWEEP_ROUNDS,
     _SWEEP_TIME_BUDGET,
@@ -138,6 +140,9 @@ class JoinLeft(Module):
         super().__init__(context)
         self._settings_file = self.cfg.settings_dir / "join_left.json"
         self._settings_lock = asyncio.Lock()
+        # v3.2.15 (Phase 3): Lock for folder operations to prevent race between
+        # auto-leave loop and manual folder reset command
+        self._folder_lock = asyncio.Lock()
         self._settings: dict = {
             "delay": 0.0,
             "join_mode": "safe",
@@ -233,11 +238,17 @@ class JoinLeft(Module):
             h for h, v in self._invite_cache.items()
             if (now_ts - v.get("ts", 0)) > _INVITE_CACHE_TTL
         ]
-        if expired:
+        # Also prune short-lived bad entries
+        bad_expired = [
+            h for h, v in self._invite_cache.items()
+            if v.get("status") == "bad" and (now_ts - v.get("ts", 0)) > _INVITE_CACHE_SHORT_TTL
+        ]
+        all_expired = expired + bad_expired
+        if all_expired:
             async with self._invite_cache_lock:
-                for h in expired:
+                for h in all_expired:
                     self._invite_cache.pop(h, None)
-            self._log_debug("[Account%d] Pruned %d expired invite cache entries.", self.cfg.index, len(expired))
+            self._log_debug("[Account%d] Pruned %d expired invite cache entries (%d valid, %d bad).", self.cfg.index, len(all_expired), len(expired), len(bad_expired))
 
     # ── Folder sync helper ────────────────────────────────────────────────────
 
@@ -318,13 +329,20 @@ class JoinLeft(Module):
         cached = self._invite_cache.get(invite_hash)
         if cached is not None:
             cached_ts = cached.get("ts", 0)
-            if (time.time() - cached_ts) < _INVITE_CACHE_TTL:
+            status = cached.get("status", "valid")
+            # Use short TTL for known bad entries, regular TTL for valid entries
+            ttl = _INVITE_CACHE_SHORT_TTL if status == "bad" else _INVITE_CACHE_TTL
+            if (time.time() - cached_ts) < ttl:
                 result = cached.get("username")
                 self._log_debug(
-                    "[Account%d] Invite cache HIT for hash %.8s...: username=%s",
-                    self.cfg.index, invite_hash, result,
+                    "[Account%d] Invite cache HIT for hash %.8s...: username=%s (status=%s)",
+                    self.cfg.index, invite_hash, result, status,
                 )
                 return result
+            elif status == "bad":
+                # Bad entry expired - remove it so it can be re-validated
+                async with self._invite_cache_lock:
+                    self._invite_cache.pop(invite_hash, None)
 
         self._log_debug(
             "[Account%d] Invite cache MISS for hash %.8s..., calling CheckChatInviteRequest",
@@ -335,12 +353,12 @@ class JoinLeft(Module):
             result = await client(CheckChatInviteRequest(invite_hash))
         except errors.InviteHashInvalidError:
             async with self._invite_cache_lock:
-                self._invite_cache[invite_hash] = {"username": None, "ts": time.time()}
+                self._invite_cache[invite_hash] = {"username": None, "ts": time.time(), "status": "bad"}
             return None
         except errors.UserAlreadyParticipantError:
             # Req 5 fix: cache as None (private/already-member), avoid double-request
             async with self._invite_cache_lock:
-                self._invite_cache[invite_hash] = {"username": None, "ts": time.time()}
+                self._invite_cache[invite_hash] = {"username": None, "ts": time.time(), "status": "valid"}
             # Signal caller that this is an "already member" case by re-raising
             raise
         except Exception as exc:
@@ -367,7 +385,7 @@ class JoinLeft(Module):
         )
 
         async with self._invite_cache_lock:
-            self._invite_cache[invite_hash] = {"username": username, "ts": time.time()}
+            self._invite_cache[invite_hash] = {"username": username, "ts": time.time(), "status": "valid"}
         asyncio.create_task(self._save_invite_cache())
 
         return username
@@ -597,9 +615,16 @@ class JoinLeft(Module):
             cached_username = None
             if cached is not None:
                 cached_ts = cached.get("ts", 0)
-                if (time.time() - cached_ts) < _INVITE_CACHE_TTL:
+                status = cached.get("status", "valid")
+                # Use short TTL for known bad entries, regular TTL for valid entries
+                ttl = _INVITE_CACHE_SHORT_TTL if status == "bad" else _INVITE_CACHE_TTL
+                if (time.time() - cached_ts) < ttl:
                     cached_username = cached.get("username")
                     # Don't skip validation! Links can expire between cache writes.
+                elif status == "bad":
+                    # Bad entry expired - remove it so it can be re-validated
+                    async with self._invite_cache_lock:
+                        self._invite_cache.pop(invite_hash, None)
 
             # Call CheckChatInviteRequest to validate
             #
@@ -621,7 +646,7 @@ class JoinLeft(Module):
             except (errors.InviteHashInvalidError, errors.InviteHashExpiredError):
                 invalid.append((identifier, "لینک منقضی یا نامعتبر است"))
                 async with self._invite_cache_lock:
-                    self._invite_cache[invite_hash] = {"username": None, "ts": time.time()}
+                    self._invite_cache[invite_hash] = {"username": None, "ts": time.time(), "status": "bad"}
                 cache_updated = True
                 continue
             except errors.UserAlreadyParticipantError:
@@ -658,7 +683,7 @@ class JoinLeft(Module):
                         username = getattr(obj, "username", None) or None
                         break
                 async with self._invite_cache_lock:
-                    self._invite_cache[invite_hash] = {"username": username, "ts": time.time()}
+                    self._invite_cache[invite_hash] = {"username": username, "ts": time.time(), "status": "valid"}
                 cache_updated = True
                 remaining.append((entity_type, identifier))
 
@@ -866,7 +891,9 @@ class JoinLeft(Module):
                     await self._reconcile_folders(
                         client, reason="startup" if first_cycle else "periodic"
                     )
-                    await self._check_auto_leave(client)
+                    # Use folder lock to prevent race with manual folder reset
+                    async with self._folder_lock:
+                        await self._check_auto_leave(client)
                 first_cycle = False
                 await asyncio.sleep(_AUTO_LEAVE_INTERVAL)
         except asyncio.CancelledError:
@@ -1033,54 +1060,57 @@ class JoinLeft(Module):
         - If none exist: creates base 'joined' folder.
         - If any exist: leaves all chats from all joined* folders, deletes
           joined2/joined3/…, and recreates only the base 'joined' folder.
+        v3.2.15 (Phase 3): Uses folder lock to prevent race with auto-leave loop.
         """
         client = event.client
         if not await self._is_saved_messages(event):
             return
 
-        await self._safe_edit(event, "🔄 در حال بررسی فولدرهای joined...")
-        folders    = await _get_folders(client, self._folder_cache)
-        all_joined = _find_all_joined_folders(folders)
+        # Acquire folder lock to prevent race with auto-leave loop
+        async with self._folder_lock:
+            await self._safe_edit(event, "🔄 در حال بررسی فولدرهای joined...")
+            folders    = await _get_folders(client, self._folder_cache)
+            all_joined = _find_all_joined_folders(folders)
 
-        if not all_joined:
-            await _create_joined_folder(client, self.cfg.index, self._folder_cache, number=1)
-            await self._safe_edit_with_auto_delete(
-                event,
-                "✅ فولدر **'joined'** ساخته شد.\n📌 Saved Messages پین شد."
-            )
-            self._log_debug("[Account%d] Created 'joined' folder", self.cfg.index)
-        else:
-            folder_names = "، ".join(f"'{_folder_title(f)}'" for f in all_joined)
-            await self._safe_edit(
-                event,
-                f"🔄 در حال ترک تمام چت‌های {folder_names} و ریست...",
-            )
-            left, failed = await _leave_and_reset_joined_folder(
-                client, self.cfg.index, self._folder_cache
-            )
-            # Clear tracking for all chats we just left
-            async with self._settings_lock:
-                self._settings["joined_chats"] = {}
-                await self._save_settings()
-            self._pending_actions.clear()  # v3.2.0: every tracked chat was just left
-
-            extra_folders_note = ""
-            if len(all_joined) > 1:
-                extra_folders_note = (
-                    f"\n🗑 `{len(all_joined) - 1}` فولدر اضافی "
-                    f"({', '.join(_folder_title(f) for f in all_joined[1:])}) حذف شد."
+            if not all_joined:
+                await _create_joined_folder(client, self.cfg.index, self._folder_cache, number=1)
+                await self._safe_edit_with_auto_delete(
+                    event,
+                    "✅ فولدر **'joined'** ساخته شد.\n📌 Saved Messages پین شد."
                 )
+                self._log_debug("[Account%d] Created 'joined' folder", self.cfg.index)
+            else:
+                folder_names = "، ".join(f"'{_folder_title(f)}'" for f in all_joined)
+                await self._safe_edit(
+                    event,
+                    f"🔄 در حال ترک تمام چت‌های {folder_names} و ریست...",
+                )
+                left, failed = await _leave_and_reset_joined_folder(
+                    client, self.cfg.index, self._folder_cache
+                )
+                # Clear tracking for all chats we just left
+                async with self._settings_lock:
+                    self._settings["joined_chats"] = {}
+                    await self._save_settings()
+                self._pending_actions.clear()  # v3.2.0: every tracked chat was just left
 
-            msg = f"✅ فولدرهای joined ریست شد.\n• ترک شده: {left} چت\n"
-            if failed:
-                msg += f"• ناموفق: {failed} چت\n"
-            msg += extra_folders_note
-            msg += "\n📌 Saved Messages پین شد."
-            await self._safe_edit_with_auto_delete(event, msg)
-            self._log_debug(
-                "[Account%d] Reset all joined* folders (count=%d, left=%d, failed=%d)",
-                self.cfg.index, len(all_joined), left, failed,
-            )
+                extra_folders_note = ""
+                if len(all_joined) > 1:
+                    extra_folders_note = (
+                        f"\n🗑 `{len(all_joined) - 1}` فولدر اضافی "
+                        f"({', '.join(_folder_title(f) for f in all_joined[1:])}) حذف شد."
+                    )
+
+                msg = f"✅ فولدرهای joined ریست شد.\n• ترک شده: {left} چت\n"
+                if failed:
+                    msg += f"• ناموفق: {failed} چت\n"
+                msg += extra_folders_note
+                msg += "\n📌 Saved Messages پین شد."
+                await self._safe_edit_with_auto_delete(event, msg)
+                self._log_debug(
+                    "[Account%d] Reset all joined* folders (count=%d, left=%d, failed=%d)",
+                    self.cfg.index, len(all_joined), left, failed,
+                )
 
     async def _handle_list(self, event) -> None:
         """
@@ -1629,6 +1659,7 @@ class JoinLeft(Module):
                                         self._invite_cache[invite_hash] = {
                                             "username": uname or None,
                                             "ts": time.time(),
+                                            "status": "valid",
                                         }
                                     asyncio.create_task(self._save_invite_cache())
 
@@ -2060,11 +2091,13 @@ class JoinLeft(Module):
 
         # I1 + v3.2.0: remove from ALL joined* folders (+ scoped legacy sweep) through the
         # shared cleanup. It never raises and reports failures instead of hiding them.
+        # v3.2.15 (Phase 3): Use folder lock to prevent race with auto-leave loop
         folder_note = ""
         if left_entities:
-            removed, _swept, failed = await _remove_left_from_folders(
-                client, left_entities, self.cfg.index, self._folder_cache
-            )
+            async with self._folder_lock:
+                removed, _swept, failed = await _remove_left_from_folders(
+                    client, left_entities, self.cfg.index, self._folder_cache
+                )
             if removed:
                 folder_note += f"\n📁 `{removed}` چت از فولدرهای joined حذف شد."
             if failed:

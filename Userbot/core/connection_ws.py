@@ -53,7 +53,6 @@ import asyncio
 import base64
 import hashlib
 import os
-import re
 import ssl
 import struct
 
@@ -62,6 +61,7 @@ from telethon.network.connection.tcpabridged import AbridgedPacketCodec
 from telethon.network.connection.tcpobfuscated import ObfuscatedIO
 
 from Userbot.config.models import ConnectionSettings
+from Userbot.core.domain_normalizer import normalize_worker_domain
 
 # Telegram's official web endpoints: DC id → hostname prefix
 # ("-1" raises the per-hostname simultaneous-connection limit and
@@ -76,42 +76,29 @@ _DC_NAMES = {
 _WS_PORT = 443
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
-# Worker domain normalization: accept "domain", "domain/", "https://domain",
-# "https://domain/", and strip to bare hostname.
-_WORKER_DOMAIN_RE = re.compile(
-    r"^\s*(?:https?://)?([a-z0-9.-]+?\.[a-z]{2,})\s*/?\s*$", re.IGNORECASE
-)
-
-
-def _normalize_worker_domain(domain: str) -> str:
-    """
-    Normalize a worker domain to bare hostname.
-    - Strips http:// or https:// prefix
-    - Strips trailing slash
-    - Returns lowercase bare hostname
-    """
-    m = _WORKER_DOMAIN_RE.match(domain)
-    return m.group(1).lower() if m else domain.lower().rstrip("/")
-
 
 def dc_ws_host(dc_id: int) -> str:
     """Map a Telegram DC id to its official WebSocket endpoint host."""
     return f"{_DC_NAMES.get(dc_id, 'venus')}-1.web.telegram.org"
 
 
-def ws_probe_target(conn: ConnectionSettings) -> tuple[str, int]:
+def ws_probe_target(conn: ConnectionSettings, dc_id: int = 2) -> tuple[str, int]:
     """
     What the reconnector's cheap probes should dial in cf mode: the
     host the client will actually connect to — the personal Worker
     when one is configured (its edge is what must be reachable),
-    otherwise Telegram's own web endpoint.
+    otherwise Telegram's own web endpoint for the user's DC.
 
-    v3.2.10: Normalizes worker domain to handle trailing slashes and http:// prefixes.
+    v3.2.15 (Phase 3): Uses dynamic DC ID instead of hardcoded DC 2.
+
+    Args:
+        conn: ConnectionSettings
+        dc_id: The user's Telegram DC ID (1-5). Defaults to 2 if not available.
     """
     if conn.cf_worker_domain:
-        normalized = _normalize_worker_domain(conn.cf_worker_domain)
+        normalized = normalize_worker_domain(conn.cf_worker_domain)
         return (normalized, _WS_PORT)
-    return (dc_ws_host(2), _WS_PORT)
+    return (dc_ws_host(dc_id), _WS_PORT)
 
 
 def _xor_mask(data: bytes, key: bytes) -> bytes:
@@ -132,13 +119,18 @@ def _xor_mask(data: bytes, key: bytes) -> bytes:
 # Can be overridden via environment variable for tuning
 import os as _os
 
-def _get_keepalive_interval() -> float:
-    """Get ping interval from env (default 15s). Set to 0 to disable."""
+# v3.2.15: CF mode needs shorter keepalive due to Cloudflare edge idle timeouts
+# Default: 15s for direct/socks5, 10s for CF mode (matching CF healthy interval)
+def _get_keepalive_interval(is_cf: bool = False) -> float:
+    """Get ping interval from env. CF mode defaults to 10s, others 15s. Set to 0 to disable."""
     try:
-        val = float(_os.environ.get("WS_KEEPALIVE_INTERVAL", "15"))
+        if is_cf:
+            val = float(_os.environ.get("WS_KEEPALIVE_INTERVAL_CF", "10"))
+        else:
+            val = float(_os.environ.get("WS_KEEPALIVE_INTERVAL", "15"))
         return max(0, val)
     except ValueError:
-        return 15.0
+        return 10.0 if is_cf else 15.0
 
 
 class WsStream:
@@ -160,9 +152,10 @@ class WsStream:
     v3.2.9: Adds outgoing ping/keepalive to prevent idle timeouts on
     Cloudflare edge / Telegram WebSocket endpoints. Configurable via
     WS_KEEPALIVE_INTERVAL environment variable (default 15s, 0 = disable).
+    v3.2.15: CF mode uses shorter 10s default keepalive (WS_KEEPALIVE_INTERVAL_CF).
     """
 
-    def __init__(self, host: str, path: str, log=None):
+    def __init__(self, host: str, path: str, log=None, is_cf: bool = False):
         self._host = host
         self._path = path
         self._log = log
@@ -172,7 +165,7 @@ class WsStream:
         self._eof = False
         # v3.2.9: keepalive task
         self._keepalive_task: asyncio.Task | None = None
-        self._keepalive_interval = _get_keepalive_interval()
+        self._keepalive_interval = _get_keepalive_interval(is_cf=is_cf)
 
     # ── connect / handshake ─────────────────────────────────────
 
@@ -425,7 +418,7 @@ class _ConnectionWsBase(ObfuscatedConnection):
         # crypto) and is deliberately ignored — the wss channel
         # always encrypts.
         host, path = self.ws_endpoint()
-        ws = WsStream(host, path, log=self._log)
+        ws = WsStream(host, path, log=self._log, is_cf=True)
         await ws.connect(timeout=timeout, local_addr=self._local_addr)
         self._reader = ws  # one object serves both roles: it has
         self._writer = ws  # readexactly/write/drain/close/wait_closed
@@ -445,6 +438,17 @@ class ConnectionWsDirect(_ConnectionWsBase):
 
     def ws_endpoint(self) -> tuple[str, str]:
         return (dc_ws_host(self._dc_id), "/apiws")
+
+    async def _connect(self, timeout=None, ssl=None):
+        # Direct WebSocket to Telegram's endpoints - not a CF Worker
+        host, path = self.ws_endpoint()
+        ws = WsStream(host, path, log=self._log, is_cf=False)
+        await ws.connect(timeout=timeout, local_addr=self._local_addr)
+        self._reader = ws
+        self._writer = ws
+        self._codec = self.packet_codec(self)
+        self._init_conn()
+        await self._writer.drain()
 
 
 class ConnectionWsViaWorker(_ConnectionWsBase):
@@ -473,7 +477,7 @@ def make_ws_connection_class(conn: ConnectionSettings) -> type:
     v3.2.10: Normalizes worker domain to handle trailing slashes and http:// prefixes.
     """
     if conn.cf_worker_domain:
-        normalized = _normalize_worker_domain(conn.cf_worker_domain)
+        normalized = normalize_worker_domain(conn.cf_worker_domain)
         return type(
             "ConnectionWsViaWorker",
             (ConnectionWsViaWorker,),

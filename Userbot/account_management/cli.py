@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 """
 Userbot/account_management/cli.py  (was add_account.py at the repo root)
-════════════════════════════════════════════════════════════════
+================================================================================
 Interactive account manager for the Multi-Account Userbot.
 
 Menu options:
-  1) Add new account         — two ways to add: full login, or import
+  1) Add new account         - two ways to add: full login, or import
                                 an existing string session (no login)
-  2) Re-login account        — recreate session (backup taken first)
-  3) Edit account details    — modify api_id / api_hash / phone / label
-  4) Remove account          — delete account folder entirely
-  5) List accounts           — show all accounts with status
-  6) Verify session          — check if the account's session is valid
+  2) Re-login account        - recreate session (backup taken first)
+  3) Edit account details    - modify api_id / api_hash / phone / label / 2FA password
+  4) Remove account          - delete account folder entirely
+  5) List accounts           - show all accounts with status
+  6) Verify session          - check if the account's session is valid
   7) Exit
 
 Account schema (account.json):
@@ -19,25 +19,19 @@ Account schema (account.json):
       "api_id":         12345678,
       "api_hash":       "abcdef...",
       "phone":          "+989123456789",
-      "label":          "اکانت شخصی",   ← optional nickname
-      "session_string": "1BVtsO..."     ← optional, Telethon StringSession
+      "label":          "Personal Account",   <- optional nickname
   }
 
-  "session_string" is optional and additive: when present, the account
-  connects via telethon.sessions.StringSession instead of the on-disk
-  session.session file. When absent, behavior is 100% unchanged from
-  before — the account uses the file-based session exactly as it always
-  has. An account can have a file session, a string session, or both;
-  the string session (if present) always takes priority when building
-  the client (see core/telegram_client.py).
+  NOTE (v3.2.15+): session_string is NO LONGER stored in account.json.
+  Sessions are stored in sessions.json (accounts/N/sessions.json) as the
+  single source of truth. This includes the active session, standby session,
+  rotation metadata, and encrypted 2FA data.
 
-  On every successful login (new account or re-login), the string
-  session equivalent of the freshly-created file session is
-  automatically derived and saved into account.json too — no extra
-  step required. This does NOT create a new Telegram login/auth key by
-  itself; it only serializes the auth key that the login step already
-  created. Its purpose is purely so that account.json alone (independent
-  of the .session file on disk) is always enough to recover access if
+  On every successful login (new account or re-login), the string session
+  equivalent of the freshly-created file session is automatically derived
+  and saved into sessions.json (active session). This does NOT create a
+  new Telegram login/auth key by itself; it only serializes the auth key
+  that the login step already created.
   the .session file is ever lost/corrupted, without repeating phone +
   code + 2FA.
 
@@ -53,11 +47,11 @@ Migration notes:
   literal (a second, independent copy of the same number duplicated in
   the old core/client.py and userbot/__init__.py). It now imports the
   single canonical userbot.__version__ instead.
-- Everything else — every prompt, validation rule, retry count, and menu
-  flow — is unchanged, except where noted in the v3.1.3 section of
+- Everything else -- every prompt, validation rule, retry count, and menu
+  flow -- is unchanged, except where noted in the v3.1.3 section of
   CHANGELOG.md (string session support, richer session-status reporting,
   and the empty-account-folder cleanup fix).
-════════════════════════════════════════════════════════════════
+================================================================================
 """
 from __future__ import annotations
 
@@ -72,16 +66,16 @@ from pathlib import Path
 
 from Userbot import __version__
 
-# ── Enable ANSI colors on Windows 10+ ─────────────────────────────────────────
+# -- Enable ANSI colors on Windows 10+ ------------------------------------------
 if sys.platform == "win32":
     os.system("")
 
 
-# ── Paths ─────────────────────────────────────────────────────────────────────
+# -- Paths ---------------------------------------------------------------------
 BASE_DIR = Path(__file__).resolve().parent.parent  # → userbot/
 ACCOUNTS_DIR = BASE_DIR / "accounts"
 
-# ── Validation Constants ──────────────────────────────────────────────────────
+# -- Validation Constants ------------------------------------------------------
 _PHONE_E164_RE = re.compile(r"^\+[1-9]\d{6,14}$")
 _API_HASH_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 _API_ID_MIN = 1000
@@ -103,7 +97,7 @@ _GET_ME_TIMEOUT = 10.0
 _MAX_RETRIES = 5
 
 
-# ── Terminal Colors ───────────────────────────────────────────────────────────
+# -- Terminal Colors -----------------------------------------------------------
 class C:
     RESET = "\033[0m"
     BOLD = "\033[1m"
@@ -118,22 +112,22 @@ class C:
 
 
 def _ok(msg: str) -> None:
-    print(f"{C.GREEN}  ✔  {msg}{C.RESET}")
+    print(f"{C.GREEN}  [OK]  {msg}{C.RESET}")
 
 
 def _err(msg: str) -> None:
-    print(f"{C.RED}  ✘  {msg}{C.RESET}")
+    print(f"{C.RED}  [ERR]  {msg}{C.RESET}")
 
 
 def _info(msg: str) -> None:
-    print(f"{C.CYAN}  ›  {msg}{C.RESET}")
+    print(f"{C.CYAN}  >>  {msg}{C.RESET}")
 
 
 def _warn(msg: str) -> None:
-    print(f"{C.YELLOW}  ⚠  {msg}{C.RESET}")
+    print(f"{C.YELLOW}  [!] {msg}{C.RESET}")
 
 
-def _sep(char: str = "─", width: int = 70) -> None:
+def _sep(char: str = "-", width: int = 70) -> None:
     print(f"{C.DIM}{char * width}{C.RESET}")
 
 
@@ -153,7 +147,7 @@ def _ask(prompt: str, default: str = "", secret: bool = False) -> str:
         raise
 
 
-# ── Single-keypress input (run.bat-style, like settings_menu/cli.py) ────────────
+# -- Single-keypress input (run.bat-style, like settings_menu/cli.py) ------------
 
 def _read_key() -> str:
     """
@@ -228,7 +222,7 @@ def _confirm(prompt: str, default: bool = False) -> bool:
         return False
 
 
-# ── Validation Helpers ────────────────────────────────────────────────────────
+# -- Validation Helpers --------------------------------------------------------
 
 def _validate_api_id(raw: str) -> int | None:
     try:
@@ -275,7 +269,7 @@ def _validate_label(raw: str) -> str:
     return label
 
 
-# ── Account Helpers ───────────────────────────────────────────────────────────
+# -- Account Helpers -----------------------------------------------------------
 
 def _next_index() -> int:
     """Return the next available account slot number."""
@@ -331,8 +325,13 @@ def _write_cfg(folder: Path, cfg: dict) -> bool:
         )
         return False
 
+    # sessions.json is the single source of truth for sessions (v3.2.15+)
+    # account.json should NOT store session_string or rotation
+    # two_fa IS stored in account.json as plaintext for automated standby creation (v3.2.15+)
+    filtered_cfg = {k: v for k, v in cfg.items() if k not in ("session_string", "rotation", "has_2fa")}
+
     write_err = write_json_file_atomic(
-        folder / "account.json", cfg, indent=2, tmp_suffix=".json.tmp"
+        folder / "account.json", filtered_cfg, indent=2, tmp_suffix=".json.tmp"
     )
     if write_err is not None:
         _err(f"Failed to write account.json: {write_err}")
@@ -371,42 +370,82 @@ def _has_file_session(account_dir: Path) -> bool:
     return (account_dir / "session.session").exists()
 
 
-def _has_string_session(cfg: dict | None) -> bool:
-    """True if account.json carries a non-empty session_string."""
-    return bool(cfg and str(cfg.get("session_string", "")).strip())
+async def _has_string_session(account_dir: Path) -> bool:
+    """True if sessions.json carries a non-empty active session_string."""
+    from Userbot.core.session_store import SessionStore
+    import re
+    match = re.search(r'[/\\]accounts[/\\](\d+)', str(account_dir))
+    if match:
+        idx = int(match.group(1))
+        store = SessionStore(account_dir, idx)
+        doc = await store.load()
+        if doc and doc.active and doc.active.string:
+            return True
+    return False
 
 
-def _session_status(account_dir: Path, cfg: dict | None) -> tuple[str, bool]:
+async def _session_status(account_dir: Path, cfg: dict | None) -> tuple[str, bool]:
     """
     Build a short colored status tag describing what login material this
     account has available, and whether it has *any* usable session at all.
 
     Four possible states:
-      - both file + string session  → most resilient, "✔ file+string"
-      - file session only            → "✔ file"
-      - string session only          → "✔ string" (no local .session yet;
+      - both file + string session  -> most resilient, "[OK] file+string"
+      - file session only            -> "[OK] file"
+      - string session only          -> "[OK] string" (no local .session yet;
                                          one will be created on next start)
-      - neither                      → "⏳ no session"
+      - neither                      -> "[WAIT] no session"
     """
     has_file = _has_file_session(account_dir)
-    has_string = _has_string_session(cfg)
+    has_string = await _has_string_session(account_dir)
 
     if has_file and has_string:
-        return f"{C.GREEN}✔ file+string{C.RESET}", True
+        return f"{C.GREEN}[OK] file+string{C.RESET}", True
     if has_file:
-        return f"{C.GREEN}✔ file{C.RESET}", True
+        return f"{C.GREEN}[OK] file{C.RESET}", True
     if has_string:
-        return f"{C.GREEN}✔ string{C.RESET}", True
-    return f"{C.YELLOW}⏳ no session{C.RESET}", False
+        return f"{C.GREEN}[OK] string{C.RESET}", True
+    return f"{C.YELLOW}[WAIT] no session{C.RESET}", False
 
 
-# ── Display ───────────────────────────────────────────────────────────────────
+async def _verify_session_with_telegram(cfg: dict, account_dir: Path, index: int) -> tuple[bool, str | None]:
+    """
+    Actually verify the session with Telegram by connecting and checking authorization.
+    Returns (is_valid, error_message).
+    """
+    try:
+        from telethon import errors as tl_errors
+    except ImportError:
+        return False, "telethon not installed"
+
+    client = _build_client(cfg, account_dir, index)
+    try:
+        await asyncio.wait_for(client.connect(), timeout=_CONNECT_TIMEOUT)
+        authorized = await asyncio.wait_for(client.is_user_authorized(), timeout=_GET_ME_TIMEOUT)
+        if not authorized:
+            return False, "Not authorized"
+        me = await asyncio.wait_for(client.get_me(), timeout=_GET_ME_TIMEOUT)
+        return True, None
+    except tl_errors.AuthKeyError as exc:
+        return False, f"Auth key error: {exc}"
+    except TimeoutError:
+        return False, "Timeout"
+    except Exception as exc:
+        return False, str(exc)
+    finally:
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+
+
+# -- Display -------------------------------------------------------------------
 
 def _print_header(title: str) -> None:
     print()
-    _sep("═")
+    _sep("=")
     print(f"{C.BOLD}{C.CYAN}  {title}{C.RESET}")
-    _sep("═")
+    _sep("=")
     print()
 
 
@@ -417,10 +456,10 @@ def _format_label(label: str | None, phone: str) -> str:
     # Fallback: use last 4 digits of phone for compact display
     if phone and phone != "N/A":
         return f"({phone[-4:]})"
-    return "—"
+    return "-"
 
 
-def _list_accounts(verbose: bool = True) -> list[Path]:
+async def _list_accounts(verbose: bool = True) -> list[Path]:
     """List all accounts with status, session info, and label."""
     dirs = _all_account_dirs()
     if not dirs:
@@ -434,7 +473,7 @@ def _list_accounts(verbose: bool = True) -> list[Path]:
 
         for d in dirs:
             cfg = _read_cfg(d)
-            sess_tag, _has_any = _session_status(d, cfg)
+            sess_tag, _has_any = await _session_status(d, cfg)
 
             if cfg:
                 phone = cfg.get("phone", "N/A")
@@ -462,7 +501,7 @@ def _list_accounts(verbose: bool = True) -> list[Path]:
     return dirs
 
 
-# ── Collect Account Info ─────────────────────────────────────────────────────
+# -- Collect Account Info ------------------------------------------------------
 
 def _collect_info(index: int, existing: dict | None = None) -> dict | None:
     """
@@ -470,7 +509,7 @@ def _collect_info(index: int, existing: dict | None = None) -> dict | None:
     Returns dict with api_id/api_hash/phone/label, or None if user cancels.
     """
     _print_header(
-        f"{'✏️  Edit' if existing else '➕ New'} Account #{index}"
+        f"{'[EDIT] Edit' if existing else '[NEW] New'} Account #{index}"
     )
     if not existing:
         _info("Get your credentials at https://my.telegram.org/apps")
@@ -554,16 +593,17 @@ def _collect_info(index: int, existing: dict | None = None) -> dict | None:
     }
 
 
-# ── Telegram Login ────────────────────────────────────────────────────────────
+# -- Telegram Login --------------------------------------------------------------
 
-def _build_client(cfg: dict, account_dir: Path):
+def _build_client(cfg: dict, account_dir: Path, account_index: int | None = None):
     """
     Build a TelegramClient for this account.
 
-    Priority: if account.json already carries a session_string, connect
-    with that (telethon.sessions.StringSession) — no local .session file
-    is required for this to work. Otherwise, fall back to the file-based
-    session at accounts/N/session.session, exactly as before.
+    Priority:
+    1. Active session from sessions.json (if present)
+    2. Fall back to file-based session at accounts/N/session.session
+
+    account.json NO LONGER stores session_string — sessions.json is the single source of truth.
 
     v3.2.7: honors the system-wide connection mode (data/connection.json)
     exactly like the long-lived bot clients do — adding an account must
@@ -581,7 +621,22 @@ def _build_client(cfg: dict, account_dir: Path):
     from Userbot.config.models import Paths
     from Userbot.core.connection_selector import connection_mode_kwargs
 
-    session_string = str(cfg.get("session_string", "")).strip()
+    # Try to get active session from sessions.json (single source of truth)
+    session_string = ""
+    if account_index is not None:
+        try:
+            import json
+            sessions_file = account_dir / "sessions.json"
+            if sessions_file.exists():
+                data = json.loads(sessions_file.read_text(encoding="utf-8"))
+                if data.get("active") and data["active"].get("string"):
+                    candidate = data["active"]["string"]
+                    # sessions.json is the single source of truth - if present, it's valid
+                    if candidate:
+                        session_string = candidate
+        except Exception:
+            pass  # Fall back to file-based session
+
     if session_string:
         from telethon.sessions import StringSession
         session = StringSession(session_string)
@@ -613,10 +668,10 @@ def _build_client(cfg: dict, account_dir: Path):
     )
 
 
-def _save_string_session(cfg: dict, account_dir: Path, client) -> str | None:
+async def _save_string_session(cfg: dict, account_dir: Path, client) -> str | None:
     """
     Derive the StringSession equivalent of `client`'s current (already
-    authorized) session and persist it into account.json.
+    authorized) session and persist it into sessions.json (active slot).
 
     This does NOT talk to Telegram and does NOT create a new auth key —
     it only serializes the auth key the current session already holds.
@@ -631,17 +686,25 @@ def _save_string_session(cfg: dict, account_dir: Path, client) -> str | None:
         _warn(f"Could not derive string session (non-fatal): {exc}")
         return None
 
-    cfg["session_string"] = session_string
-    if _write_cfg(account_dir, cfg):
-        _ok("String session saved to account.json (backup of your login).")
-        return session_string
+    # Save to sessions.json (single source of truth for sessions) - MUST await to ensure it's persisted
+    import re
+    match = re.search(r'[/\\]accounts[/\\](\d+)', str(account_dir))
+    if match:
+        idx = int(match.group(1))
+        from Userbot.core.session_store import SessionStore
+        store = SessionStore(account_dir, idx)
+        await store.set_active(session_string)
 
-    _warn("Could not save string session to account.json.")
-    return None
+    return session_string
 
 
 async def _login(index: int, cfg: dict, account_dir: Path) -> bool:
     """Connect to Telegram and authenticate. Returns True on success."""
+    return await _login_with_2fa(index, cfg, account_dir, "")
+
+
+async def _login_with_2fa(index: int, cfg: dict, account_dir: Path, two_fa_password: str = "") -> bool:
+    """Connect to Telegram and authenticate with optional pre-stored 2FA password. Returns True on success."""
     try:
         from telethon import errors as tl_errors
     except ImportError:
@@ -651,11 +714,11 @@ async def _login(index: int, cfg: dict, account_dir: Path) -> bool:
     label_or_phone = cfg.get("label") or cfg.get("phone", "?")
     print()
     _sep()
-    _info(f"Connecting to Telegram for account #{index} ({label_or_phone})...")
+    _info(f"Connecting to Telegram for account #{index} ({label_or_phone})....")
     _sep()
     print()
 
-    client = _build_client(cfg, account_dir)
+    client = _build_client(cfg, account_dir, index)
 
     try:
         # ── Step 1: Connect with timeout ────────────────────────────
@@ -680,10 +743,10 @@ async def _login(index: int, cfg: dict, account_dir: Path) -> bool:
         if authorized:
             try:
                 me = await asyncio.wait_for(client.get_me(), timeout=_GET_ME_TIMEOUT)
-                _ok(f"Session already exists — {me.first_name} (ID: {me.id})")
+                _ok(f"Session already exists - {me.first_name} (ID: {me.id})")
             except Exception as exc:
                 _warn(f"Authorized but couldn't fetch user info: {exc}")
-            _save_string_session(cfg, account_dir, client)
+            await _save_string_session(cfg, account_dir, client)
             return True
 
         # ── Step 3: Send code with retry ────────────────────────────
@@ -779,24 +842,48 @@ async def _login(index: int, cfg: dict, account_dir: Path) -> bool:
             print()
             _warn("Two-step verification (2FA) is enabled.")
             password_ok = False
-            for attempt in range(1, _MAX_RETRIES + 1):
-                password = _ask("2FA password")
-                if not password:
-                    _err("Password cannot be empty.")
-                    continue
+
+            # If we have a stored 2FA password, try it automatically first
+            if two_fa_password:
+                _info("Trying stored 2FA password...")
                 try:
                     await asyncio.wait_for(
-                        client.sign_in(password=password),
+                        client.sign_in(password=two_fa_password),
                         timeout=_SIGNIN_TIMEOUT,
                     )
+                    _ok("2FA password from vault worked!")
                     password_ok = True
-                    break
                 except tl_errors.PasswordHashInvalidError:
-                    _err(f"Wrong password. (Attempt {attempt}/{_MAX_RETRIES})")
-                except TimeoutError:
-                    _err(f"Password sign-in timed out. (Attempt {attempt}/{_MAX_RETRIES})")
+                    _warn("Stored 2FA password failed - please enter manually.")
                 except Exception as exc:
-                    _err(f"Password sign-in failed: {exc}")
+                    _warn(f"Stored 2FA password error: {exc} - please enter manually.")
+
+            # If automated 2FA failed or not available, prompt user
+            if not password_ok:
+                for attempt in range(1, _MAX_RETRIES + 1):
+                    password = _ask("2FA password")
+                    if not password:
+                        _err("Password cannot be empty.")
+                        continue
+                    try:
+                        await asyncio.wait_for(
+                            client.sign_in(password=password),
+                            timeout=_SIGNIN_TIMEOUT,
+                        )
+                        password_ok = True
+                        # Store the working password directly in account.json for automated rotation
+                        cfg["two_fa"] = {"password": password}
+                        if not _write_cfg(account_dir, cfg):
+                            _warn("Failed to save 2FA password to account.json")
+                        else:
+                            _ok("2FA password stored in account.json for automated session rotation.")
+                        break
+                    except tl_errors.PasswordHashInvalidError:
+                        _err(f"Wrong password. (Attempt {attempt}/{_MAX_RETRIES})")
+                    except TimeoutError:
+                        _err(f"Password sign-in timed out. (Attempt {attempt}/{_MAX_RETRIES})")
+                    except Exception as exc:
+                        _err(f"Password sign-in failed: {exc}")
 
             if not password_ok:
                 _err("Could not verify 2FA password.")
@@ -805,15 +892,14 @@ async def _login(index: int, cfg: dict, account_dir: Path) -> bool:
         # ── Step 6: Success ─────────────────────────────────────────
         try:
             me = await asyncio.wait_for(client.get_me(), timeout=_GET_ME_TIMEOUT)
-            _ok(f"Login successful — {me.first_name} (ID: {me.id})")
+            _ok(f"Login successful - {me.first_name} (ID: {me.id})")
         except Exception as exc:
             _warn(f"Login succeeded but couldn't fetch user info: {exc}")
 
-        # Derive and persist the string-session equivalent of the fresh
-        # login. Purely additive: does not create another auth key, just
-        # backs up the one that was just created so account.json alone
-        # can recover access if the .session file is ever lost.
-        _save_string_session(cfg, account_dir, client)
+        # Derive the string-session equivalent of the fresh login.
+        # Does not create another auth key - just serializes the one just created.
+        session_string = await _save_string_session(cfg, account_dir, client)
+
         return True
 
     except KeyboardInterrupt:
@@ -832,7 +918,7 @@ async def _login(index: int, cfg: dict, account_dir: Path) -> bool:
             pass
 
 
-# ── Menu Actions ──────────────────────────────────────────────────────────────
+# -- Menu Actions ---------------------------------------------------------------
 
 def _cleanup_if_empty(account_dir: Path) -> None:
     """
@@ -852,6 +938,144 @@ def _cleanup_if_empty(account_dir: Path) -> None:
             account_dir.rmdir()
     except OSError:
         pass
+
+
+async def _get_session_string(account_dir: Path) -> str:
+    """Get session_string from sessions.json (active session) or file-based session."""
+    # Try sessions.json active session first (single source of truth)
+    from Userbot.core.session_store import SessionStore
+    import re
+    # Extract account index from directory name (works with both / and \)
+    match = re.search(r'[/\\]accounts[/\\](\d+)', str(account_dir))
+    if match:
+        idx = int(match.group(1))
+        store = SessionStore(account_dir, idx)
+        doc = await store.load()
+        if doc and doc.active and doc.active.string:
+            return doc.active.string
+    # Fallback: extract from file-based session (no connection needed)
+    cfg = _read_cfg(account_dir)
+    if cfg and _has_file_session(account_dir):
+        from telethon import TelegramClient
+        from telethon.sessions import StringSession
+        client = TelegramClient(str(account_dir / "session"), cfg["api_id"], cfg["api_hash"])
+        return StringSession.save(client.session)
+    return ""
+
+
+async def _setup_rotation_for_account(index: int, account_dir: Path, session_string: str = None) -> None:
+    """
+    Mandatory session rotation setup for an account.
+    - Checks 2FA password in account.json for automated standby creation
+    - Triggers automatic standby creation via SessionRotator
+    """
+    from Userbot.core.session_rotator import SessionRotator, SessionRotatorConfig
+    from Userbot.core.session_store import SessionStore
+    from Userbot.core.creation_breaker import CreationBreaker
+    from Userbot.core.notifier import Notifier
+    from Userbot.core.health_monitor import HealthMonitor
+    from Userbot.config.loader import load_connection_settings
+    from Userbot.config.models import Paths, AccountConfig, TwoFaConfig
+    from Userbot.core.telegram_client import AccountClient
+
+    print()
+    _warn("Session rotation is MANDATORY for all accounts (v3.2.15+).")
+    _info("2FA password is stored directly in account.json for automated standby creation.")
+    print()
+
+    # Use provided session_string or fetch from sessions.json (single source of truth)
+    if session_string is None:
+        session_string = await _get_session_string(account_dir)
+
+    # Ensure sessions.json exists with the active session
+    store = SessionStore(account_dir, index)
+    await store.ensure_exists(active_string=session_string)
+
+    # Check if 2FA is configured in account.json
+    cfg = _read_cfg(account_dir)
+    has_2fa = cfg and cfg.get("two_fa", {}).get("password")
+
+    if has_2fa:
+        _ok("2FA password found in account.json - automated standby creation enabled.")
+    else:
+        _warn("No 2FA password configured. Standby creation will require manual 2FA entry.")
+        _info("Run Re-login (option 2) with 2FA to store the password for automation.")
+
+    # Now trigger automatic standby creation via SessionRotator (non-blocking)
+    try:
+        # Build minimal AccountConfig for rotator
+        if not cfg:
+            _warn("Could not read account config for rotation setup.")
+            return
+
+        # Build the same objects composition_root.py builds
+        # Get active session from sessions.json (single source of truth)
+        session_string = await _get_session_string(account_dir)
+        # Load 2FA config from account.json
+        two_fa_cfg = TwoFaConfig()
+        if cfg.get("two_fa"):
+            two_fa_cfg = TwoFaConfig(password=cfg["two_fa"].get("password", ""))
+
+        acc_cfg = AccountConfig(
+            index=index,
+            account_dir=account_dir,
+            session_path=str(account_dir / "session"),
+            api_id=cfg["api_id"],
+            api_hash=cfg["api_hash"],
+            phone=cfg.get("phone", ""),
+            log_file=str(account_dir / "account.log"),
+            settings_dir=Paths.from_base(BASE_DIR).settings / str(index),
+            session_string=session_string,
+            two_fa=two_fa_cfg,
+        )
+
+        session_store = SessionStore(account_dir, index)
+        rot_config = SessionRotatorConfig(
+            max_creations_per_24h=2,
+            probe_interval_s=0,
+            code_timeout_s=90.0,
+        )
+        breaker = CreationBreaker(max_creations_per_24h=2)
+        notifier = Notifier()
+        health_monitor = HealthMonitor(account_dir, index, session_store)
+        conn_settings = load_connection_settings(Paths.from_base(BASE_DIR))
+        ac = AccountClient(acc_cfg, conn_settings)
+
+        # Connect to make active session available for code retrieval
+        client = ac.build()
+        try:
+            await asyncio.wait_for(client.connect(), timeout=30.0)
+            _ok("Active session verified for automated code retrieval")
+        except Exception as e:
+            _warn(f"Could not connect active session: {e}")
+
+        # Load breaker state
+        doc = await session_store.load()
+        if doc and doc.breaker:
+            breaker.load_state(doc.breaker)
+
+        session_rotator = SessionRotator(
+            cfg=acc_cfg,
+            store=session_store,
+            ac=ac,
+            breaker=breaker,
+            notifier=notifier,
+            rotation_config=rot_config,
+            health_monitor=health_monitor,
+            reconnector=None,
+        )
+
+        _info("Creating NEW standby session (different auth key)...")
+        # Force create a new standby (not just check existing)
+        try:
+            await session_rotator._create_standby()
+            _ok("New standby session created successfully!")
+        except Exception as exc:
+            _warn(f"Standby creation will happen on bot startup: {exc}")
+        await health_monitor.update()
+
+    except Exception as exc:
+        _warn(f"Standby creation will happen on bot startup: {exc}")
 
 
 async def _action_add() -> None:
@@ -899,6 +1123,9 @@ async def _action_add_full() -> None:
     account_dir = ACCOUNTS_DIR / str(index)
     account_dir.mkdir(parents=True, exist_ok=True)
 
+    # Ensure sessions.json exists for all accounts AFTER account_dir is created
+    await _ensure_sessions_json_for_all()
+
     try:
         cfg = _collect_info(index)
         if cfg is None:
@@ -914,14 +1141,19 @@ async def _action_add_full() -> None:
             success = await _login(index, cfg, account_dir)
             if success:
                 print()
-                _sep("═")
+                _sep("=")
                 print(f"{C.GREEN}{C.BOLD}  Account #{index} added successfully!{C.RESET}")
-                _sep("═")
-                print(f"  📁  Path : accounts/{index}/")
-                print(f"  📱  Phone: {cfg['phone']}")
+                _sep("=")
+                print(f"  [DIR]  Path : accounts/{index}/")
+                print(f"  [PHN]  Phone: {cfg['phone']}")
                 if cfg.get("label"):
-                    print(f"  🏷   Label: {cfg['label']}")
+                    print(f"  [LBL]   Label: {cfg['label']}")
                 print()
+
+                # v3.2.15+: Mandatory session rotation setup (2FA stored in account.json for auto standby)
+                print(f"  {C.CYAN}Setting up session rotation (mandatory)...{C.RESET}")
+                # session_string was already saved to sessions.json via _login's save
+                await _setup_rotation_for_account(index, account_dir)
             else:
                 _warn(f"Account #{index} saved but session was not created.")
                 _info("Run this script again and choose option 2 to retry login.")
@@ -941,7 +1173,7 @@ async def _action_add_string() -> None:
     Add-flow 2: register an account from an existing Telethon
     StringSession, with no phone/code/2FA login step at all.
 
-    api_id/api_hash/session_string are required. Phone number and name
+    api_id/api_hash and string session are required. Phone number and name
     are fetched automatically from Telegram after connecting (via
     get_me()) so the user doesn't have to re-type anything they've
     already authenticated with — the phone field is only ever used
@@ -951,8 +1183,11 @@ async def _action_add_string() -> None:
     account_dir = ACCOUNTS_DIR / str(index)
     account_dir.mkdir(parents=True, exist_ok=True)
 
+    # Ensure sessions.json exists for all accounts AFTER account_dir is created
+    await _ensure_sessions_json_for_all()
+
     try:
-        _print_header(f"➕ New Account #{index} — String Session Import")
+        _print_header(f"[NEW] New Account #{index} - String Session Import")
         print()
 
         # ── api_id ──────────────────────────────────────────────────
@@ -1005,12 +1240,13 @@ async def _action_add_string() -> None:
         _info(f"Label (nickname) is optional. Press Enter to skip (max {_LABEL_MAX_LEN} chars).")
         label = _validate_label(_ask("Label / Nickname"))
 
+        # session_string is NOT saved to account.json
+        # It will be saved to sessions.json via _setup_rotation_for_account
         cfg = {
             "api_id": api_id,
             "api_hash": api_hash,
             "phone": "",  # filled in automatically below, on success
             "label": label,
-            "session_string": session_string,
         }
 
         # ── Connect and verify the string session actually works ────
@@ -1022,7 +1258,7 @@ async def _action_add_string() -> None:
 
         print()
         _info(f"Connecting to Telegram for account #{index} to verify the session...")
-        client = _build_client(cfg, account_dir)
+        client = _build_client(cfg, account_dir, index)
 
         try:
             await asyncio.wait_for(client.connect(), timeout=_CONNECT_TIMEOUT)
@@ -1045,7 +1281,7 @@ async def _action_add_string() -> None:
             try:
                 me = await asyncio.wait_for(client.get_me(), timeout=_GET_ME_TIMEOUT)
                 cfg["phone"] = f"+{me.phone}" if me.phone else ""
-                _ok(f"String session verified — {me.first_name} (ID: {me.id})")
+                _ok(f"String session verified - {me.first_name} (ID: {me.id})")
                 if cfg["phone"]:
                     _ok(f"Phone: {cfg['phone']}")
             except TimeoutError:
@@ -1072,17 +1308,21 @@ async def _action_add_string() -> None:
             return
 
         print()
-        _sep("═")
+        _sep("=")
         print(f"{C.GREEN}{C.BOLD}  Account #{index} added successfully (via string session)!{C.RESET}")
-        _sep("═")
-        print(f"  📁  Path : accounts/{index}/")
+        _sep("=")
+        print(f"  [DIR]  Path : accounts/{index}/")
         if cfg.get("phone"):
-            print(f"  📱  Phone: {cfg['phone']}")
+            print(f"  [PHN]  Phone: {cfg['phone']}")
         if cfg.get("label"):
-            print(f"  🏷   Label: {cfg['label']}")
-        print(f"  {C.DIM}No local session file needed — this account connects directly")
-        print(f"  from the session_string stored in account.json.{C.RESET}")
+            print(f"  [LBL]   Label: {cfg['label']}")
+        print(f"  {C.DIM}No local session file needed - this account connects directly")
+        print(f"  from the session_string stored in sessions.json.{C.RESET}")
         print()
+
+        # v3.2.15+: Mandatory session rotation setup for string session import too
+        print(f"  {C.CYAN}Setting up session rotation (mandatory)...{C.RESET}")
+        await _setup_rotation_for_account(index, account_dir, session_string=session_string)
 
     except (KeyboardInterrupt, EOFError):
         print()
@@ -1093,10 +1333,63 @@ async def _action_add_string() -> None:
         _cleanup_if_empty(account_dir)
 
 
+async def _ensure_sessions_json_for_all() -> None:
+    """Ensure sessions.json exists for all accounts before any operation."""
+    from Userbot.core.session_store import SessionStore, SessionsDoc, BreakerState
+    dirs = _all_account_dirs()
+    for d in dirs:
+        try:
+            # Try to get active session from sessions.json first
+            from Userbot.core.session_store import SessionStore
+            import re
+            match = re.search(r'[/\\]accounts[/\\](\d+)', str(d))
+            active_string = ""
+            if match:
+                idx = int(match.group(1))
+                store = SessionStore(d, idx)
+                doc = await store.load()
+                if doc and doc.active and doc.active.string:
+                    active_string = doc.active.string
+            # Fallback: check for file-based session
+            if not active_string:
+                cfg = _read_cfg(d)
+                if cfg and _has_file_session(d):
+                    from telethon.sessions import StringSession
+                    from telethon import TelegramClient
+                    client = TelegramClient(str(d / "session"), cfg["api_id"], cfg["api_hash"])
+                    active_string = StringSession.save(client.session)
+
+            # Use the same store instance to avoid creating new locks
+            store = SessionStore(d, int(d.name))
+            # ensure_exists() already calls load() internally - don't call load() again!
+            await store.ensure_exists(active_string)
+        except Exception as exc:
+            # Don't fail completely - create empty sessions.json and let rotation populate it later
+            from datetime import datetime, timezone
+            try:
+                store = SessionStore(d, int(d.name))
+                empty_doc = SessionsDoc(
+                    schema=1,
+                    active=None,
+                    standby=None,
+                    rotation_count=0,
+                    last_rotation=None,
+                    breaker=BreakerState(),
+                )
+                await store._atomic_write(empty_doc)
+                _warn(f"Created empty sessions.json for account {d.name} (connection failed: {exc})")
+            except Exception as exc2:
+                _warn(f"Could not ensure sessions.json for account {d.name}: {exc2}")
+
+
 async def _action_relogin() -> None:
     """Option 2: Re-create session for an existing account."""
     _print_header("Re-login Account")
-    dirs = _list_accounts(verbose=True)
+
+    # Ensure sessions.json exists for all accounts first
+    await _ensure_sessions_json_for_all()
+
+    dirs = await _list_accounts(verbose=True)
     if not dirs:
         return
 
@@ -1115,10 +1408,258 @@ async def _action_relogin() -> None:
     label_or_phone = cfg.get("label") or cfg.get("phone", "?")
     print()
     _warn(f"You are about to re-login account #{idx} ({label_or_phone}).")
-    _info("This will delete the current session and request a new code.")
-    if cfg.get("session_string"):
+
+    # Choose relogin method
+    print(f"  {C.BOLD}Relogin method:{C.RESET}")
+    print(f"    {C.WHITE}1{C.RESET}  Full relogin - use current session to get login code from Telegram (42777), then create new session and replace")
+    print(f"    {C.WHITE}2{C.RESET}  Standard relogin - request new code via phone (standard flow)")
+    print(f"    {C.WHITE}3{C.RESET}  Cancel")
+    print()
+
+    choice = _ask("Choice", default="1")
+    print()
+
+    if choice == "3":
+        _info("Re-login cancelled.")
+        return
+
+    if choice == "1":
+        # Full relogin using current session to fetch code from 42777
+        await _action_relogin_full(idx, account_dir, cfg)
+    elif choice == "2":
+        # Standard relogin
+        await _action_relogin_standard(idx, account_dir, cfg)
+    else:
+        _err(f"Unknown choice: '{choice}'.")
+
+
+async def _action_relogin_full(idx: int, account_dir: Path, cfg: dict) -> None:
+    """Full relogin: create a temp client to request code, read code from active session, create new session."""
+    label_or_phone = cfg.get("label") or cfg.get("phone", "?")
+
+    _info("This will create a temporary client to request the login code from Telegram,")
+    _info("read the code from your active session (42777/777000),")
+    _info("then create a brand new session and replace the old one (no manual code entry needed).")
+    # Check if we have an active session in sessions.json
+    session_string = await _get_session_string(account_dir)
+    if not session_string:
+        _err("No active session found. Falling back to standard relogin.")
+        await _action_relogin_standard(idx, account_dir, cfg)
+        return
+    if not _confirm("Continue?", default=True):
+        _info("Re-login cancelled.")
+        return
+
+    from telethon import TelegramClient
+    from telethon.sessions import StringSession
+    from telethon import errors as tl_errors
+    from telethon.tl.functions.auth import SendCodeRequest
+    from telethon.tl.types import CodeSettings, InputPeerUser
+    import re
+    import time
+
+    # Get 2FA password from account.json (plaintext storage for automation)
+    two_fa_password = ""
+    if cfg.get("two_fa", {}).get("password"):
+        two_fa_password = cfg["two_fa"]["password"]
+        _ok("2FA password found in account.json - automated login enabled.")
+    else:
+        _warn("No 2FA password configured in account.json - automated login may fail if 2FA required.")
+
+    # Build the ACTIVE client to read code from (keep it connected)
+    active_client = _build_client(cfg, account_dir, idx)
+
+    try:
+        await asyncio.wait_for(active_client.connect(), timeout=_CONNECT_TIMEOUT)
+
+        # Check if active session is authorized
+        authorized = await asyncio.wait_for(active_client.is_user_authorized(), timeout=_GET_ME_TIMEOUT)
+        if not authorized:
+            _err("Active session is not authorized. Falling back to standard relogin.")
+            await active_client.disconnect()
+            await _action_relogin_standard(idx, account_dir, cfg)
+            return
+
+        # Get current user info
+        me = await asyncio.wait_for(active_client.get_me(), timeout=_GET_ME_TIMEOUT)
+        _ok(f"Active session verified - {me.first_name} (ID: {me.id})")
+
+        # Create a SEPARATE temp client WITH NO SESSION to send the code request
+        # (doesn't invalidate active session because it has a different auth key)
+        _info("Requesting login code via temporary client (no session)...")
+        from telethon import TelegramClient
+        from telethon.sessions import StringSession
+        from telethon.network.connection import ConnectionTcpAbridged
+        from Userbot.config.loader import load_connection_settings
+        from Userbot.config.models import Paths
+        from Userbot.core.connection_selector import connection_mode_kwargs
+
+        conn = load_connection_settings(Paths.from_base(BASE_DIR))
+        kwargs = {"connection": ConnectionTcpAbridged}
+        kwargs.update(connection_mode_kwargs(conn, default_connection=ConnectionTcpAbridged))
+
+        temp_client = TelegramClient(
+            StringSession(),  # Empty session - no auth key
+            cfg["api_id"],
+            cfg["api_hash"],
+            **kwargs,
+        )
+
+        try:
+            await asyncio.wait_for(temp_client.connect(), timeout=_CONNECT_TIMEOUT)
+
+            # Send code request from temp client (this triggers Telegram to send code)
+            sent_code = await asyncio.wait_for(
+                temp_client(SendCodeRequest(
+                    phone_number=cfg["phone"],
+                    api_id=cfg["api_id"],
+                    api_hash=cfg["api_hash"],
+                    settings=CodeSettings(allow_flashcall=False, current_number=False),
+                )),
+                timeout=30.0,
+            )
+
+            phone_code_hash = sent_code.phone_code_hash
+
+            # Debug: log the SentCodeType
+            from telethon.tl.types.auth import SentCodeTypeApp, SentCodeTypeSms, SentCodeTypeFlashCall
+            if isinstance(sent_code.type, SentCodeTypeApp):
+                _info("Code sent via Telegram App (checking 777000)")
+            elif isinstance(sent_code.type, SentCodeTypeSms):
+                _info("Code sent via SMS")
+            elif isinstance(sent_code.type, SentCodeTypeFlashCall):
+                _info("Code sent via Flash Call")
+            else:
+                _info(f"Code sent via: {type(sent_code.type).__name__}")
+
+        finally:
+            # Temp client no longer needed for code request
+            try:
+                await temp_client.disconnect()
+            except Exception:
+                pass
+
+        # NOW fetch the code from the ACTIVE session (which stayed connected)
+        # Check both 42777 (regional) and 777000 (global official)
+        code = None
+        code_pattern = re.compile(r'\b(\d{5})\b')
+        sender_peers = [
+            InputPeerUser(user_id=42777, access_hash=0),
+            InputPeerUser(user_id=777000, access_hash=0),
+        ]
+
+        start_time = time.time()
+        timeout = 60.0  # 60 seconds to retrieve code
+
+        _info("Retrieving code from active session...")
+        while time.time() - start_time < timeout:
+            for peer in sender_peers:
+                try:
+                    messages = await active_client.get_messages(peer, limit=10)
+                    for msg in messages:
+                        if hasattr(msg, 'message') and msg.message:
+                            match = code_pattern.search(msg.message)
+                            if match:
+                                code = match.group(1)
+                                _ok(f"Code retrieved automatically from {peer.user_id}: {code}")
+                                break
+                except Exception:
+                    continue
+            if code:
+                break
+            await asyncio.sleep(1)
+
+        if not code:
+            _err("Could not retrieve code automatically from active session.")
+            _info("Falling back to standard relogin...")
+            await active_client.disconnect()
+            await _action_relogin_standard(idx, account_dir, cfg)
+            return
+
+        # Create NEW session with the retrieved code (using phone_code_hash from temp client)
+        # The phone_code_hash is valid across different clients - it's tied to the code sent by Telegram
+        _info("Creating new session with retrieved code...")
+        new_client = _build_client(cfg, account_dir, idx)
+
+        try:
+            await asyncio.wait_for(new_client.connect(), timeout=_CONNECT_TIMEOUT)
+
+            # Sign in with the auto-retrieved code using the phone_code_hash
+            try:
+                await asyncio.wait_for(
+                    new_client.sign_in(
+                        phone=cfg["phone"],
+                        code=code,
+                        phone_code_hash=phone_code_hash,
+                    ),
+                    timeout=30.0,
+                )
+            except tl_errors.SessionPasswordNeededError:
+                if two_fa_password:
+                    _info("2FA required, using decrypted password...")
+                    await asyncio.wait_for(
+                        new_client.sign_in(password=two_fa_password),
+                        timeout=30.0,
+                    )
+                else:
+                    _err("2FA required but no password available. Falling back to manual.")
+                    await new_client.disconnect()
+                    await _action_relogin_standard(idx, account_dir, cfg)
+                    return
+
+            # Get the new string session
+            new_session_string = StringSession.save(new_client.session)
+            _ok("New session created successfully")
+
+            # Verify and get user info
+            me = await asyncio.wait_for(new_client.get_me(), timeout=_GET_ME_TIMEOUT)
+            _ok(f"Login successful - {me.first_name} (ID: {me.id})")
+
+            # NOW logout the old active session (after new one is verified working)
+            _info("Logging out old session...")
+            await active_client.log_out()
+
+        finally:
+            if new_client.is_connected():
+                await new_client.disconnect()
+
+        # Clear old session files
+        await active_client.disconnect()
+        sess_files = _session_files(account_dir)
+        for p in sess_files:
+            try:
+                p.unlink()
+                _info(f"Deleted: {p.name}")
+            except Exception:
+                pass
+
+        # Setup rotation (mandatory) - this saves to sessions.json AND creates NEW standby
+        print(f"  {C.CYAN}Setting up session rotation (mandatory)...{C.RESET}")
+        await _setup_rotation_for_account(idx, account_dir, session_string=new_session_string)
+
+    except Exception as exc:
+        _err(f"Full relogin failed: {exc}")
+        try:
+            await active_client.disconnect()
+        except Exception:
+            pass
+        # Fallback to standard
+        _info("Falling back to standard relogin...")
+        await _action_relogin_standard(idx, account_dir, cfg)
+
+
+async def _action_relogin_standard(idx: int, account_dir: Path, cfg: dict) -> None:
+    """Standard relogin: request new code via phone with automated 2FA from account.json."""
+    from Userbot.core.session_store import SessionStore
+
+    label_or_phone = cfg.get("label") or cfg.get("phone", "?")
+
+    _info("This will delete the current session and request a new code via phone.")
+    # Check if we have a session in sessions.json
+    session_string = await _get_session_string(account_dir)
+    if session_string:
         _info(
-            "The stored session_string will also be cleared and replaced "
+            "The stored session will also be cleared and replaced "
             "with a fresh one from the new login, so this always forces a "
             "brand-new auth key instead of silently reusing the old one."
         )
@@ -1126,16 +1667,16 @@ async def _action_relogin() -> None:
         _info("Re-login cancelled.")
         return
 
-    backup = _backup_cfg(account_dir)
-    if backup:
-        _info(f"Backup created: {backup.name}")
+    # Get 2FA password from account.json (plaintext storage for automation)
+    two_fa_password = ""
+    if cfg.get("two_fa", {}).get("password"):
+        two_fa_password = cfg["two_fa"]["password"]
+        _ok("2FA password found in account.json - automated login enabled.")
+    else:
+        _warn("No 2FA password configured in account.json - will prompt if 2FA required.")
 
-    # Force a genuinely fresh login: drop any existing string session too,
-    # otherwise _build_client() would happily reconnect with the old
-    # (still-valid) string session and skip the new login entirely — which
-    # would defeat the purpose of explicitly asking to re-login.
-    cfg["session_string"] = ""
-    _write_cfg(account_dir, cfg)
+    # session_string is no longer stored in account.json - sessions.json is the single source of truth
+    # _build_client() now reads from sessions.json only
 
     sess_files = _session_files(account_dir)
     for p in sess_files:
@@ -1152,15 +1693,24 @@ async def _action_relogin() -> None:
             _err(f"Could not delete {p.name}: {exc}")
             return
 
-    success = await _login(idx, cfg, account_dir)
+    # Need a custom login flow that uses the stored 2FA password
+    success = await _login_with_2fa(idx, cfg, account_dir, two_fa_password)
     if success:
         _ok(f"Account #{idx} session recreated successfully.")
+        # v3.2.15+: Mandatory rotation setup after re-login (in case vault was reset)
+        print(f"  {C.CYAN}Setting up session rotation (mandatory)...{C.RESET}")
+        # Pass session_string so it's saved to sessions.json before rotation setup
+        session_string = await _get_session_string(account_dir)
+        await _setup_rotation_for_account(idx, account_dir, session_string=session_string)
 
 
 async def _action_edit() -> None:
     """Option 3: Edit existing account details."""
+    # Ensure sessions.json exists for all accounts first
+    await _ensure_sessions_json_for_all()
+
     _print_header("Edit Account")
-    dirs = _list_accounts(verbose=True)
+    dirs = await _list_accounts(verbose=True)
     if not dirs:
         return
 
@@ -1183,7 +1733,7 @@ async def _action_edit() -> None:
     print(f"    api_hash : {str(cfg.get('api_hash', ''))[:6]}…")
     print(f"    phone    : {cfg.get('phone', 'N/A')}")
     print(f"    label    : {cfg.get('label') or f'{C.DIM}(not set){C.RESET}'}")
-    sess_tag, _has_any = _session_status(account_dir, cfg)
+    sess_tag, _has_any = await _session_status(account_dir, cfg)
     print(f"    session  : {sess_tag}")
     print()
 
@@ -1191,17 +1741,50 @@ async def _action_edit() -> None:
     print(f"  {C.BOLD}What to edit?{C.RESET}")
     print(f"    {C.WHITE}1{C.RESET}  All fields (full re-entry)")
     print(f"    {C.WHITE}2{C.RESET}  Label only (quick rename)")
-    print(f"    {C.WHITE}3{C.RESET}  Cancel")
+    print(f"    {C.WHITE}3{C.RESET}  2FA password (view/update for rotation)")
+    print(f"    {C.WHITE}4{C.RESET}  Cancel")
     print()
 
     try:
-        choice = _ask("Choice", default="3")
+        choice = _ask("Choice", default="4")
     except (KeyboardInterrupt, EOFError):
         _info("Edit cancelled.")
         return
 
-    if choice == "3":
+    if choice == "4":
         _info("Edit cancelled.")
+        return
+
+    if choice == "3":
+        # Option 3: 2FA password for rotation (stored directly in account.json as plaintext)
+        current_password = cfg.get("two_fa", {}).get("password", "")
+
+        if current_password:
+            print()
+            _ok(f"Current 2FA password: {current_password}")
+        else:
+            print()
+            _warn("No 2FA password configured yet.")
+            _info("Enter a 2FA password to enable automated standby creation.")
+
+        if _confirm("Set or update 2FA password?", default=not current_password):
+            while True:
+                password = _ask("Enter 2FA password (from Telegram)", secret=True)
+                if not password:
+                    _err("Password cannot be empty.")
+                    continue
+                password2 = _ask("Confirm 2FA password", secret=True)
+                if password != password2:
+                    _err("Passwords do not match.")
+                    continue
+                break
+
+            # Save directly to account.json (plaintext for automation)
+            cfg["two_fa"] = {"password": password}
+            if _write_cfg(account_dir, cfg):
+                _ok("2FA password stored in account.json for automated standby creation.")
+            else:
+                _err("Failed to save 2FA password to account.json.")
         return
 
     if choice == "2":
@@ -1229,42 +1812,43 @@ async def _action_edit() -> None:
         return
 
     if choice == "1":
-        # Full re-entry
+        # Full re-entry — read-modify-write preserving ALL fields
+        # (not just the ones the CLI knows about). This ensures future
+        # extensions don't lose data when the user edits basic fields.
         print()
         _info("Current values will be shown as defaults. Press Enter to keep them.")
         print()
 
-        new_cfg = _collect_info(idx, existing=cfg)
-        if new_cfg is None:
+        new_known = _collect_info(idx, existing=cfg)
+        if new_known is None:
             return
 
-        # Check if anything actually changed
-        if all(new_cfg.get(k) == cfg.get(k) for k in new_cfg):
+        # Check if anything actually changed among known fields
+        known_keys = ("api_id", "api_hash", "phone", "label")
+        if all(new_known.get(k) == cfg.get(k) for k in known_keys):
             _info("No changes detected.")
             return
 
         # Warn if credentials changed (session will need re-login)
         credentials_changed = (
-            new_cfg["api_id"] != cfg.get("api_id")
-            or new_cfg["api_hash"] != cfg.get("api_hash")
+            new_known["api_id"] != cfg.get("api_id")
+            or new_known["api_hash"] != cfg.get("api_hash")
         )
+
+        # Start with a COPY of the full existing config (preserves unknown fields)
+        new_cfg = dict(cfg)
+
+        # Update only the known fields from the collected input
+        for k in known_keys:
+            new_cfg[k] = new_known[k]
+
         if credentials_changed:
             _warn(
                 "Changing api_id or api_hash will invalidate the existing session. "
                 "You will need to re-login (option 2) afterwards."
             )
-            # A string session's auth key is tied to the api_id/api_hash it
-            # was created with — drop the now-stale one instead of leaving
-            # an invalid value sitting in account.json.
-            new_cfg["session_string"] = ""
-        else:
-            # _collect_info() only returns api_id/api_hash/phone/label; it
-            # doesn't know about session_string. Since credentials didn't
-            # change, carry the existing string session forward instead
-            # of silently dropping it when this dict overwrites the file.
-            existing_session_string = cfg.get("session_string", "")
-            if existing_session_string:
-                new_cfg["session_string"] = existing_session_string
+            # session_string is no longer stored in account.json - sessions.json is the single source of truth
+        # Credentials unchanged: existing session in sessions.json remains valid
 
         backup = _backup_cfg(account_dir)
         if backup:
@@ -1284,7 +1868,7 @@ async def _action_edit() -> None:
 async def _action_remove() -> None:
     """Option 4: Permanently remove an account folder."""
     _print_header("Remove Account")
-    dirs = _list_accounts(verbose=True)
+    dirs = await _list_accounts(verbose=True)
     if not dirs:
         return
 
@@ -1326,13 +1910,13 @@ async def _action_remove() -> None:
 async def _action_list() -> None:
     """Option 5: Display all accounts."""
     _print_header("All Accounts")
-    _list_accounts(verbose=True)
+    await _list_accounts(verbose=True)
 
 
 async def _action_verify() -> None:
-    """Option 6: Verify if a session file is still valid."""
+    """Option 6: Verify if active and standby sessions are valid by actually connecting to Telegram."""
     _print_header("Verify Session")
-    dirs = _list_accounts(verbose=True)
+    dirs = await _list_accounts(verbose=True)
     if not dirs:
         return
 
@@ -1348,7 +1932,8 @@ async def _action_verify() -> None:
         _err(f"accounts/{idx}/account.json not found or unreadable.")
         return
 
-    if not _has_file_session(account_dir) and not _has_string_session(cfg):
+    # Check if we have any session
+    if not _has_file_session(account_dir) and not await _has_string_session(account_dir):
         _err(f"No session (file or string) found for account #{idx}. Use option 2 to login.")
         return
 
@@ -1359,60 +1944,145 @@ async def _action_verify() -> None:
         return
 
     label_or_phone = cfg.get("label") or cfg.get("phone", "?")
-    sess_tag, _has_any = _session_status(account_dir, cfg)
-    _info(f"Verifying session for account #{idx} ({label_or_phone}) — source: {sess_tag}...")
 
-    client = _build_client(cfg, account_dir)
+    # Load sessions.json to check both active and standby
+    from Userbot.core.session_store import SessionStore
+    store = SessionStore(account_dir, idx)
+    doc = await store.load()
 
-    try:
-        await asyncio.wait_for(client.connect(), timeout=_CONNECT_TIMEOUT)
+    _info(f"Verifying sessions for account #{idx} ({label_or_phone})...")
 
+    # Check active session
+    active_valid = False
+    active_error = None
+    active_info = None
+
+    if doc and doc.active and doc.active.string:
+        _info("Checking active session...")
+        is_valid, error = await _verify_session_with_telegram(cfg, account_dir, idx)
+        if is_valid:
+            active_valid = True
+            # Get additional info
+            client = _build_client(cfg, account_dir, idx)
+            try:
+                await asyncio.wait_for(client.connect(), timeout=_CONNECT_TIMEOUT)
+                me = await asyncio.wait_for(client.get_me(), timeout=_GET_ME_TIMEOUT)
+                active_info = f"{me.first_name} (ID: {me.id})"
+                if me.username:
+                    active_info += f", @{me.username}"
+            except Exception:
+                active_info = "verified (no user info)"
+            finally:
+                try:
+                    await client.disconnect()
+                except Exception:
+                    pass
+        else:
+            active_error = error
+    else:
+        _warn("No active session found in sessions.json")
+
+    # Check standby session
+    standby_valid = False
+    standby_error = None
+    standby_info = None
+
+    if doc and doc.standby and doc.standby.string:
+        _info("Checking standby session...")
+        # Build a config with the standby session string for verification
+        standby_cfg = dict(cfg)
+        # We need to temporarily build a client with the standby session string
+        from telethon import TelegramClient
+        from telethon.sessions import StringSession
+        from telethon.network.connection import ConnectionTcpAbridged
+        from Userbot.config.loader import load_connection_settings
+        from Userbot.config.models import Paths
+        from Userbot.core.connection_selector import connection_mode_kwargs
+
+        # Build client with standby session string
+        session = StringSession(doc.standby.string)
+        conn = load_connection_settings(Paths.from_base(BASE_DIR))
+        kwargs = {"connection": ConnectionTcpAbridged}
+        kwargs.update(connection_mode_kwargs(conn, default_connection=ConnectionTcpAbridged))
+
+        standby_client = TelegramClient(session, cfg["api_id"], cfg["api_hash"], **kwargs)
         try:
-            authorized = await asyncio.wait_for(
-                client.is_user_authorized(), timeout=_GET_ME_TIMEOUT
-            )
+            await asyncio.wait_for(standby_client.connect(), timeout=_CONNECT_TIMEOUT)
+            authorized = await asyncio.wait_for(standby_client.is_user_authorized(), timeout=_GET_ME_TIMEOUT)
+            if authorized:
+                me = await asyncio.wait_for(standby_client.get_me(), timeout=_GET_ME_TIMEOUT)
+                standby_valid = True
+                standby_info = f"{me.first_name} (ID: {me.id})"
+                if me.username:
+                    standby_info += f", @{me.username}"
+            else:
+                standby_error = "Not authorized"
+        except tl_errors.AuthKeyError as exc:
+            standby_error = f"Auth key error: {exc}"
         except TimeoutError:
-            _err("Authorization check timed out.")
-            return
-
-        if not authorized:
-            _warn("Session exists but is not authorized. Use option 2 to re-login.")
-            return
-
-        try:
-            me = await asyncio.wait_for(client.get_me(), timeout=_GET_ME_TIMEOUT)
-            _ok(f"Session valid — {me.first_name} (ID: {me.id})")
-            _ok(f"Username: @{me.username or 'N/A'}")
-            if cfg.get("label"):
-                _ok(f"Label: {cfg['label']}")
-        except TimeoutError:
-            _warn("Could not fetch user info (timed out), but session is authorized.")
+            standby_error = "Timeout"
         except Exception as exc:
-            _warn(f"Session authorized but couldn't fetch info: {exc}")
+            standby_error = str(exc)
+        finally:
+            try:
+                await standby_client.disconnect()
+            except Exception:
+                pass
+    else:
+        _warn("No standby session found in sessions.json (standby not created yet)")
 
-    except tl_errors.AuthKeyError:
-        _err("Session auth key is invalid. Use option 2 to re-login.")
-    except TimeoutError:
-        _err(f"Connection timed out after {_CONNECT_TIMEOUT}s.")
-    except Exception as exc:
-        _err(f"Verification failed: {exc}")
-    finally:
-        try:
-            await client.disconnect()
-        except Exception:
-            pass
+    # Report results
+    print()
+    _sep("=")
+    print(f"{C.BOLD}Verification Results for Account #{idx}:{C.RESET}")
+    _sep("=")
+
+    # Active session report
+    if active_valid:
+        _ok(f"ACTIVE: {active_info}")
+        if doc and doc.active:
+            _info(f"  Created: {doc.active.created_at}, Status: {doc.active.status}")
+    else:
+        _err(f"ACTIVE: Failed - {active_error or 'No active session'}")
+
+    # Standby session report
+    if standby_valid:
+        _ok(f"STANDBY: {standby_info}")
+        if doc and doc.standby:
+            _info(f"  Created: {doc.standby.created_at}, Status: {doc.standby.status}")
+            if doc.standby.last_probe_ok:
+                _info(f"  Last probe: {doc.standby.last_probe_ok}")
+    elif doc and doc.standby and doc.standby.string:
+        _err(f"STANDBY: Failed - {standby_error or 'Verification failed'}")
+        if doc.standby.status:
+            _info(f"  Status in sessions.json: {doc.standby.status}")
+    else:
+        _warn("STANDBY: Not created yet (run re-login option 2 to create)")
+
+    _sep("=")
+
+    # Summary
+    if active_valid and (standby_valid or not (doc and doc.standby and doc.standby.string)):
+        if active_valid and standby_valid:
+            _ok("Both active and standby sessions are healthy!")
+        else:
+            _ok("Active session is healthy. Standby will be created automatically on next startup or via re-login.")
+    elif not active_valid:
+        _err("Active session is invalid! Use option 2 (Re-login) to fix.")
+    else:
+        _warn("Active session is healthy but standby has issues. Consider re-login to recreate both.")
 
 
-# ── Main Menu ─────────────────────────────────────────────────────────────────
+# -- Main Menu -----------------------------------------------------------------
 
 async def _main() -> None:
-    _print_header(f"Multi-Account Userbot — Account Manager (v{__version__}+)")
+    _print_header(f"Multi-Account Userbot - Account Manager (v{__version__}+)")
 
     while True:
         print(f"  {C.BOLD}Options:{C.RESET}")
         print(f"    {C.WHITE}1{C.RESET}  Add new account (full login or string session)")
         print(f"    {C.WHITE}2{C.RESET}  Re-login / recreate session")
-        print(f"    {C.WHITE}3{C.RESET}  Edit account details (incl. label)")
+        print(f"    {C.WHITE}3{C.RESET}  Edit account details (incl. label, 2FA)")
         print(f"    {C.WHITE}4{C.RESET}  Remove account")
         print(f"    {C.WHITE}5{C.RESET}  List accounts")
         print(f"    {C.WHITE}6{C.RESET}  Verify session")
@@ -1445,7 +2115,7 @@ async def _main() -> None:
                 _info("Goodbye.")
                 break
             else:
-                _err(f"Unknown option: '{choice}' — enter 1 to 7.")
+                _err(f"Unknown option: '{choice}' - enter 1 to 7.")
         except (KeyboardInterrupt, EOFError):
             print()
             _warn("Operation cancelled.")

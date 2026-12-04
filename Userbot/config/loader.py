@@ -24,7 +24,9 @@ from Userbot.config.models import (
     AccountConfig,
     ConnectionSettings,
     Paths,
+    RotationSettings,
     Settings,
+    TwoFaConfig,
 )
 from Userbot.helpers.utils import write_json_file_atomic
 
@@ -94,10 +96,43 @@ def discover_accounts(paths: Paths) -> list[AccountConfig]:
             print(f"[CONFIG] #{idx}: missing api_id or api_hash — skipped.", file=sys.stderr)
             continue
 
-        # Optional (v3.1.3+). Empty string means "no string session" —
-        # AccountClient falls back to the file-based
-        # session at session_path exactly as they always have.
-        session_string: str = str(raw.get("session_string", "")).strip()
+        # Load session_string from sessions.json (single source of truth)
+        # account.json no longer stores session_string
+        session_string: str = ""
+        sessions_file = folder / "sessions.json"
+        if sessions_file.exists():
+            try:
+                import json as json_lib
+                sessions_data = json_lib.loads(sessions_file.read_text(encoding="utf-8"))
+                if sessions_data.get("active") and sessions_data["active"].get("string"):
+                    candidate = sessions_data["active"]["string"]
+                    # sessions.json is the single source of truth - if present, it's valid
+                    if candidate:
+                        session_string = candidate
+            except Exception:
+                pass  # Fall back to empty string
+
+        # Optional (v3.2.15+). Rotation settings — rotation is MANDATORY (always enabled) v3.2.15+.
+        # The 'enabled' field was removed in v3.2.15; we ignore it for backward compatibility.
+        raw_rot = raw.get("rotation")
+        if isinstance(raw_rot, dict):
+            rotation = RotationSettings(
+                max_creations_per_24h=int(raw_rot.get("max_creations_per_24h", RotationSettings.max_creations_per_24h)),
+                probe_interval_s=int(raw_rot.get("probe_interval_s", RotationSettings.probe_interval_s)),
+                code_timeout_s=float(raw_rot.get("code_timeout_s", RotationSettings.code_timeout_s)),
+            )
+        else:
+            rotation = RotationSettings()
+
+        # Optional (v3.2.15+). 2FA configuration - stored directly in account.json as plaintext.
+        # Load from account.json if present.
+        two_fa = TwoFaConfig()
+        raw_two_fa = raw.get("two_fa")
+        if isinstance(raw_two_fa, dict):
+            two_fa = TwoFaConfig(password=str(raw_two_fa.get("password", "")))
+        elif isinstance(raw_two_fa, str):
+            # Backward compatibility: if it was a string (old format)
+            two_fa = TwoFaConfig(password=raw_two_fa)
 
         accounts.append(
             AccountConfig(
@@ -110,6 +145,8 @@ def discover_accounts(paths: Paths) -> list[AccountConfig]:
                 log_file=str(paths.logs / f"account{idx}.log"),
                 settings_dir=paths.settings / f"account{idx}",
                 session_string=session_string,
+                rotation=rotation,
+                two_fa=two_fa,
             )
         )
 

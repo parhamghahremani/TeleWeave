@@ -186,7 +186,7 @@ import os
 import socket
 import sqlite3
 from enum import Enum, auto
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Awaitable, Callable, Optional
 
 from loguru import logger as _loguru_core
 from telethon import errors
@@ -209,6 +209,13 @@ if TYPE_CHECKING:
     from Userbot.config.models import ConnectionSettings
     from Userbot.core.loader import AccountLoader
     from Userbot.core.telegram_client import AccountClient
+
+
+# Runtime import for RecoveryResult (used in type alias and logic)
+from Userbot.core.session_rotator import RecoveryResult
+
+# Type alias for the recovery hook (ADR-3)
+RecoveryHook = Callable[[BaseException], Awaitable[RecoveryResult]]
 
 
 # ── Fast-reconnect environment configuration (v3.1.1) ────────────────────────
@@ -342,7 +349,8 @@ async def detect_network_state(
 
     # Step 2: endpoint test (lightweight TCP connect) — target depends
     # on the connection mode (v3.2.7).
-    host, port = _probe_target(conn)
+    # v3.2.15 (Phase 3): Use dynamic DC ID for CF mode
+    host, port = _probe_target(conn, self._dc_id)
 
     # Step 2b: probe target selection can itself fail in an unimplemented
     # mode (cf before Phase 3) — treat that as UNKNOWN, not as an outage,
@@ -364,7 +372,7 @@ async def detect_network_state(
         return NetworkState.UNKNOWN
 
 
-def _probe_target(conn: ConnectionSettings | None) -> tuple[str | None, int]:
+def _probe_target(conn: ConnectionSettings | None, dc_id: int = 2) -> tuple[str | None, int]:
     """
     Resolve the probe (host, port) for *conn* without ever raising.
 
@@ -373,11 +381,13 @@ def _probe_target(conn: ConnectionSettings | None) -> tuple[str | None, int]:
     resolved yet (unimplemented cf, or a selector RuntimeError on a
     hand-mangled connection.json) yields (None, 0) — callers treat None
     as "can't classify" rather than as an outage.
+
+    v3.2.15 (Phase 3): Uses dynamic DC ID for CF mode.
     """
     from Userbot.core.connection_selector import probe_host_port
 
     try:
-        return probe_host_port(conn)
+        return probe_host_port(conn, dc_id)
     except Exception:
         return (None, 0)
 
@@ -407,7 +417,8 @@ async def _cheap_probe_online(
     Returns:
         True if the TCP connect succeeded, False otherwise.
     """
-    host, port = _probe_target(conn)
+    # v3.2.15 (Phase 3): Use dynamic DC ID for CF mode
+    host, port = _probe_target(conn, self._dc_id)
     if host is None:
         return False
     try:
@@ -467,6 +478,7 @@ class AccountReconnector:
         account_client: AccountClient,
         loader: AccountLoader,
         conn: ConnectionSettings | None = None,
+        recovery_hook: RecoveryHook | None = None,
     ) -> None:
         self._ac = account_client
         self._loader = loader
@@ -476,6 +488,8 @@ class AccountReconnector:
         # None → direct: pre-3.2.7 behavior for every existing construction
         # site; composition_root passes the real settings.
         self._conn: ConnectionSettings | None = conn
+        # v3.2.15 (Phase 3): DC ID for CF mode dynamic probe target
+        self._dc_id: int = 2
         self._running = False
         # v3.2.2 (B-26): the `_last_state` attribute was written on every
         # recovery cycle and never read by anything. The detected state is
@@ -486,6 +500,8 @@ class AccountReconnector:
         # v3.1.10: consecutive reconnects that found the account unauthorized;
         # drives the escalating wait in run(). Reset on a successful reconnect.
         self._auth_failures = 0
+        # Track whether we've already logged the initial auth loss (to avoid log spam)
+        self._auth_loss_logged: bool = False
 
         # v3.1.1: guards against a concurrent second call to
         # _recover_connection() while one is already in flight. Not fixing
@@ -499,6 +515,9 @@ class AccountReconnector:
         # sleep immediately instead of waiting out the full interval.
         self._disconnect_event: asyncio.Event = asyncio.Event()
         self._disconnect_watch_task: asyncio.Task | None = None
+
+        # Recovery hook for session rotation (ADR-3, Phase 1)
+        self._recovery_hook: RecoveryHook | None = recovery_hook
 
         # v3.1.9: use the project's logger factory instead of a raw
         # loguru `logger.bind()` call — see the module docstring's
@@ -552,16 +571,31 @@ class AccountReconnector:
                     # the module docstring. One clear line (no traceback: the
                     # cause is known) and a long, escalating wait, instead of
                     # falling into the catch-all's flat 5 s retry below.
+                    #
+                    # v3.2.15 (Phase 0): auth-loss log spam fix —
+                    # * First occurrence logs at ERROR (actionable signal).
+                    # * Subsequent re-checks log at DEBUG (noise reduction).
+                    # * We do NOT attempt to rebuild/reconnect here — the session
+                    #   is known dead, and dialing would only generate
+                    #   AuthKeyDuplicatedError / 406 on top. We just wait.
                     self._auth_failures += 1
                     delay = min(
                         _AUTH_FAILURE_BACKOFF_START * 2 ** (self._auth_failures - 1),
                         _AUTH_FAILURE_BACKOFF_MAX,
                     )
-                    self._log.error(
-                        "%s Re-checking in %d min (attempt %d) — or restart "
-                        "the bot after re-login to pick it up immediately.",
-                        exc, int(delay // 60), self._auth_failures,
-                    )
+                    if not self._auth_loss_logged:
+                        self._log.error(
+                            "%s Re-checking in %d min (attempt %d) — or restart "
+                            "the bot after re-login to pick it up immediately.",
+                            exc, int(delay // 60), self._auth_failures,
+                        )
+                        self._auth_loss_logged = True
+                    else:
+                        self._log.debug(
+                            "Auth loss re-check in %d min (attempt %d) — session "
+                            "still unauthorized, not attempting reconnect.",
+                            int(delay // 60), self._auth_failures,
+                        )
                     try:
                         await asyncio.sleep(delay)
                     except asyncio.CancelledError:
@@ -907,6 +941,27 @@ class AccountReconnector:
             # Wait before next cycle
             # v3.1.1: interruptible — see _handle_no_internet() above.
             await self._interruptible_backoff(min(30 * self._consecutive_failures, 300))
+        except _AuthorizationLost as exc:
+            # Authorization loss during retry — try recovery hook if available
+            if self._recovery_hook is not None:
+                self._log.info("Authorization lost during retry — invoking recovery hook")
+                try:
+                    result = await self._recovery_hook(exc)
+                    if result == RecoveryResult.RECOVERED:
+                        self._log.info("Recovery hook succeeded — session rotated, rebuilding client with new session")
+                        # Force rebuild with new session string from recovery hook
+                        # The recovery hook already updated the AccountClient's session string
+                        await self._rebuild_client_with_retry()
+                        return
+                    elif result == RecoveryResult.UNRECOVERABLE:
+                        self._log.error("Recovery hook reports unrecoverable — session dead")
+                        # Fall through to normal auth loss handling (escalating wait)
+                    else:  # DEFER
+                        self._log.debug("Recovery hook deferred — letting backoff handle it")
+                except Exception as hook_exc:
+                    self._log.exception("Recovery hook raised: %s", hook_exc)
+            # If no hook or hook didn't recover, re-raise for run() to handle
+            raise
 
     async def _rebuild_client_with_retry(self) -> None:
         """
@@ -1006,6 +1061,16 @@ class AccountReconnector:
 
             self._log.success("Reconnected and authorized.")
 
+            # v3.2.15 (Phase 3): Update DC ID for CF mode dynamic probe target
+            if self._conn is not None and self._conn.is_cf():
+                try:
+                    new_dc_id = await self._ac.get_user_dc_id()
+                    if new_dc_id != self._dc_id:
+                        self._log.info("[Account%d] DC ID updated: %d -> %d", self._cfg.index, self._dc_id, new_dc_id)
+                        self._dc_id = new_dc_id
+                except Exception as exc:
+                    self._log.warning("[Account%d] Failed to update DC ID: %s", self._cfg.index, exc)
+
             # Re-register all module handlers on the new client
             self._loader.reattach(new_client)
 
@@ -1016,6 +1081,7 @@ class AccountReconnector:
             # Reset failure counters and notify subscribers
             self._consecutive_failures = 0
             self._auth_failures = 0
+            self._auth_loss_logged = False
             self._notify(connected=True)
 
         except errors.AuthKeyError as exc:
@@ -1023,6 +1089,9 @@ class AccountReconnector:
             # (SESSION_REVOKED, AUTH_KEY_UNREGISTERED, etc.) are permanent
             # authorization losses. Tenacity must not retry — convert to
             # _AuthorizationLost so run() applies the escalating backoff.
+            # BUT: if recovery hook is available, let it handle the exception
+            # by raising _AuthorizationLost which will be caught by _handle_online
+            # and the hook will be invoked there.
             try:
                 await asyncio.wait_for(new_client.disconnect(), timeout=3.0)
             except Exception:

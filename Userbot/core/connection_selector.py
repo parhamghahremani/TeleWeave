@@ -37,7 +37,6 @@ Public API:
 """
 from __future__ import annotations
 
-import re
 from telethon.network.connection import ConnectionTcpFull
 
 from Userbot.config.models import ConnectionSettings
@@ -51,23 +50,7 @@ from Userbot.core.connection_ws import (
     ws_probe_target,
 )
 
-# Worker domain normalization: accept "domain", "domain/", "https://domain",
-# "https://domain/", and strip to bare hostname. Same pattern as
-# settings_menu/cli.py's _DOMAIN_CLEAN_RE.
-_WORKER_DOMAIN_RE = re.compile(
-    r"^\s*(?:https?://)?([a-z0-9.-]+?\.[a-z]{2,})\s*/?\s*$", re.IGNORECASE
-)
-
-
-def _normalize_worker_domain(domain: str) -> str:
-    """
-    Normalize a worker domain to bare hostname.
-    - Strips http:// or https:// prefix
-    - Strips trailing slash
-    - Returns lowercase bare hostname
-    """
-    m = _WORKER_DOMAIN_RE.match(domain)
-    return m.group(1).lower() if m else domain.lower().rstrip("/")
+from Userbot.core.domain_normalizer import normalize_worker_domain
 
 
 def connection_mode_kwargs(
@@ -120,7 +103,7 @@ def connection_mode_kwargs(
         # v3.2.10: Normalize worker domain to handle trailing slashes and http:// prefixes
         normalized_conn = conn
         if conn.cf_worker_domain:
-            normalized_domain = _normalize_worker_domain(conn.cf_worker_domain)
+            normalized_domain = normalize_worker_domain(conn.cf_worker_domain)
             if normalized_domain != conn.cf_worker_domain:
                 from Userbot.config.models import ConnectionSettings
                 normalized_conn = ConnectionSettings(
@@ -138,7 +121,7 @@ def connection_mode_kwargs(
     return {"connection": default_connection or ConnectionTcpFull}
 
 
-def probe_host_port(conn: ConnectionSettings) -> tuple[str, int]:
+def probe_host_port(conn: ConnectionSettings | None, dc_id: int = 2) -> tuple[str, int]:
     """
     The (host, port) the reconnector's cheap connectivity probes should
     test for THIS connection mode.
@@ -151,6 +134,8 @@ def probe_host_port(conn: ConnectionSettings) -> tuple[str, int]:
     "cf": the WebSocket endpoint the client will actually dial — the
     personal Worker's edge when one is configured, Telegram's own
     web endpoint otherwise (ws_probe_target in connection_ws.py).
+
+    v3.2.15 (Phase 3): Uses dynamic DC ID for CF mode.
 
     Telethon's Connection passes its probe destination as a (host, port)
     pair through to asyncio.open_connection (see Connection._connect),
@@ -165,7 +150,7 @@ def probe_host_port(conn: ConnectionSettings) -> tuple[str, int]:
         # Phase 3: probe exactly what the client will dial — the
         # Worker's edge (what must be reachable) or Telegram's own WS
         # endpoint when no Worker is configured.
-        return ws_probe_target(conn)
+        return ws_probe_target(conn, dc_id)
 
     # Direct/proxy TCP modes probe Telegram's DC2 IP on 443 (pre-3.2.7
     # behavior — same constant reconnector.py has always used).

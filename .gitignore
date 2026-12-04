@@ -55,15 +55,22 @@ desktop.ini
 # فایل های اضافی
 # ===============================
 update_github.bat
-userbot_own.zip
-userbot_own_v*.zip
-userbot_own_*.zip
+teleweave.zip
+teleweave_v*.zip
+teleweave_*.zip
 
 # ===============================
 # پوشه‌های موقت و بک‌آپ
 # ===============================
 extras/
 backups/
+
+# ===============================
+# Development artifacts (not for distribution)
+# ===============================
+tests/
+docs/
+.tools/
 
 # ===============================
 # Cloudflare Wrangler cache

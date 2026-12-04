@@ -53,6 +53,12 @@ from Userbot.core.loader import AccountLoader
 from Userbot.core.reconnector import AccountReconnector
 from Userbot.core.registry import AccountLoaderRegistry, AccountRegistry
 from Userbot.core.telegram_client import AccountClient
+from Userbot.core.session_rotator import SessionRotator, SessionRotatorConfig
+from Userbot.core.session_store import SessionStore
+from Userbot.core.creation_breaker import CreationBreaker
+from Userbot.core.notifier import Notifier
+from Userbot.core.health_monitor import HealthMonitor
+from Userbot.core.health_endpoint import create_health_endpoint
 
 log: logging.Logger
 
@@ -253,22 +259,68 @@ class CompositionRoot:
                     else:
                         await asyncio.sleep(min(2 ** attempt, 10))
 
-            # Step 4: Verify authorization (only if connected)
+            # Step 4: Set up session rotation infrastructure FIRST (needed for health updates)
+            log.info("[Account%d] Session rotation mandatory — initializing SessionRotator", acc_cfg.index)
+            session_store = SessionStore(acc_cfg.account_dir, acc_cfg.index)
+            rot_config = SessionRotatorConfig(
+                max_creations_per_24h=2,  # Hardcoded
+                probe_interval_s=0,  # Deprecated - standby is COLD, probe on-demand only
+                code_timeout_s=90.0,  # Hardcoded
+            )
+            # Real implementations
+            breaker = CreationBreaker(max_creations_per_24h=2)
+            notifier = Notifier()
+            health_monitor = HealthMonitor(acc_cfg.account_dir, acc_cfg.index, session_store)
+
+            # Load persisted breaker state
+            doc = await session_store.load()
+            if doc and doc.breaker:
+                breaker.load_state(doc.breaker)
+
+            # Verify authorization (only if connected)
             if client.is_connected():
                 try:
                     if not await asyncio.wait_for(client.is_user_authorized(), timeout=10.0):
                         log.warning("Not authorized — session may be invalid.")
+                    else:
+                        # Successfully connected and authorized — mark active session as healthy
+                        log.info("[Account%d] Successfully connected — marking active session healthy", acc_cfg.index)
+                        await session_store.mark("active", "healthy")
+                        await health_monitor.update()
                 except Exception as exc:
                     log.warning("Authorization check failed: %s", exc)
 
-            # Step 5: Run reconnector + file watcher concurrently
+            # Initialize session rotator
+            session_rotator = SessionRotator(
+                cfg=acc_cfg,
+                store=session_store,
+                ac=ac,
+                breaker=breaker,
+                notifier=notifier,
+                rotation_config=rot_config,
+                health_monitor=health_monitor,
+                reconnector=None,  # Set after reconnector created
+            )
+            recovery_hook = session_rotator.recover
+            # Ensure standby exists at startup (non-blocking)
+            await session_rotator.ensure_standby()
+            # Initial health.json write
+            await health_monitor.update()
+
+            # Step 6: Run reconnector + file watcher concurrently
             # v3.2.7: reconnector receives the connection settings too — its
             # cheap connectivity probes must test the endpoint the chosen
             # mode actually dials (e.g. a CF WebSocket host), otherwise a
             # Telegram-IP probe would misclassify a proxy-mode outage as
             # TELEGRAM_DOWN forever in a network where Telegram IPs are
             # blocked but the CF route works.
-            reconnector = AccountReconnector(ac, loader, self.connection_settings)
+            reconnector = AccountReconnector(ac, loader, self.connection_settings, recovery_hook)
+
+            # Link rotator to reconnector for health monitoring
+            if session_rotator:
+                session_rotator._reconnector = reconnector
+            # Probe loop REMOVED v3.2.15 - standby is COLD, probe on-demand only
+
             try:
                 await asyncio.gather(
                     reconnector.run(),
@@ -277,6 +329,8 @@ class CompositionRoot:
             except asyncio.CancelledError:
                 log.info("Shutdown requested.")
             finally:
+                # session_rotator.stop_probe_loop() REMOVED v3.2.15 - no probe loop
+                pass
                 if client and client.is_connected():
                     try:
                         await client.disconnect()

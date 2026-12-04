@@ -62,7 +62,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-import re
 import sys
 from pathlib import Path
 
@@ -72,6 +71,7 @@ from Userbot.config.loader import (
     save_connection_settings,
 )
 from Userbot.config.models import ConnectionSettings, Paths
+from Userbot.core.domain_normalizer import clean_worker_domain
 
 # ── Enable ANSI colors on Windows 10+ (same trick as cli.py) ─────────────────
 if sys.platform == "win32":
@@ -84,14 +84,6 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 
 _MAX_RETRIES = 5
 _PROBE_TIMEOUT = 5.0
-
-# A worker domain as the user might paste it: tolerate a scheme prefix,
-# a trailing slash or path, and stray whitespace. Everything the
-# transport itself needs is the bare hostname (ConnectionWsViaWorker
-# builds wss://<domain>/<dc-host>/apiws itself).
-_DOMAIN_CLEAN_RE = re.compile(
-    r"^\s*(?:https?://)?([a-z0-9.-]+?\.[a-z]{2,})\s*/?\s*$", re.IGNORECASE
-)
 
 
 # ── Terminal Colors (same palette as account_management/cli.py) ──────────────
@@ -239,8 +231,14 @@ def _edit_socks5(conn: ConnectionSettings) -> ConnectionSettings:
         return conn
 
     print(f"  {C.DIM}If your server has no username/password, leave both empty.{C.RESET}")
+    print(f"  {C.DIM}If password is set, username MUST also be set.{C.RESET}")
     user = _ask("Username (optional)", default=conn.socks_user)
     password = _ask("Password (optional)", default=conn.socks_pass, secret=True)
+
+    # Validate: if password is set, username must also be set
+    if password and not user:
+        _err("Password requires a username. Please provide a username.")
+        return conn
 
     return ConnectionSettings(
         # A host was just given, so socks5 is clearly the intent — set the
@@ -252,12 +250,6 @@ def _edit_socks5(conn: ConnectionSettings) -> ConnectionSettings:
         socks_pass=password,
         cf_worker_domain=conn.cf_worker_domain,
     )
-
-
-def _clean_worker_domain(raw: str) -> str | None:
-    """Normalize a pasted worker URL to the bare hostname, or None."""
-    m = _DOMAIN_CLEAN_RE.match(raw)
-    return m.group(1).lower() if m else None
 
 
 def _edit_cf_worker_domain(conn: ConnectionSettings) -> ConnectionSettings | None:
@@ -289,7 +281,7 @@ def _edit_cf_worker_domain(conn: ConnectionSettings) -> ConnectionSettings | Non
         if not raw:
             _info("Cancelled — nothing changed.")
             return None
-        domain = _clean_worker_domain(raw)
+        domain = clean_worker_domain(raw)
         if domain:
             return _switch_mode(conn, "cf", cf_worker_domain=domain)
         _err(f"Not a bare hostname (no http://, no path, no www). (Attempt {attempt}/{_MAX_RETRIES})")
@@ -577,7 +569,7 @@ async def _run_command(argv: list[str]) -> int:
         return 0
     if cmd == "set-cf-worker":
         if len(argv) > 1:
-            domain = _clean_worker_domain(argv[1])
+            domain = clean_worker_domain(argv[1])
             if not domain:
                 _err(f"Invalid domain: '{argv[1]}' — pass the bare hostname, no http://, no path.")
                 return 2
@@ -600,6 +592,9 @@ async def _run_command(argv: list[str]) -> int:
                 return 2
             user = argv[3] if len(argv) > 3 else ""
             password = argv[4] if len(argv) > 4 else ""
+            if password and not user:
+                _err("Password requires a username. Please provide a username as the 4th argument.")
+                return 2
             _save(paths, ConnectionSettings(
                 mode="socks5",
                 socks_host=host,

@@ -13,6 +13,7 @@ and the help texts to ``info.py``.
 from __future__ import annotations
 
 import asyncio
+import time
 
 from telethon import TelegramClient, events
 from telethon.tl.types import User
@@ -41,6 +42,9 @@ from Userbot.modules.packages.auto_clearer.filters import (
 # `self._log` to write to.
 log = get_logger(__name__)
 
+# Bot detection cache TTL (1 hour)
+_BOT_CACHE_TTL = 3600.0
+
 
 # ── Module ───────────────────────────────────────────────────────────────────
 
@@ -59,7 +63,7 @@ class AutoClearer(Module):
         # See _effective() and the module docstring's "Settings precedence"
         # section for why the old full-snapshot design was wrong.
         self._bots:     dict[int, dict[str, dict]]   = {}
-        self._cache:    dict[int, object]            = {}
+        self._cache:    dict[int, tuple[object, float]] = {}  # (entity, timestamp)
         self._settings_file = self.cfg.settings_dir / "autoclear.json"
 
     def setup(self, client: TelegramClient) -> None:
@@ -68,6 +72,11 @@ class AutoClearer(Module):
         self._add_handler(client, events.NewMessage(outgoing=True),  self._on_outgoing)
         self._add_handler(client, events.NewMessage(outgoing=True),  self._on_command)
         self._log_info("AutoClearer ready.")
+
+    def teardown(self) -> None:
+        """Clean up on module unload."""
+        self._cache.clear()
+        self._log_info("AutoClearer cache cleared.")
 
     # ── Settings persistence ──────────────────────────────────────────────
 
@@ -232,12 +241,17 @@ class AutoClearer(Module):
 
     async def _is_bot_chat(self, client: TelegramClient, chat_id: int) -> User | None:
         """Return the User entity if chat_id is a bot, else None."""
+        now = time.time()
         if chat_id in self._cache:
-            ent = self._cache[chat_id]
-            return ent if isinstance(ent, User) and ent.bot else None
+            ent, ts = self._cache[chat_id]
+            # Check TTL
+            if now - ts < _BOT_CACHE_TTL:
+                return ent if isinstance(ent, User) and ent.bot else None
+            # Expired - remove from cache
+            del self._cache[chat_id]
         try:
             ent = await client.get_entity(chat_id)
-            self._cache[chat_id] = ent
+            self._cache[chat_id] = (ent, now)
             return ent if isinstance(ent, User) and ent.bot else None
         except Exception as exc:
             log.debug("[Account%d] _is_bot_chat(%s): %s", self.cfg.index, chat_id, exc)
@@ -245,7 +259,7 @@ class AutoClearer(Module):
 
     # ── Auto-delete on message ────────────────────────────────────────────
 
-    async def _try_auto_delete(self, event, is_outgoing: bool) -> None:
+    async def _try_auto_delete(self, event, is_outgoing: bool, me_id: int | None = None) -> None:
         """Check all active filters and delete the message if any match."""
         msg = event.message
         if msg is None:
@@ -290,7 +304,8 @@ class AutoClearer(Module):
         for ftype, cfg in settings.items():
             if not cfg["state"]:
                 continue
-            if not _scope_matches(cfg["scope"], is_outgoing):
+            # Pass message and me_id to _scope_matches for correct scope evaluation
+            if not _scope_matches(cfg["scope"], msg, me_id):
                 continue
             if _message_matches_filter(msg, ftype):
                 await safe_delete(event.client, event.chat_id, msg.id)
@@ -300,7 +315,8 @@ class AutoClearer(Module):
         await self._try_auto_delete(event, is_outgoing=False)
 
     async def _on_outgoing(self, event) -> None:
-        await self._try_auto_delete(event, is_outgoing=True)
+        me_id = await self._get_me_id(event.client)
+        await self._try_auto_delete(event, is_outgoing=True, me_id=me_id)
 
     # ── Command handling ──────────────────────────────────────────────────
 
@@ -461,9 +477,13 @@ class AutoClearer(Module):
         Example: `autoclear txt on 1` (bot messages only) would retroactively
         delete the user's own text messages too. Now `_scope_matches()` is
         called identically to how it is called in `_try_auto_delete()`.
+
+        v3.2.15 (Phase 2 Task 2.3): Fixed scope logic to use from_id for
+        incoming messages instead of relying only on msg.out.
         """
         ids: list[int] = []
         history_limit = self.context.settings.history_limit
+        me_id = await self._get_me_id(client)
         try:
             # v3.0.9: wait_time mirrors clearer.py's FloodWait mitigation
             # for large scans, applied consistently here too.
@@ -478,8 +498,8 @@ class AutoClearer(Module):
                     if not cfg["state"]:
                         continue
                     # F1: Respect the configured scope during historical cleanup.
-                    # msg.out is True when the message was sent by this account.
-                    if not _scope_matches(cfg["scope"], bool(getattr(msg, "out", False))):
+                    # Pass msg and me_id for correct scope evaluation
+                    if not _scope_matches(cfg["scope"], msg, me_id):
                         continue
                     if _message_matches_filter(msg, ftype):
                         ids.append(msg.id)

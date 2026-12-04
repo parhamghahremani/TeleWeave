@@ -5,6 +5,65 @@ Format follows [Semantic Versioning](https://semver.org): **MAJOR.MINOR.PATCH**
 
 ---
 
+## [3.2.15] — 2026-12-03
+
+**Source:** AI + project owner — Mandatory dual-session rotation for ALL accounts, simplified 2FA storage, automated standby creation. Phase 0 fixes + Phase 1-4 session rotation implementation.
+
+### ✨ Added
+- **Mandatory session rotation** for ALL accounts (no `rotation.enabled` setting)
+- **Dual-session architecture**: Active (in use) + Standby (COLD, offline) — failover only
+- **Automated standby creation** via `SessionRotator` using 2FA password from `account.json`
+- **2FA password stored directly in `account.json`** (simple plaintext, no passphrase/vault/wrapped_passphrase)
+- **Full relogin fixed**: Uses separate temp client for code request, reads code from active session (42777/777000)
+- **Standard relogin auto-uses stored 2FA** from `account.json` (no manual entry if stored)
+- **Health monitoring**: `health.json` with active/standby status, breaker state, rotation count
+- **Notifier**: Real-time alerts via Telegram Bot API (optional)
+- **CreationBreaker**: Rate-limits session creations (2 per 24h)
+- **On-demand probe only**: Standby is COLD, no periodic probe loop (resource efficient)
+
+### 🔧 Fixed
+- **AuthRestartError in full relogin**: Fixed by using temp client for SendCodeRequest (doesn't invalidate active session)
+- **Account.json backups removed during relogin**: Sessions stored in `sessions.json` (single source of truth)
+- **Active session health updated at startup**: Marks session healthy after successful connect
+- **Standby health verified at startup**: Probes existing standby, recreates if unhealthy
+- **Process lock** (`core/process_lock.py`): Exclusive flock/msvcrt lock on `data/teleweave.lock` at startup prevents duplicate instances
+- **Auth-loss log spam** (`core/reconnector.py`): Log `AuthKeyDuplicatedError` / `UnauthorizedError` at ERROR once per outage, then demote to DEBUG
+- **CLI field preservation** (`account_management/cli.py`): Edit flow now reads-modifies-writes and preserves unknown keys
+- **Staggered account start** (`app/composition_root.py`): ≥2 s delay between account startups to avoid thundering herd
+
+### 🗂️ Schema Changes
+- `account.json`: Added `two_fa.password` (plaintext), removed `session_string`, `rotation`, `has_2fa`
+- `sessions.json` (v1): `active`, `standby` (slot, string, created_at, status, last_probe_ok), `rotation_count`, `last_rotation`, `breaker`
+- `health.json` (v1): Real-time health snapshot for external monitoring
+
+### 📋 CLI Updates
+- Edit option 3: View/update 2FA password directly in `account.json`
+- Re-login: Full (auto code via active session) or Standard (phone + stored 2FA)
+- Verify: Connects to Telegram to validate session
+- List: Shows session status from `sessions.json` (single source of truth)
+
+---
+
+## [3.2.14] — 2026-12-01
+
+**Source:** AI + project owner — Phase 0: Root-cause mitigation & noise reduction for session rotation system.
+
+### 🔧 Fixed
+- **Process lock** (`core/process_lock.py`): Exclusive flock/msvcrt lock on `data/teleweave.lock` at startup prevents duplicate instances — likely root cause of simultaneous `AuthKeyDuplicatedError` across accounts.
+- **Auth-loss log spam** (`core/reconnector.py`): Log `AuthKeyDuplicatedError` / `UnauthorizedError` at ERROR **once per outage**, then demote to DEBUG; skip dead-key dial attempts while auth state is LOST.
+- **CLI field preservation** (`account_management/cli.py`): Edit flow now reads-modifies-writes and preserves unknown keys (`backup_session_string`, `two_fa_password`, `session_state`, `rotation`).
+- **Staggered account start** (`app/composition_root.py`): ≥2 s delay between account startups to avoid thundering herd on Telegram.
+
+### 📦 Added
+- `core/process_lock.py` — Single-instance lock (POSIX flock / Windows msvcrt), auto-released on process death.
+- `RotationSettings` dataclass in `config/models.py` (additive, default disabled = v1 behavior).
+- Optional `rotation` dict in `account.json` — ignored by v3.2.14, forward-compatible.
+
+### 🎯 Phase 0 Goal
+Measure `AuthKeyDuplicatedError` rate for one week **before** building rotation machinery. If rate drops to ~0, the lock alone solved the root cause (overlapping processes).
+
+---
+
 ## [3.2.14] — 2026-12-01
 
 **Source:** AI + project owner — File format filtering for `clearer` module.

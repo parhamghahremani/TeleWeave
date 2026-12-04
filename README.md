@@ -78,7 +78,7 @@ Termux/Debian/Ubuntu), see the [Quick Start](#quick-start) section below.
 A professional, async, hot-reload-capable Telegram account management system
 built with Python 3.11+ and [Telethon](https://docs.telethon.dev/).
 
-**Current version:** `3.2.14`
+**Current version:** `3.2.15`
 
 See [CHANGELOG.md](CHANGELOG.md) for the full history.
 
@@ -506,3 +506,169 @@ based on strict priority. This ensures consistent behavior across all modules
 | 6 | `other` | Sticker, voice, contact, location, poll, etc. |
 
 ### Example Classification
+
+A message with photo + caption + link → **`pic`** (photo beats link)
+A document with video attribute → **`vid`** (video beats file)
+A text message with URL entity → **`link`** (link beats txt)
+
+---
+
+## Session Rotation (v3.2.15+)
+
+**Mandatory dual-session rotation for ALL accounts — no opt-out.**
+
+### How It Works
+- Every account maintains **Active** + **Standby** sessions
+- Standby is **COLD (offline)** — only connects during failover
+- Automatic failover: Active dies → Standby promoted instantly → New Standby created in background
+- Staggered startup (2s delay per account) prevents thundering herd
+
+### Files
+| File | Purpose |
+|------|---------|
+| `account.json` | Full credentials (phone, 2FA password, app_id/hash) for login/relogin |
+| `sessions.json` | Session strings only (active + standby), rotation count, circuit breaker state |
+
+### 2FA Handling
+- 2FA password stored **plaintext in `account.json`** (simplified per user requirement)
+- Automated standby creation reads 2FA from `account.json` and uses code from Telegram service messages (42777/777000) via active session
+
+### Circuit Breaker
+- `CreationBreaker` limits session creations to **2 per 24 hours** (persistent, survives restarts)
+- Prevents Telegram rate limiting on automated standby creation
+
+### Monitoring
+- Health endpoint: `GET /health/account/{index}` shows `rotation_count`, `has_standby`, `breaker.state`
+- Notifier alerts on failover (Telegram message to owner)
+
+---
+
+## Connection Modes (v3.2.7+)
+
+System-wide setting — one mode for all accounts and login clients.
+
+### Three Modes
+| Mode | Description |
+|------|-------------|
+| **Direct** (default) | Plain MTProto TCP to Telegram DCs |
+| **SOCKS5** | Telethon native proxy through your SOCKS5 server |
+| **CF Proxy** | MTProto over WebSocket via Cloudflare (two sub-routes): |
+| | • **Without Worker**: Telegram's `*.web.telegram.org` (zero-config) |
+| | • **With Worker**: Your personal relay Worker for networks blocking official endpoints |
+
+### Management
+- Interactive: `python settings.py` (single keypress menu)
+- CLI: `python settings.py set-cf-worker your-worker.workers.dev`
+- Test: `python settings.py test` (verifies WS handshake on exact route)
+- Stored in `data/connection.json` — applies system-wide
+
+### Personal Relay Worker (Optional)
+Deploy `cloudflare/tg-relay-worker.js` to Cloudflare Workers, then configure hostname in settings. No API keys needed — free tier sufficient.
+
+---
+
+## Auto-Leave & Folder Management (join_left module)
+
+### Auto-Leave
+- Tracks all joined chats with timestamps
+- Leaves chats older than `auto_leave_days` (configurable)
+- Runs every 6 hours, paced with FloodWait protection
+- Also reconciles folders (hides archived chats) on every cycle
+
+### Folder System
+- Creates `joined`, `joined2`, `joined3`... folders (Telegram limit: 100 chats/folder)
+- Auto-adds joined chats to folders
+- Manual reset: `.folder_reset` in Saved Messages
+- Race-condition free: folder lock prevents auto-leave vs manual conflicts
+
+### Invite Link Cache
+- Caches resolved invite links (hash → username)
+- **Valid links**: 6 hour TTL
+- **Bad/expired links**: 5 minute TTL (prevents retry storms)
+
+---
+
+## Troubleshooting
+
+See [Troubleshooting Guide](docs/troubleshooting.md) for:
+- AuthKeyDuplicatedError → process lock, single instance
+- FloodWait → reconnector backoff, join_left smart delays
+- CF mode failures → probe target, worker domain, SSL
+- 2FA issues → account.json, relogin flows
+- Session rotation not working → breaker, 2FA, active session health
+- Log rotation PermissionError (Windows)
+- Auto-leave / folder issues
+- AutoClearer scope logic
+- Installation problems
+
+Quick health check:
+```bash
+curl http://localhost:8080/health | jq .
+```
+
+---
+
+## Health Endpoint API
+
+See [Health Endpoint API Documentation](docs/api/health-endpoint.md) for:
+- `GET /health` — overall system status (liveness probe)
+- `GET /health/account/{index}` — per-account detail (readiness probe)
+- `GET /health/ready` — readiness (all accounts connected)
+- `GET /health/live` — liveness (process alive)
+- Kubernetes integration examples
+- Prometheus metrics (planned)
+
+---
+
+## Architecture Decision Records
+
+See [ADR-3: Session Rotation](docs/adr/ADR-3-session-rotation.md) for the design rationale behind mandatory dual-session rotation.
+
+---
+
+## FAQ
+
+**Q: Why mandatory rotation (no `rotation.enabled`)?**
+A: Optional rotation was disabled by users, leaving them vulnerable. VPN/proxy instability makes rotation essential.
+
+**Q: Why plaintext 2FA in account.json?**
+A: User explicitly requested: "Store 2FA password directly in account.json as plaintext, no passphrase/vault/wrapped_passphrase complexity."
+
+**Q: Why COLD standby (not hot)?**
+A: Hot standby doubles resource usage and AuthKeyDuplicatedError risk. Cold standby only connects on failover.
+
+**Q: How does code retrieval work for standby creation?**
+A: Active session reads login code directly from Telegram service messages (42777/777000) — only strategy, no SMS/Bot API fallback.
+
+**Q: What if CreationBreaker is open (2/24h limit)?**
+A: Standby creation deferred with warning. Next attempt after 24h from first creation, or manual `verify --create-standby`.
+
+**Q: Does CF mode work on Termux?**
+A: Yes — WebSocket transport is dependency-free (no external libs), works on bare Python install.
+
+**Q: How to migrate from old single-session setup?**
+A: Automatic on first v3.2.15 startup — active session promoted, standby created automatically. No manual migration needed.
+
+**Q: What Python version is required?**
+A: Python 3.11+ (uses `slots=True` dataclasses, `match` statements, native union types).
+
+**Q: Can I run multiple accounts on different connection modes?**
+A: No — connection mode is system-wide (one process, one mode). All accounts + login clients use same mode.
+
+---
+
+## Versioning Guide
+
+- **VERSION** file: single source of truth (read by `__init__.py`, `pyproject.toml`, install scripts)
+- **CHANGELOG.md**: all changes, reverse chronological
+- **Semantic versioning**: MAJOR.MINOR.PATCH
+  - MAJOR: breaking changes (rare)
+  - MINOR: new features, significant fixes
+  - PATCH: bug fixes only
+- Current: **3.2.15** — all changes in this version
+
+---
+
+## License
+
+MIT — see [LICENSE](LICENSE) if present.

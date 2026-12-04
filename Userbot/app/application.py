@@ -12,6 +12,8 @@ Startup order:
 Signal handling:
 - Ctrl+C  / SIGINT  → Graceful shutdown (normal exit)
 - SIGTERM           → Graceful shutdown (Unix supervisors, Docker, Termux)
+- SIGBREAK (Windows) → Graceful shutdown (Ctrl+Break)
+- CTRL_C_EVENT (Windows) → Graceful shutdown (Ctrl+C in console)
 
 Connection:
 - Direct connection only (no proxy support)
@@ -29,9 +31,20 @@ import signal
 import sys
 from pathlib import Path
 
+# Windows signal handling
+if sys.platform == "win32":
+    try:
+        import win32api
+        import win32con
+    except ImportError:
+        win32api = None
+        win32con = None
+
 from Userbot.app.composition_root import CompositionRoot
 from Userbot.core.logging_setup import get_logger
+from Userbot.core.process_lock import acquire_process_lock, release_process_lock
 from Userbot.core.watcher import setup_watchers
+from Userbot.core.health_endpoint import create_health_endpoint
 
 # v3.1.9: module-level logger for the two call sites below
 # (_request_shutdown() and main()) that run outside any account's
@@ -67,6 +80,14 @@ class Application:
         """Equivalent of the original main.py's `_main()`."""
         log = self.root.bootstrap()
 
+        # Acquire single-instance process lock before any client connections
+        acquire_process_lock(self.root.paths)
+
+        # ── Optional HTTP health endpoint ──────────────────────────
+        self._health_endpoint = create_health_endpoint(self.root.paths.base)
+        if self._health_endpoint:
+            await self._health_endpoint.start()
+
         # ── File watchers (independent of account startup order) ───
         self._watcher_observer = setup_watchers(
             accounts_dir=self.root.paths.accounts,
@@ -75,40 +96,55 @@ class Application:
         )
         log.info("File watchers active.")
 
-        # ── SIGTERM handler (Unix supervisors, Docker, Termux) ──────
+        # ── Signal handlers (Unix: SIGTERM; Windows: SIGBREAK, CTRL_C_EVENT) ──────
         # asyncio handles SIGINT (Ctrl+C) natively by raising
         # KeyboardInterrupt inside asyncio.run(). SIGTERM needs an
         # explicit handler so supervisors / `kill` / Docker stop
         # also trigger a clean shutdown rather than an abrupt exit.
+        loop = asyncio.get_running_loop()
+
+        def _schedule_shutdown():
+            _request_shutdown(loop)
+
         if sys.platform != "win32":
-            loop = asyncio.get_running_loop()
-            # v3.0.12: this used to register a SIGTERM handler here that
-            # referenced an undefined `_cancel_all_tasks` name (flagged by
-            # ruff). It was harmless in practice — `add_signal_handler`
-            # replaces rather than stacks handlers for the same signal, and
-            # the single handler registered below always won — but it was
-            # genuinely dead/broken code left over from an earlier draft.
-            # Removed; `_request_shutdown` below is the one real handler and
-            # already does the correct `asyncio.all_tasks()` + `task.cancel()`
-            # work. This is a separate cancellation layer from the
-            # `except asyncio.CancelledError` block further down: SIGTERM
-            # cancels every task on the loop (including this one), which
-            # propagates into `run()`'s own `gather()` as CancelledError,
-            # which then does its own targeted cancel/gather of just the
-            # per-account tasks for orderly per-account cleanup.
+            # Unix: SIGTERM (supervisors, Docker, Termux)
             loop.add_signal_handler(
                 signal.SIGTERM,
-                lambda: _request_shutdown(loop),
+                _schedule_shutdown,
             )
+        else:
+            # Windows: SIGBREAK (Ctrl+Break) and CTRL_C_EVENT (Ctrl+C in console)
+            # These are not standard POSIX signals, so we use win32api if available
+            if win32api is not None:
+                def _windows_ctrl_handler(ctrl_type):
+                    if ctrl_type in (win32con.CTRL_C_EVENT, win32con.CTRL_BREAK_EVENT):
+                        _schedule_shutdown()
+                        return True  # Indicate we handled it
+                    return False  # Let system handle other events
 
-        # ── Start all accounts concurrently — all are equal ─────────
-        tasks = [
-            asyncio.create_task(
+                try:
+                    win32api.SetConsoleCtrlHandler(_windows_ctrl_handler, True)
+                    log.info("Windows console control handler registered (Ctrl+C, Ctrl+Break)")
+                except Exception as exc:
+                    log.warning("Failed to register Windows console control handler: %s", exc)
+            else:
+                log.info("pywin32 not available; Windows Ctrl+Break handling disabled")
+
+        # ── Start all accounts with staggered delays — all are equal ─────────
+        # v3.2.15 (Phase 0): Stagger account connections by >= 2s to avoid
+        # hitting Telegram rate limits (AuthKeyDuplicatedError / FloodWait)
+        # when multiple accounts on the same IP connect simultaneously.
+        accounts = list(self.root.account_registry.all())
+        tasks = []
+        for i, acc in enumerate(accounts):
+            task = asyncio.create_task(
                 self.root.start_account(acc),
                 name=f"account{acc.index}",
             )
-            for acc in self.root.account_registry.all()
-        ]
+            tasks.append(task)
+            # Stagger subsequent accounts by 2 seconds
+            if i < len(accounts) - 1:
+                await asyncio.sleep(2.0)
 
         try:
             await asyncio.gather(*tasks)
@@ -126,6 +162,9 @@ class Application:
                 except Exception:
                     pass
                 self._watcher_observer = None
+            if self._health_endpoint:
+                await self._health_endpoint.stop()
+            release_process_lock()
 
 
 def _request_shutdown(loop: asyncio.AbstractEventLoop) -> None:

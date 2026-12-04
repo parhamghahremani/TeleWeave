@@ -222,6 +222,11 @@ class AutoForwarder(Module):
         if msg is None:
             return
 
+        # Guard: client may be disconnected during reconnection
+        client = event.client
+        if client is None or not client.is_connected():
+            return
+
         # فقط چت‌های خصوصی
         chat = await event.get_chat()
         if not isinstance(chat, User):
@@ -288,19 +293,21 @@ class AutoForwarder(Module):
             if bid in self._timers:
                 self._timers[bid].cancel()
                 self._timers.pop(bid, None)
-            self._timers[bid] = asyncio.create_task(
+            task = asyncio.create_task(
                 self._flush(event.client, bid, immediate=True),
                 name=f"autofor_flush_a{self.cfg.index}_b{bid}",
             )
+            self._timers[bid] = task
             return
 
         # ریست timer
         if bid in self._timers:
             self._timers[bid].cancel()
-        self._timers[bid] = asyncio.create_task(
+        task = asyncio.create_task(
             self._flush(event.client, bid, immediate=False),
             name=f"autofor_flush_a{self.cfg.index}_b{bid}",
         )
+        self._timers[bid] = task
 
     async def _flush(
         self,
@@ -312,12 +319,15 @@ class AutoForwarder(Module):
         پیام‌های queue شده را گروه‌بندی کرده و به همان چت بات ارسال می‌کند.
         سپس پیام‌های اصلی را حذف می‌کند.
         """
-        if not immediate:
-            await asyncio.sleep(_GROUP_DELAY)
+        try:
+            if not immediate:
+                await asyncio.sleep(_GROUP_DELAY)
 
-        queue = self._queues.pop(bot_id, [])
-        self._timers.pop(bot_id, None)
-        self._queued_ids.pop(bot_id, None)
+            queue = self._queues.pop(bot_id, [])
+            self._queued_ids.pop(bot_id, None)
+        finally:
+            # Ensure timer is removed even if task is cancelled or crashes before pop
+            self._timers.pop(bot_id, None)
 
         if not queue:
             return

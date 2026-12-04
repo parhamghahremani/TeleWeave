@@ -85,7 +85,11 @@ CATCH_UP: bool = True
 
 # ── Connection info builder ──────────────────────────────────────────────────
 
-def _build_connection_kwargs(cfg: AccountConfig, conn: ConnectionSettings) -> dict:
+def _build_connection_kwargs(
+    cfg: AccountConfig,
+    conn: ConnectionSettings,
+    session_override: str | None = None,
+) -> dict:
     """
     Build the kwargs dict for TelegramClient constructor.
 
@@ -95,18 +99,23 @@ def _build_connection_kwargs(cfg: AccountConfig, conn: ConnectionSettings) -> di
     fallback for every missing/inconsistent setting) the transport is
     exactly what 3.2.6 used, ConnectionTcpFull with no proxy kwarg.
 
-    Session source (v3.1.3+): if cfg.session_string is set (populated by
-    account_management/cli.py, either from a fresh login or from an
-    imported string session), it takes priority and the client connects
-    via telethon.sessions.StringSession — no local .session file is
-    touched. Otherwise, falls back to the file-based session at
-    cfg.session_path exactly as before. Accounts created before v3.1.3
-    always have an empty session_string, so their behavior is unchanged.
+    Session source (v3.2.15+): priority order:
+    1. session_override (from rotation failover)
+    2. cfg.session_string (from sessions.json via AccountConfig)
+    3. cfg.session_path (file-based fallback)
+    If a string session is used, connects via telethon.sessions.StringSession
+    — no local .session file is touched. Otherwise, falls back to the
+    file-based session at cfg.session_path exactly as before.
 
     Returns:
         Dict ready to be unpacked into TelegramClient(**kwargs).
     """
-    session = StringSession(cfg.session_string) if cfg.session_string else cfg.session_path
+    # session_override (from rotation) takes priority, then cfg.session_string (from sessions.json)
+    # sessions.json is the single source of truth for sessions (v3.2.15+)
+    # If session_string is set in AccountConfig, it's a valid StringSession (no heuristics needed)
+    session_source = session_override or cfg.session_string or ""
+    is_string_session = bool(session_source)
+    session = StringSession(session_source) if is_string_session else cfg.session_path
     kwargs = {
         "session":               session,
         "api_id":                cfg.api_id,
@@ -172,14 +181,18 @@ class AccountClient:
         Returns:
             The newly created TelegramClient (also stored in self.client).
         """
-        kwargs = _build_connection_kwargs(self.cfg, self.conn)
+        session_str = self._get_session_for_build()
+        kwargs = _build_connection_kwargs(self.cfg, self.conn, session_str)
         self.client = TelegramClient(**kwargs)
-        session_source = "string session" if self.cfg.session_string else "file session"
+        if session_str and session_str != self.cfg.session_path:
+            source = "override (rotation)" if session_str != self.cfg.session_string else "string session"
+        else:
+            source = "file session"
         log.info(
             "[Account%d] Client built — %s (%s).",
             self.cfg.index,
             self.conn.describe(),
-            session_source,
+            source,
         )
         return self.client
 
@@ -200,6 +213,82 @@ class AccountClient:
         # Clear old reference (reconnector already disconnected it)
         self.client = None
         return self.build()
+
+    # ── Session rotation support (v3.2.15+) ──────────────────────────────────
+
+    _override_session_string: str | None = None
+
+    def use_session_string(self, session_string: str) -> None:
+        """
+        Override the session string for the next build/rebuild.
+
+        Called by SessionRotator after a successful failover to make
+        the next rebuild use the promoted standby session string.
+        The override persists until the next successful build() call,
+        at which point it is consumed and cleared.
+
+        Args:
+            session_string: The promoted session string to use.
+        """
+        self._override_session_string = session_string
+        log.info(
+            "[Account%d] Session override set for next build (rotation).",
+            self.cfg.index,
+        )
+
+    def _get_session_for_build(self) -> str | str:
+        """
+        Get the session to use for building the client.
+
+        Priority:
+        1. Override session string (from rotation failover)
+        2. Config session_string (from sessions.json via AccountConfig)
+        3. File session path (fallback)
+
+        sessions.json is the single source of truth (v3.2.15+) so no heuristic
+        validation is needed for session_string.
+        """
+        if self._override_session_string is not None:
+            override = self._override_session_string
+            self._override_session_string = None  # Consume it
+            return override
+        # sessions.json is the single source of truth - if session_string is set, it's valid
+        session_string = self.cfg.session_string
+        if session_string:
+            return session_string
+        return self.cfg.session_path
+
+    async def get_user_dc_id(self) -> int:
+        """
+        Get the user's Telegram DC ID.
+
+        Uses the connected client's GetConfigRequest to fetch the DC ID.
+        This is used by CF mode to probe the correct WebSocket endpoint.
+
+        Returns:
+            DC ID (1-5). Returns 2 as fallback if detection fails.
+        """
+        if self.client is None or not self.client.is_connected():
+            log.warning("[Account%d] Cannot get DC ID: client not connected", self.cfg.index)
+            return 2  # Default fallback
+
+        try:
+            from telethon.tl.functions.help import GetConfigRequest
+            result = await self.client(GetConfigRequest())
+            # GetConfigRequest returns a Config object with dc_options
+            # Find the dc_option for this client's DC
+            if hasattr(result, 'dc_options') and result.dc_options:
+                for dc_opt in result.dc_options:
+                    if dc_opt.ip_address == self.client.session.server_address:
+                        return dc_opt.id
+            # Fallback: try to get from session
+            if hasattr(self.client.session, 'dc_id') and self.client.session.dc_id:
+                return self.client.session.dc_id
+        except Exception as exc:
+            log.warning("[Account%d] Failed to get DC ID from GetConfigRequest: %s", self.cfg.index, exc)
+
+        log.warning("[Account%d] Could not detect DC ID, using fallback DC 2", self.cfg.index)
+        return 2
 
 
 # v3.2.2 (B-22): `build_temp_client()` was removed. It had ZERO call sites

@@ -41,3 +41,10 @@ tenacity>=8.2.0
 # Advanced structured logging with auto-rotation and filtering
 # Replaces stdlib logging for better debugging in unstable networks
 loguru>=0.7.0
+
+# ── Cryptography ─────────────────────────────────────────────
+
+# Required by Telethon for MTProto encryption (AES, RSA, etc.)
+# Note: On Termux/ARM, may require rust/cargo for building from source
+# Pre-built wheels available for most platforms
+cryptography>=42.0.0

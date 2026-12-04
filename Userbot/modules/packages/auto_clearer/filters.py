@@ -62,14 +62,37 @@ def _default_entry() -> dict[str, dict]:
 
 # ── Scope check helper ───────────────────────────────────────────────────────
 
-def _scope_matches(scope: int, is_outgoing: bool) -> bool:
-    """Return True if the scope allows deletion for this message direction."""
+def _scope_matches(scope: int, msg, me_id: int | None = None) -> bool:
+    """
+    Return True if the scope allows deletion for this message.
+
+    Args:
+        scope: 1=bot messages, 2=self messages, 3=both
+        msg: The message object
+        me_id: The current account's user ID (required for scope 2 incoming check)
+
+    Scope logic:
+    - 1 (bot): delete incoming messages in bot chats (from the bot)
+    - 2 (self): delete outgoing messages (msg.out) OR incoming from self (msg.from_id == me_id)
+    - 3 (both): delete all
+
+    Note: This function assumes the chat is a bot chat (validated by _is_bot_chat
+    before calling). In a bot chat, incoming messages are from the bot.
+    """
     if scope == 1:
-        return not is_outgoing   # bot messages only
+        # Scope 1 (bot): Only delete incoming messages (from the bot in a bot chat)
+        return not getattr(msg, "out", False)
     if scope == 2:
-        return is_outgoing       # user messages only
+        # Scope 2 (self): Delete if outgoing OR incoming from self
+        if getattr(msg, "out", False):
+            return True
+        if me_id is not None:
+            from_id = getattr(msg, "from_id", None)
+            if from_id and hasattr(from_id, "user_id"):
+                return from_id.user_id == me_id
+        return False
     if scope == 3:
-        return True              # both
+        return True  # Delete all
     return False
 
 

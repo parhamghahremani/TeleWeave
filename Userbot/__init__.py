@@ -54,7 +54,8 @@ _version_file = Path(__file__).parent.parent / "VERSION"
 # v3.2.12: bumped to 3.2.12 (migration finalization)
 # v3.2.13: bumped to 3.2.13 (TeleWeave migration complete)
 # v3.2.14: bumped to 3.2.14 (file format filters for clearer module)
-_FALLBACK_VERSION = "3.2.14"
+# v3.2.15: bumped to 3.2.15 (Mandatory dual-session rotation, simplified 2FA, auto standby)
+_FALLBACK_VERSION = "3.2.15"
 
 try:
     __version__ = _version_file.read_text(encoding="utf-8").strip() or _FALLBACK_VERSION

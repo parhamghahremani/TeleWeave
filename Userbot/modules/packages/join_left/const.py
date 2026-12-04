@@ -44,8 +44,12 @@ _COOLDOWN_LONG       = 120.0
 _BATCHES_BEFORE_LONG = 3
 _JITTER_FACTOR       = 0.20  # ±20% random jitter
 
-# Invite cache TTL: 6 hours
+# Invite cache TTL: 6 hours (for valid links)
 _INVITE_CACHE_TTL   = 6 * 3600
+
+# Short TTL for known bad/expired links (5 minutes)
+# Prevents repeated attempts on expired links while allowing revalidation if link is renewed
+_INVITE_CACHE_SHORT_TTL = 5 * 60
 
 # Req 5: per-entity FloodWait retry cap — prevents infinite loops on
 # pathological cases. After this many FloodWaits on the same entity,

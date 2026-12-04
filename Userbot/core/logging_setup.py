@@ -85,11 +85,20 @@ Three independent fixes, none requiring a new dependency:
 from __future__ import annotations
 
 import logging
+import os
 import sys
 from pathlib import Path
 from typing import Any
 
 from loguru import logger
+
+# Windows-safe rotation: use `delay=True` to open file lazily and avoid
+# permission errors during rotation when antivirus/indexer holds the file.
+# Loguru's default rotation uses os.rename which fails on Windows if
+# another process has the file open. Using `delay=True` + larger rotation
+# size reduces frequency. For production Windows, consider external
+# log rotation (logrotate via WSL, or NSSM service wrapper).
+_WINDOWS_SAFE_ROTATION = os.name == "nt"
 
 # â”€â”€ Telethon Noise Filter â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
@@ -152,6 +161,19 @@ _TERMINAL_DEMOTE_PATTERNS: tuple[str, ...] = (
     "got difference for account",
 )
 
+# v3.2.15+: Patterns to SUPPRESS entirely from file logs (Telethon protocol spam)
+# These are extremely verbose DEBUG-level protocol messages that provide no value
+# in production and cause log rotation spam on Windows.
+# Matching is case-insensitive.
+_FILE_SUPPRESS_PATTERNS: tuple[str, ...] = (
+    "assigned msg_id",
+    "getting difference for channel",
+    "got difference for channel",
+    "getting difference for account",
+    "got difference for account",
+    "timeout waiting for updates expired",
+)
+
 
 def _is_terminal_noise(message: str) -> bool:
     """B-JL-05: Check if a message should be suppressed from terminal output."""
@@ -163,6 +185,14 @@ def _should_demote_to_debug(message: str) -> bool:
     v3.2.12: Case-insensitive matching."""
     lowered = message.lower()
     return any(pattern in lowered for pattern in _TERMINAL_DEMOTE_PATTERNS)
+
+
+def _should_suppress_in_file(message: str) -> bool:
+    """v3.2.15+: Check if a message should be suppressed entirely from file logs.
+    These are extremely verbose Telethon protocol messages that provide no
+    operational value and cause log rotation spam on Windows."""
+    lowered = message.lower()
+    return any(pattern in lowered for pattern in _FILE_SUPPRESS_PATTERNS)
 
 class InterceptHandler(logging.Handler):
     """
@@ -344,13 +374,14 @@ def setup(
         colorize=True,
         backtrace=False,
         diagnose=False,
-        filter=lambda record: "name" in record["extra"],
+        filter=lambda record: "name" in record["extra"] and not _should_suppress_in_file(record["message"]),
     )
 
     # â”€â”€ Console handler for intercepted logs (telethon, etc.) â”€â”€
     # v3.2.10: Respect terminal_level so external library connection logs
     # (e.g., "Connecting to wss://...", "Connection to ... complete!") only
     # appear in terminal when DEBUG is enabled, matching the main app sink.
+    # v3.2.15+: Also suppress verbose Telethon protocol spam entirely.
     logger.add(
         sys.stderr,
         format=(
@@ -363,7 +394,7 @@ def setup(
         colorize=True,
         backtrace=False,
         diagnose=False,
-        filter=lambda record: "name" not in record["extra"] and not _is_terminal_noise(record["message"]),
+        filter=lambda record: "name" not in record["extra"] and not _is_terminal_noise(record["message"]) and not _should_suppress_in_file(record["message"]),
     )
 
     # â”€â”€ File handler (main log) â”€â”€
@@ -376,16 +407,19 @@ def setup(
             str(log_path),
             format="{time:YYYY-MM-DD HH:mm:ss} | {level: <8} | {extra[name]} | {message}",
             level=log_level.upper(),
-            rotation="10 MB",
+            rotation="50 MB",  # Larger rotation = fewer rotations = less Windows lock contention
             retention="7 days",
             compression="zip",
             encoding="utf-8",
             backtrace=False,
             diagnose=False,
-            filter=lambda record: "name" in record["extra"],
+            filter=lambda record: "name" in record["extra"] and not _should_suppress_in_file(record["message"]),
             # v3.1.9: offload file I/O to a background thread so it
             # can never block the event loop (see module docstring).
             enqueue=True,
+            # v3.2.15+: Windows-safe rotation - delay opening file until first write
+            # reduces chance of rename collision with antivirus/indexer
+            delay=_WINDOWS_SAFE_ROTATION,
         )
 
         # Third-party/intercepted logs (no 'name' in extra) — written to same
@@ -396,14 +430,15 @@ def setup(
             str(log_path),
             format="{time:YYYY-MM-DD HH:mm:ss} | {level: <8} | {name} | {message}",
             level=log_level.upper(),
-            rotation="10 MB",
+            rotation="50 MB",  # Larger rotation = fewer rotations = less Windows lock contention
             retention="7 days",
             compression="zip",
             encoding="utf-8",
             backtrace=False,
             diagnose=False,
-            filter=lambda record: "name" not in record["extra"],
+            filter=lambda record: "name" not in record["extra"] and not _should_suppress_in_file(record["message"]),
             enqueue=True,
+            delay=_WINDOWS_SAFE_ROTATION,
         )
 
     _configured = True
@@ -482,20 +517,23 @@ def add_account_handler(
         return (
             "name" in record["extra"]
             and record["extra"].get("account") == _idx
+            and not _should_suppress_in_file(record["message"])
         )
 
     handler_id = logger.add(
         str(log_path),
         format="{time:YYYY-MM-DD HH:mm:ss} | {level: <8} | {extra[name]} | {message}",
         level=log_level.upper(),
-        rotation="10 MB",
+        rotation="50 MB",
         retention="7 days",
         compression="zip",
         encoding="utf-8",
         filter=_account_filter,
-        # v3.1.9: see the main file sink above â€” same non-blocking
+        # v3.1.9: see the main file sink above — same non-blocking
         # rationale applies per-account.
         enqueue=True,
+        # v3.2.15+: Windows-safe rotation
+        delay=_WINDOWS_SAFE_ROTATION,
     )
 
     _account_handlers[account_index] = handler_id

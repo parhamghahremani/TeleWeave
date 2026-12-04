@@ -14,7 +14,7 @@ loading side effects have been moved out.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 # ── Directory layout ──────────────────────────────────────────────────────────
@@ -208,6 +208,41 @@ class ConnectionSettings:
 # ── AccountConfig ─────────────────────────────────────────────────────────────
 
 @dataclass(frozen=True, slots=True)
+class RotationSettings:
+    """
+    Session rotation configuration (v3.2.15+).
+
+    Rotation is MANDATORY for all accounts (enabled by default, non-configurable).
+    The 'enabled' field was removed in v3.2.15 — rotation is always on.
+    This dataclass exists only for backward compatibility when loading old
+    account.json files that may have had a rotation section.
+
+    Attributes:
+        max_creations_per_24h: Circuit breaker limit for automated standby creation (hardcoded: 2).
+        probe_interval_s:     Deprecated — periodic standby probe removed (standby is COLD, probe on-demand only).
+        code_timeout_s:       Timeout for automated login code extraction (seconds) (hardcoded: 90).
+    """
+    # enabled field REMOVED — rotation is always enabled for all accounts
+    max_creations_per_24h: int   = 2
+    probe_interval_s:     int   = 0  # deprecated, unused (standby is COLD)
+    code_timeout_s:       float = 90.0
+
+
+@dataclass(frozen=True, slots=True)
+class TwoFaConfig:
+    """
+    2FA configuration (v3.2.15+ simplified).
+
+    Stores the 2FA password directly in account.json for simple automated standby creation.
+    No passphrase, no vault, no encryption — direct plaintext storage for simplicity.
+
+    Attributes:
+        password: The 2FA password from Telegram (if 2FA is enabled).
+    """
+    password: str = ""
+
+
+@dataclass(frozen=True, slots=True)
 class AccountConfig:
     """
     Immutable configuration snapshot for a single Telegram account.
@@ -225,16 +260,20 @@ class AccountConfig:
         log_file:     Absolute path to the per-account log file.
         settings_dir: Absolute path to the per-account settings directory.
         session_string: Optional Telethon StringSession value, loaded
-                      from account.json's "session_string" field (added
-                      in v3.1.3). When set (non-empty), core/telegram_client.py
+                      from sessions.json's active session (v3.2.15+).
+                      sessions.json is now the single source of truth for
+                      sessions. account.json no longer stores session_string.
+                      When set (non-empty), core/telegram_client.py
                       connects via StringSession instead of the file-based
                       session at session_path — session_path is still
                       always populated for backward compatibility (e.g.
                       account_management/cli.py's file-session tooling)
                       but is simply not used to build the client in that
-                      case. When unset (the default — every account.json
-                      created before v3.1.3 has no such field), behavior
-                      is 100% identical to before this field existed.
+                      case.
+        rotation:     Optional session rotation settings (v3.2.15+).
+                      Defaults to RotationSettings() which is disabled.
+        two_fa:       Optional 2FA configuration (v3.2.15+ simplified).
+                      Stores the 2FA password directly for automated standby creation.
     """
     index:          int
     account_dir:    Path
@@ -245,6 +284,8 @@ class AccountConfig:
     log_file:       str
     settings_dir:   Path
     session_string: str = ""
+    rotation:       RotationSettings = field(default_factory=RotationSettings)
+    two_fa:         TwoFaConfig = field(default_factory=TwoFaConfig)
 
 
 __all__ = ["Paths", "Settings", "AccountConfig", "ConnectionSettings", "CONNECTION_MODES"]

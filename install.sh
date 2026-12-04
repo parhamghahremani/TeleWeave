@@ -14,12 +14,18 @@ set -Eeuo pipefail
 # -----------------------------------------------------------------------------
 # Configuration
 # -----------------------------------------------------------------------------
-REPO_URL="https://github.com/parhamghahremani/TeleWeave.git"
+# REPO_URL can be overridden via environment variable or --repo-url argument
+REPO_URL="${REPO_URL:-https://github.com/parhamghahremani/TeleWeave.git}"
 REPO_NAME="TeleWeave"
 INSTALL_DIR="${HOME}/${REPO_NAME}"
 LAUNCHER_NAME="teleweave"
 
+# Detect Termux (multiple indicators for reliability)
 if [[ -n "${PREFIX:-}" && "$PREFIX" == *"com.termux"* ]] && command -v pkg >/dev/null 2>&1; then
+  IS_TERMUX=true
+  PLATFORM="termux"
+  BIN_DIR="${PREFIX}/bin"
+elif [[ -n "${TERMUX_VERSION:-}" ]] && command -v pkg >/dev/null 2>&1; then
   IS_TERMUX=true
   PLATFORM="termux"
   BIN_DIR="${PREFIX}/bin"
@@ -93,10 +99,10 @@ get_realpath() {
   local path="$1"
   if command -v realpath >/dev/null 2>&1; then
     realpath "$path"
+  elif command -v readlink >/dev/null 2>&1 && readlink -f "$path" 2>/dev/null; then
+    readlink -f "$path"
   else
-    readlink -f "$path" 2>/dev/null || {
-      (cd "$(dirname "$path")" && printf '%s/%s\n' "$(pwd -P)" "$(basename "$path")")
-    }
+    (cd "$(dirname "$path")" && printf '%s/%s\n' "$(pwd -P)" "$(basename "$path")")
   fi
 }
 
@@ -252,7 +258,8 @@ install_python_and_git() {
     log "Updating Termux package index..."
     pkg update -y || warn "Termux package index update failed; continuing with installed package metadata."
     log "Ensuring Python and Git are installed..."
-    pkg install -y python git || die "Could not install Python and Git with pkg."
+    # In Termux: python includes venv, pip is in python-pip
+    pkg install -y python git python-pip || die "Could not install Python and Git with pkg."
   elif command -v apt-get >/dev/null 2>&1; then
     local -a SUDO=()
     if [[ "$EUID" -ne 0 ]]; then
@@ -280,7 +287,8 @@ install_python_and_git() {
 install_build_toolchain() {
   if $IS_TERMUX; then
     log "Installing native build tools for Termux..."
-    pkg install -y clang make libffi openssl \
+    # Termux: python includes headers, libffi-dev -> libffi, libssl-dev -> openssl
+    pkg install -y clang make libffi openssl python \
       || { warn "Could not install the Termux native build tools."; return 1; }
   elif command -v apt-get >/dev/null 2>&1; then
     local -a SUDO=()
@@ -1077,6 +1085,41 @@ main() {
   log "Detected platform: ${PLATFORM}"
   check_required_tools
 
+  # Parse --repo-url argument (must be before any git operations)
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --repo-url)
+        shift
+        [[ $# -gt 0 ]] || die "--repo-url requires a URL argument"
+        REPO_URL="$1"
+        log "Using custom REPO_URL: ${REPO_URL}"
+        ;;
+      --help|-h)
+        cat <<EOF
+Usage: install.sh [options]
+
+Options:
+  --repo-url <url>   Custom Git repository URL (default: https://github.com/parhamghahremani/TeleWeave.git)
+  --help, -h         Show this help
+
+Environment variables:
+  REPO_URL           Same as --repo-url (argument takes precedence)
+  SKIP_VENV=true     Skip Python/venv setup (for testing)
+
+Examples:
+  curl -fsSL .../install.sh | bash
+  REPO_URL=https://github.com/yourfork/TeleWeave ./install.sh
+  ./install.sh --repo-url https://github.com/yourfork/TeleWeave
+EOF
+        exit 0
+        ;;
+      *)
+        die "Unknown argument: $1. Use --help for usage."
+        ;;
+    esac
+    shift
+  done
+
   # Skip Python/git installation if SKIP_VENV is set (used for testing)
   if [[ "${SKIP_VENV:-false}" == "true" ]]; then
     log "SKIP_VENV=true: skipping Python/git installation"
@@ -1531,9 +1574,14 @@ LAUNCHER_BODY
       ok "Installation complete. Run: ${LAUNCHER_NAME}"
       ;;
     *)
-      warn "Installation complete, but ${BIN_DIR} is not currently on PATH."
-      printf 'Add this line to ~/.bashrc or ~/.zshrc:\n  export PATH=%q:"$PATH"\n' "$BIN_DIR"
-      printf 'Then open a new terminal and run: %s\n' "$LAUNCHER_NAME"
+      # In Termux, PREFIX/bin is always on PATH, so this shouldn't happen
+      if $IS_TERMUX; then
+        ok "Installation complete. Run: ${LAUNCHER_NAME}"
+      else
+        warn "Installation complete, but ${BIN_DIR} is not currently on PATH."
+        printf 'Add this line to ~/.bashrc or ~/.zshrc:\n  export PATH=%q:"$PATH"\n' "$BIN_DIR"
+        printf 'Then open a new terminal and run: %s\n' "$LAUNCHER_NAME"
+      fi
       ;;
   esac
 }
