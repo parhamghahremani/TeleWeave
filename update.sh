@@ -147,7 +147,8 @@ ok "No tracked local modifications found."
 assert_protected_paths_safe
 
 # -----------------------------------------------------------------------------
-# 2. Fetch and validate branch ancestry. No hard reset is ever used.
+# 2. Fetch and validate branch ancestry. No hard reset is ever used
+#    unless explicitly requested via --force or interactive prompt.
 # -----------------------------------------------------------------------------
 log "Fetching latest code from origin..."
 git -C "$INSTALL_DIR" fetch --prune origin \
@@ -161,7 +162,34 @@ git -C "$INSTALL_DIR" show-ref --verify --quiet "$REMOTE_REF" \
 
 AHEAD_COUNT="$(git -C "$INSTALL_DIR" rev-list --count "${REMOTE_REF}..HEAD")"
 if [[ "$AHEAD_COUNT" != "0" ]]; then
-  die "Local branch '${BRANCH}' has ${AHEAD_COUNT} commit(s) not present on origin/${BRANCH}. Push or intentionally reconcile them before updating. No local commits were discarded."
+  # Show the local commits that would be discarded
+  warn "Local branch '${BRANCH}' has ${AHEAD_COUNT} commit(s) not present on origin/${BRANCH}:"
+  git -C "$INSTALL_DIR" log --oneline "${REMOTE_REF}..HEAD" | sed 's/^/         /'
+
+  # Check for --force / -y flag (non-interactive mode)
+  if [[ "${UPDATE_FORCE:-0}" == "1" || "${FORCE:-0}" == "1" ]]; then
+    log "Forced mode enabled — discarding local commits and resetting to origin/${BRANCH}..."
+    git -C "$INSTALL_DIR" reset --hard "$REMOTE_REF" \
+      || die "Failed to reset local branch to origin/${BRANCH}."
+    ok "Local branch reset to origin/${BRANCH}."
+  else
+    # Interactive prompt (only if stdin is a TTY)
+    if [[ -t 0 ]]; then
+      printf '%b[PROMPT]%b Discard these %s commit(s) and reset to origin/%s? [y/N]: ' "$Y" "$R" "$AHEAD_COUNT" "$BRANCH" >&2
+      read -r REPLY
+      if [[ "$REPLY" =~ ^[Yy]$ ]]; then
+        log "Discarding local commits and resetting to origin/${BRANCH}..."
+        git -C "$INSTALL_DIR" reset --hard "$REMOTE_REF" \
+          || die "Failed to reset local branch to origin/${BRANCH}."
+        ok "Local branch reset to origin/${BRANCH}."
+      else
+        die "Update aborted. Local commits preserved. Push them or reconcile manually, then retry."
+      fi
+    else
+      # Non-TTY (CI, cron, pipe) — refuse by default
+      die "Local branch '${BRANCH}' has ${AHEAD_COUNT} commit(s) not on origin/${BRANCH}. Non-interactive mode: refusing to discard. Use UPDATE_FORCE=1 or run interactively to force reset."
+    fi
+  fi
 fi
 
 assert_remote_does_not_track_protected_paths "$REMOTE_REF"
