@@ -45,6 +45,6 @@ loguru>=0.7.0
 # ── Cryptography ─────────────────────────────────────────────
 
 # Required by Telethon for MTProto encryption (AES, RSA, etc.)
-# Note: On Termux/ARM, may require rust/cargo for building from source
-# Pre-built wheels available for most platforms
-cryptography>=42.0.0
+# v3.2.15: pinned <42.0.0 to avoid Rust/Cargo build on Termux/ARM (no pre-built wheels)
+# cryptography 41.x has pre-built wheels for aarch64, no Rust needed
+cryptography>=41.0.0,<42.0.0
