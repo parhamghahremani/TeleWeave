@@ -42,7 +42,3 @@ tenacity>=8.2.0
 # Replaces stdlib logging for better debugging in unstable networks
 loguru>=0.7.0
 
-# ── Cryptography ─────────────────────────────────────────────
-
-# Required by Telethon for MTProto encryption (AES, RSA, etc.)
-cryptography>=41.0.0
