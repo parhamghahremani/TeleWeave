@@ -1041,14 +1041,6 @@ async def _setup_rotation_for_account(index: int, account_dir: Path, session_str
         conn_settings = load_connection_settings(Paths.from_base(BASE_DIR))
         ac = AccountClient(acc_cfg, conn_settings)
 
-        # Connect to make active session available for code retrieval
-        client = ac.build()
-        try:
-            await asyncio.wait_for(client.connect(), timeout=30.0)
-            _ok("Active session verified for automated code retrieval")
-        except Exception as e:
-            _warn(f"Could not connect active session: {e}")
-
         # Load breaker state
         doc = await session_store.load()
         if doc and doc.breaker:
