@@ -670,8 +670,7 @@ class SessionRotator:
         Uses the existing healthy client to fetch messages from Telegram code senders.
         Checks both 42777 (Iran/region) and 777000 (global official) since
         Telegram may send via SentCodeTypeApp (to 777000) or via SMS/42777.
-        Uses get_messages() with InputPeerUser which works for service accounts
-        (no get_entity needed, no entity cache resolution required).
+        Resolves entities first to get correct access_hash for service accounts.
         No external bot, no SMS API needed.
 
         Returns the extracted code string, or None if not found.
@@ -680,37 +679,39 @@ class SessionRotator:
             log.debug(f"[Account{self._cfg.index}] Active session not available for code retrieval")
             return None
 
-        from telethon.tl.types import InputPeerUser
         import re
         code_pattern = re.compile(r'\b(\d{5})\b')
         start_time = time.time()
 
-        # Check both code senders: 42777 (regional) and 777000 (global official)
-        # Telegram may use either depending on SentCodeType (App vs SMS vs Flashcall)
-        # Use InputPeerUser directly to avoid entity resolution issues with service accounts
-        sender_peers = [
-            InputPeerUser(user_id=42777, access_hash=0),
-            InputPeerUser(user_id=777000, access_hash=0),
-        ]
+        # Resolve service account peers to get correct access_hash
+        # Service accounts (777000, 42777) need proper InputPeer from get_entity
+        sender_peers = []
+        for user_id in (42777, 777000):
+            try:
+                entity = await self._ac.client.get_entity(user_id)
+                sender_peers.append(entity)
+                log.debug(f"[Account{self._cfg.index}] Resolved service account {user_id}: {type(entity).__name__}")
+            except Exception as exc:
+                log.debug(f"[Account{self._cfg.index}] Failed to resolve service account {user_id}: {exc}")
+
+        if not sender_peers:
+            log.warning(f"[Account{self._cfg.index}] No service accounts resolved for code retrieval")
+            return None
 
         try:
             while time.time() - start_time < timeout:
                 for peer in sender_peers:
                     try:
-                        # Use get_messages with InputPeerUser directly (works for service accounts)
                         messages = await self._ac.client.get_messages(peer, limit=10)
                         for msg in messages:
                             if hasattr(msg, 'message') and msg.message:
                                 match = code_pattern.search(msg.message)
                                 if match:
                                     code = match.group(1)
-                                    log.info(f"[Account{self._cfg.index}] Retrieved code via active session from {peer.user_id}: {code}")
+                                    log.info(f"[Account{self._cfg.index}] Retrieved code via active session from {peer.user_id if hasattr(peer, 'user_id') else peer}: {code}")
                                     return code
-                                else:
-                                    # Debug: log message content for troubleshooting
-                                    log.debug(f"[Account{self._cfg.index}] Message from {peer.user_id}: {msg.message[:100]}")
                     except Exception as exc:
-                        log.debug(f"[Account{self._cfg.index}] Failed to read from {peer.user_id}: {exc}")
+                        log.debug(f"[Account{self._cfg.index}] Failed to read from peer: {exc}")
                         continue
 
                 await asyncio.sleep(1)  # Poll every second

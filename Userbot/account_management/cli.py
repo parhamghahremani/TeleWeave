@@ -1541,12 +1541,23 @@ async def _action_relogin_full(idx: int, account_dir: Path, cfg: dict) -> None:
 
         # NOW fetch the code from the ACTIVE session (which stayed connected)
         # Check both 42777 (regional) and 777000 (global official)
+        # Resolve service account peers to get correct access_hash
         code = None
         code_pattern = re.compile(r'\b(\d{5})\b')
-        sender_peers = [
-            InputPeerUser(user_id=42777, access_hash=0),
-            InputPeerUser(user_id=777000, access_hash=0),
-        ]
+        sender_peers = []
+        for user_id in (42777, 777000):
+            try:
+                entity = await active_client.get_entity(user_id)
+                sender_peers.append(entity)
+            except Exception:
+                pass
+
+        if not sender_peers:
+            _err("Could not resolve service accounts for code retrieval.")
+            _info("Falling back to standard relogin...")
+            await active_client.disconnect()
+            await _action_relogin_standard(idx, account_dir, cfg)
+            return
 
         start_time = time.time()
         timeout = 60.0  # 60 seconds to retrieve code
@@ -1561,7 +1572,8 @@ async def _action_relogin_full(idx: int, account_dir: Path, cfg: dict) -> None:
                             match = code_pattern.search(msg.message)
                             if match:
                                 code = match.group(1)
-                                _ok(f"Code retrieved automatically from {peer.user_id}: {code}")
+                                peer_id = peer.user_id if hasattr(peer, 'user_id') else peer
+                                _ok(f"Code retrieved automatically from {peer_id}: {code}")
                                 break
                 except Exception:
                     continue
