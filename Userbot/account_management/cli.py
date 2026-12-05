@@ -1066,10 +1066,10 @@ async def _setup_rotation_for_account(index: int, account_dir: Path, session_str
         )
 
         _info("Creating NEW standby session (different auth key)...")
-        # Force create a new standby (not just check existing)
+        # Fire-and-forget background standby creation (non-blocking)
         try:
-            await session_rotator._create_standby()
-            _ok("New standby session created successfully!")
+            asyncio.create_task(session_rotator._create_standby_background())
+            _ok("Standby creation started in background.")
         except Exception as exc:
             _warn(f"Standby creation will happen on bot startup: {exc}")
         await health_monitor.update()

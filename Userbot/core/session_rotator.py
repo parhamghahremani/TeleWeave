@@ -723,6 +723,20 @@ class SessionRotator:
             log.warning(f"[Account{self._cfg.index}] Active session code read failed: {exc}")
             return None
 
+    async def _create_standby_background(self) -> None:
+        """
+        Fire-and-forget standby creation for non-blocking setup.
+        Runs in background, logs result but doesn't block caller.
+        """
+        try:
+            # Use shorter timeout for background creation
+            original_timeout = self._rot_config.code_timeout_s
+            self._rot_config.code_timeout_s = min(self._rot_config.code_timeout_s, 30.0)
+            await self._create_standby()
+            self._rot_config.code_timeout_s = original_timeout
+        except Exception as exc:
+            log.warning(f"[Account{self._cfg.index}] Background standby creation failed: {exc}")
+
 
     # ── Helpers ────────────────────────────────────────────────────────────────
 
