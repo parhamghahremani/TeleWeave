@@ -66,6 +66,16 @@ from pathlib import Path
 
 from Userbot import __version__
 
+# -- Session rotation imports (v3.2.15+) -----------------------------------------
+from Userbot.core.session_rotator import SessionRotator, SessionRotatorConfig
+from Userbot.core.session_store import SessionStore
+from Userbot.core.creation_breaker import CreationBreaker
+from Userbot.core.notifier import Notifier
+from Userbot.core.health_monitor import HealthMonitor
+from Userbot.config.loader import load_connection_settings
+from Userbot.config.models import Paths, AccountConfig, TwoFaConfig
+from Userbot.core.telegram_client import AccountClient
+
 # -- Enable ANSI colors on Windows 10+ ------------------------------------------
 if sys.platform == "win32":
     os.system("")
@@ -969,15 +979,6 @@ async def _setup_rotation_for_account(index: int, account_dir: Path, session_str
     - Checks 2FA password in account.json for automated standby creation
     - Triggers automatic standby creation via SessionRotator
     """
-    from Userbot.core.session_rotator import SessionRotator, SessionRotatorConfig
-    from Userbot.core.session_store import SessionStore
-    from Userbot.core.creation_breaker import CreationBreaker
-    from Userbot.core.notifier import Notifier
-    from Userbot.core.health_monitor import HealthMonitor
-    from Userbot.config.loader import load_connection_settings
-    from Userbot.config.models import Paths, AccountConfig, TwoFaConfig
-    from Userbot.core.telegram_client import AccountClient
-
     print()
     _warn("Session rotation is MANDATORY for all accounts (v3.2.15+).")
     _info("2FA password is stored directly in account.json for automated standby creation.")
