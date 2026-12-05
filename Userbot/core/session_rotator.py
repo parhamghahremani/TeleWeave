@@ -122,7 +122,9 @@ class SessionRotator:
         on the `not authorized` branch and `AuthKeyError` branch.
 
         Strategy for IP change scenarios (v3.2.15+):
-        1. If non-DUPLICATED auth loss (likely IP change), wait 60s before failover
+        1. For all auth loss kinds (including DUPLICATED), wait 60s before failover
+           AuthKeyDuplicatedError can indicate IP change rather than true duplication,
+           so waiting gives Telegram time to normalize the new IP.
         2. After wait, probe standby — if healthy, promote it
         3. If standby dead, try emergency standby creation (breaker bypass)
         4. Returns RECOVERED if failover succeeded, UNRECOVERABLE if no recovery possible.
@@ -141,12 +143,13 @@ class SessionRotator:
                     )
                     return RecoveryResult.UNRECOVERABLE
 
-                # For non-duplicated auth loss (likely IP change), wait 60s before failover
-                # This gives Telegram time to normalize the new IP without revoking all sessions
-                if kind != AuthLossKind.DUPLICATED:
-                    log.info("[Account%d] Non-duplicated auth loss (likely IP change) — waiting 60s before failover attempt",
-                             self._cfg.index)
-                    await asyncio.sleep(60)
+                # For IP change resilience: wait 60s for ALL auth loss kinds (including DUPLICATED)
+                # AuthKeyDuplicatedError (406) can occur when Telegram sees the same auth key
+                # from a new IP — it's not necessarily true session duplication. Waiting gives
+                # Telegram time to normalize the new IP without revoking all sessions.
+                log.info("[Account%d] Auth loss detected (kind=%s) — waiting 60s before failover attempt for IP change resilience",
+                         self._cfg.index, kind.name)
+                await asyncio.sleep(60)
 
                 doc = await self._store.load()
                 if doc is None or doc.standby is None:

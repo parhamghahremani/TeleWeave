@@ -267,8 +267,21 @@ class SessionStore:
                 self._release_write()
 
     async def _swap_roles_internal(self, reason: str) -> SessionsDoc:
-        """Internal implementation without locking."""
-        doc = await self.load()
+        """Internal implementation without locking. Reads directly to avoid deadlock (write lock held)."""
+        # Read directly without calling load() to avoid deadlock (we hold write lock)
+        doc = None
+        try:
+            stat = self._path.stat()
+            if stat.st_mtime == self._cached_mtime and self._cached_doc is not None:
+                doc = self._cached_doc
+            else:
+                raw = json.loads(self._path.read_text(encoding="utf-8"))
+                doc = self._parse_doc(raw)
+                self._cached_doc = doc
+                self._cached_mtime = stat.st_mtime
+        except (OSError, json.JSONDecodeError):
+            doc = None
+
         if doc is None or doc.active is None or doc.standby is None:
             raise RuntimeError("Cannot swap: both active and standby must exist")
 
@@ -326,8 +339,21 @@ class SessionStore:
                 self._release_write()
 
     async def _set_active_internal(self, string: str) -> SessionsDoc:
-        """Internal implementation without locking."""
-        doc = await self.load()
+        """Internal implementation without locking. Reads directly to avoid deadlock (write lock held)."""
+        # Read directly without calling load() to avoid deadlock (we hold write lock)
+        doc = None
+        try:
+            stat = self._path.stat()
+            if stat.st_mtime == self._cached_mtime and self._cached_doc is not None:
+                doc = self._cached_doc
+            else:
+                raw = json.loads(self._path.read_text(encoding="utf-8"))
+                doc = self._parse_doc(raw)
+                self._cached_doc = doc
+                self._cached_mtime = stat.st_mtime
+        except (OSError, json.JSONDecodeError):
+            doc = None
+
         now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
         if doc is None:
@@ -385,14 +411,27 @@ class SessionStore:
                 self._release_write()
 
     async def _set_standby_internal(self, string: str) -> SessionsDoc:
-        """Internal implementation without locking."""
-        doc = await self.load()
-        now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        """Internal implementation without locking. Reads directly to avoid deadlock (write lock held)."""
+        # Read directly without calling load() to avoid deadlock (we hold write lock)
+        doc = None
+        try:
+            stat = self._path.stat()
+            if stat.st_mtime == self._cached_mtime and self._cached_doc is not None:
+                doc = self._cached_doc
+            else:
+                raw = json.loads(self._path.read_text(encoding="utf-8"))
+                doc = self._parse_doc(raw)
+                self._cached_doc = doc
+                self._cached_mtime = stat.st_mtime
+        except (OSError, json.JSONDecodeError):
+            doc = None
 
         if doc is None:
             # First time - create active from the running session string?
             # This is called after manual creation; we'll set standby only.
             raise RuntimeError("Cannot set standby: no active session exists (call load first)")
+
+        now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
         # Determine which slot to use for standby
         used_slot = doc.active.slot if doc.active else "A"
@@ -435,10 +474,25 @@ class SessionStore:
                 self._release_write()
 
     async def _mark_internal(self, slot: Literal["active", "standby"], status: SessionStatus) -> SessionsDoc:
-        """Internal implementation without locking."""
-        doc = await self.load()
+        """Internal implementation without locking. Reads directly to avoid deadlock (write lock held)."""
+        # Read directly without calling load() to avoid deadlock (we hold write lock)
+        doc = None
+        try:
+            stat = self._path.stat()
+            if stat.st_mtime == self._cached_mtime and self._cached_doc is not None:
+                doc = self._cached_doc
+            else:
+                raw = json.loads(self._path.read_text(encoding="utf-8"))
+                doc = self._parse_doc(raw)
+                self._cached_doc = doc
+                self._cached_mtime = stat.st_mtime
+        except (OSError, json.JSONDecodeError):
+            doc = None
+
         if doc is None:
             raise RuntimeError("Cannot mark: no sessions.json exists")
+
+        now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
         if slot == "active":
             if doc.active is None:
@@ -465,7 +519,6 @@ class SessionStore:
 
         # Update last_probe_ok if status is healthy
         if status == "healthy":
-            now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
             if slot == "active":
                 new_active = SessionSlot(
                     slot=new_active.slot,
@@ -511,8 +564,21 @@ class SessionStore:
                 self._release_write()
 
     async def _save_breaker_internal(self, breaker: BreakerState) -> SessionsDoc:
-        """Internal implementation without locking."""
-        doc = await self.load()
+        """Internal implementation without locking. Reads directly to avoid deadlock (write lock held)."""
+        # Read directly without calling load() to avoid deadlock (we hold write lock)
+        doc = None
+        try:
+            stat = self._path.stat()
+            if stat.st_mtime == self._cached_mtime and self._cached_doc is not None:
+                doc = self._cached_doc
+            else:
+                raw = json.loads(self._path.read_text(encoding="utf-8"))
+                doc = self._parse_doc(raw)
+                self._cached_doc = doc
+                self._cached_mtime = stat.st_mtime
+        except (OSError, json.JSONDecodeError):
+            doc = None
+
         if doc is None:
             raise RuntimeError("Cannot save breaker: no sessions.json exists")
 

@@ -728,6 +728,13 @@ async def _login_with_2fa(index: int, cfg: dict, account_dir: Path, two_fa_passw
     _sep()
     print()
 
+    # CRITICAL: Clear the active session from sessions.json BEFORE building client
+    # so _build_client() doesn't try to use the old auth key (causes AuthKeyDuplicatedError)
+    # when connecting from a different IP (Cloudflare Worker vs local)
+    from Userbot.core.session_store import SessionStore
+    store = SessionStore(account_dir, index)
+    await store.set_active("")
+
     client = _build_client(cfg, account_dir, index)
 
     try:
@@ -1584,6 +1591,7 @@ async def _action_relogin_full(idx: int, account_dir: Path, cfg: dict) -> None:
         # Create NEW session with the retrieved code (using phone_code_hash from temp client)
         # The phone_code_hash is valid across different clients - it's tied to the code sent by Telegram
         _info("Creating new session with retrieved code...")
+
         new_client = _build_client(cfg, account_dir, idx)
 
         try:
@@ -1699,6 +1707,7 @@ async def _action_relogin_standard(idx: int, account_dir: Path, cfg: dict) -> No
             return
 
     # Need a custom login flow that uses the stored 2FA password
+    # _login_with_2fa now clears the active session from sessions.json automatically
     success = await _login_with_2fa(idx, cfg, account_dir, two_fa_password)
     if success:
         _ok(f"Account #{idx} session recreated successfully.")

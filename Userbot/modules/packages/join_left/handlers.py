@@ -670,6 +670,18 @@ class JoinLeft(Module):
                 # leaving and re-checking within the same Telegram server cache
                 # window.  Route to remaining so the main loop verifies and
                 # handles it (UserAlreadyParticipantError → post-join actions).
+                # BUT also update the cache with the resolved username since the
+                # invite IS valid and we just happen to already be a member.
+                # This prevents stale cache entries that don't have the username.
+                username: str | None = None
+                for attr in ("chat", "channel"):
+                    obj = getattr(result, attr, None)
+                    if obj is not None and isinstance(obj, (Channel, Chat)):
+                        username = getattr(obj, "username", None) or None
+                        break
+                async with self._invite_cache_lock:
+                    self._invite_cache[invite_hash] = {"username": username, "ts": time.time(), "status": "valid"}
+                cache_updated = True
                 remaining.append((entity_type, identifier))
             else:
                 # ChatInvite or ChatInvitePeek — valid, not yet joined.
@@ -877,6 +889,9 @@ class JoinLeft(Module):
         try:
             if self._settings.get("auto_leave_days") is not None:
                 await self._sync_folder_to_tracking(client)
+
+            # Prune expired invite cache entries periodically (every auto-leave cycle)
+            asyncio.create_task(self._prune_expired_invite_cache())
 
             first_cycle = True
             while True:

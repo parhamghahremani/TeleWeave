@@ -315,6 +315,7 @@ _TELEGRAM_PROBE_PORT: int = 443
 
 async def detect_network_state(
     conn: ConnectionSettings | None = None,
+    dc_id: int = 2,
     timeout: float = 3.0,
 ) -> NetworkState:
     """
@@ -331,6 +332,8 @@ async def detect_network_state(
     endpoint step 2 dials via connection_selector.probe_host_port().
     None → direct mode's Telegram DC IP, the pre-3.2.7 behavior, so every
     pre-existing call of this module-level function keeps working.
+
+    v3.2.15: Added dc_id parameter for CF mode dynamic probe target.
 
     Returns:
         NetworkState enum value
@@ -350,7 +353,7 @@ async def detect_network_state(
     # Step 2: endpoint test (lightweight TCP connect) — target depends
     # on the connection mode (v3.2.7).
     # v3.2.15 (Phase 3): Use dynamic DC ID for CF mode
-    host, port = _probe_target(conn, self._dc_id)
+    host, port = _probe_target(conn, dc_id)
 
     # Step 2b: probe target selection can itself fail in an unimplemented
     # mode (cf before Phase 3) — treat that as UNKNOWN, not as an outage,
@@ -394,6 +397,7 @@ def _probe_target(conn: ConnectionSettings | None, dc_id: int = 2) -> tuple[str 
 
 async def _cheap_probe_online(
     conn: ConnectionSettings | None = None,
+    dc_id: int = 2,
     timeout: float = 3.0,
 ) -> bool:
     """
@@ -414,11 +418,13 @@ async def _cheap_probe_online(
     An unresolvable mode returns False — during backoff that is the
     safe answer (keep waiting), and the next full cycle surfaces why.
 
+    v3.2.15 (Phase 3): Added dc_id parameter for CF mode dynamic probe target.
+
     Returns:
         True if the TCP connect succeeded, False otherwise.
     """
     # v3.2.15 (Phase 3): Use dynamic DC ID for CF mode
-    host, port = _probe_target(conn, self._dc_id)
+    host, port = _probe_target(conn, dc_id)
     if host is None:
         return False
     try:
@@ -578,6 +584,30 @@ class AccountReconnector:
                     # * We do NOT attempt to rebuild/reconnect here — the session
                     #   is known dead, and dialing would only generate
                     #   AuthKeyDuplicatedError / 406 on top. We just wait.
+                    #
+                    # v3.2.15 (Phase 2): If recovery hook available and original
+                    # cause was AuthKeyDuplicatedError, try failover via hook.
+                    original_exc = exc.__cause__
+                    if (isinstance(original_exc, errors.AuthKeyDuplicatedError)
+                        and self._recovery_hook is not None):
+                        self._log.info("AuthKeyDuplicatedError in run() — invoking recovery hook for failover")
+                        try:
+                            result = await self._recovery_hook(original_exc)
+                            if result == RecoveryResult.RECOVERED:
+                                self._log.info("Recovery hook succeeded — session rotated via failover")
+                                # The recovery hook already updated the AccountClient's session string
+                                # Reset auth failure counters and continue
+                                self._auth_failures = 0
+                                self._auth_loss_logged = False
+                                continue
+                            elif result == RecoveryResult.UNRECOVERABLE:
+                                self._log.error("Recovery hook reports unrecoverable — session dead")
+                                # Fall through to normal auth loss handling
+                            else:  # DEFER
+                                self._log.debug("Recovery hook deferred — letting backoff handle it")
+                        except Exception as hook_exc:
+                            self._log.exception("Recovery hook raised: %s", hook_exc)
+
                     self._auth_failures += 1
                     delay = min(
                         _AUTH_FAILURE_BACKOFF_START * 2 ** (self._auth_failures - 1),
@@ -741,7 +771,7 @@ class AccountReconnector:
             elapsed += step
             if elapsed >= backoff_seconds:
                 return
-            if await _cheap_probe_online(self._conn):
+            if await _cheap_probe_online(self._conn, self._dc_id):
                 self._log.info(
                     "Connectivity probe succeeded during backoff — waking "
                     "early (%.1fs of %.1fs skipped).",
@@ -881,7 +911,7 @@ class AccountReconnector:
             self._log.info("Starting connection recovery...")
 
             # Detect network state (v3.2.7: probes honor the connection mode)
-            state = await detect_network_state(self._conn)
+            state = await detect_network_state(self._conn, self._dc_id)
 
             self._log.info("Network state detected: %s", state.name)
 
@@ -1087,15 +1117,33 @@ class AccountReconnector:
         except errors.AuthKeyError as exc:
             # AuthKeyDuplicatedError (406) and other AuthKeyError subclasses
             # (SESSION_REVOKED, AUTH_KEY_UNREGISTERED, etc.) are permanent
-            # authorization losses. Tenacity must not retry — convert to
-            # _AuthorizationLost so run() applies the escalating backoff.
-            # BUT: if recovery hook is available, let it handle the exception
-            # by raising _AuthorizationLost which will be caught by _handle_online
-            # and the hook will be invoked there.
+            # authorization losses. Tenacity must not retry.
             try:
                 await asyncio.wait_for(new_client.disconnect(), timeout=3.0)
             except Exception:
                 pass
+
+            # Check if this is AuthKeyDuplicatedError and recovery hook is available
+            if isinstance(exc, errors.AuthKeyDuplicatedError) and self._recovery_hook is not None:
+                self._log.info("AuthKeyDuplicatedError detected — invoking recovery hook for failover")
+                try:
+                    result = await self._recovery_hook(exc)
+                    if result == RecoveryResult.RECOVERED:
+                        self._log.info("Recovery hook succeeded — session rotated via failover")
+                        # The recovery hook already updated the AccountClient's session string
+                        # Force rebuild with new session string from recovery hook
+                        await self._rebuild_client_with_retry()
+                        return
+                    elif result == RecoveryResult.UNRECOVERABLE:
+                        self._log.error("Recovery hook reports unrecoverable — session dead")
+                        # Fall through to normal auth loss handling
+                    else:  # DEFER
+                        self._log.debug("Recovery hook deferred — letting backoff handle it")
+                except Exception as hook_exc:
+                    self._log.exception("Recovery hook raised: %s", hook_exc)
+
+            # For all AuthKeyError (including AuthKeyDuplicatedError if hook failed/unavailable)
+            # convert to _AuthorizationLost so run() applies escalating backoff
             raise _AuthorizationLost(
                 f"[Account{self._cfg.index}] Authorization lost: {exc}"
             ) from exc

@@ -55,10 +55,25 @@ class CreationBreaker:
 
         Creates a deep copy to prevent external mutation of the passed state
         from affecting the breaker's internal state.
+        Auto-resets if open_until is in the past.
         """
+        # Check if open_until is in the past — auto-reset to half_open
+        loaded_state = state.state
+        loaded_open_until = state.open_until
+        if state.state == "open" and state.open_until is not None:
+            try:
+                open_until = datetime.fromisoformat(state.open_until.replace("Z", "+00:00"))
+                if datetime.now(timezone.utc) >= open_until:
+                    # Time has passed — transition to half_open
+                    loaded_state = "half_open"
+                    loaded_open_until = None
+                    log.info("CreationBreaker: load_state — open_until expired, transitioning to half_open")
+            except Exception:
+                pass  # If parsing fails, keep original state
+
         self._state = BreakerState(
-            state=state.state,
-            open_until=state.open_until,
+            state=loaded_state,
+            open_until=loaded_open_until,
             failures=state.failures,
             creations_24h=list(state.creations_24h)
         )
@@ -76,6 +91,7 @@ class CreationBreaker:
 
         Returns True if allowed (breaker closed or half-open probe time).
         Returns False if breaker open and not yet time for probe.
+        Auto-transitions from open to half_open if open_until expired.
         """
         async with self._lock:
             self._prune_old()
@@ -97,6 +113,16 @@ class CreationBreaker:
                         )
                         log.info("CreationBreaker: transitioning to half_open")
                         return True
+                else:
+                    # open state but no open_until - treat as half_open
+                    self._state = BreakerState(
+                        state="half_open",
+                        open_until=None,
+                        failures=self._state.failures,
+                        creations_24h=self._state.creations_24h,
+                    )
+                    log.info("CreationBreaker: open without open_until, transitioning to half_open")
+                    return True
                 return False
 
             if self._state.state == "half_open":

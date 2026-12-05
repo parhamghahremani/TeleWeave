@@ -113,18 +113,22 @@ class Application:
                 _schedule_shutdown,
             )
         else:
-            # Windows: SIGBREAK (Ctrl+Break) and CTRL_C_EVENT (Ctrl+C in console)
-            # These are not standard POSIX signals, so we use win32api if available
+            # Windows: SIGBREAK (Ctrl+Break) only.
+            # asyncio handles SIGINT (Ctrl+C / CTRL_C_EVENT) natively by raising
+            # KeyboardInterrupt inside asyncio.run(). Adding a win32api handler
+            # for CTRL_C_EVENT would cause duplicate shutdown triggering —
+            # both asyncio and win32api would fire. Only register for
+            # CTRL_BREAK_EVENT (Ctrl+Break) which asyncio does NOT handle.
             if win32api is not None:
                 def _windows_ctrl_handler(ctrl_type):
-                    if ctrl_type in (win32con.CTRL_C_EVENT, win32con.CTRL_BREAK_EVENT):
+                    if ctrl_type == win32con.CTRL_BREAK_EVENT:
                         _schedule_shutdown()
                         return True  # Indicate we handled it
-                    return False  # Let system handle other events
+                    return False  # Let system handle other events (incl. CTRL_C_EVENT)
 
                 try:
                     win32api.SetConsoleCtrlHandler(_windows_ctrl_handler, True)
-                    log.info("Windows console control handler registered (Ctrl+C, Ctrl+Break)")
+                    log.info("Windows console control handler registered (Ctrl+Break)")
                 except Exception as exc:
                     log.warning("Failed to register Windows console control handler: %s", exc)
             else:
