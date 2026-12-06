@@ -248,9 +248,9 @@ _FAST_RECONNECT_ENABLED: bool = _env_bool("FAST_RECONNECT_ENABLED", True)
 #: Interval when connection is healthy (seconds).
 _HEALTHY_INTERVAL: float = _env_float("FAST_RECONNECT_HEALTHY_INTERVAL", 30.0)
 
-#: Minimum interval when degraded (seconds). Unrelated to the fast-reconnect
-#: feature — unchanged from prior versions.
-_MIN_DEGRADED_INTERVAL: float = 5.0
+#: Minimum interval when degraded (seconds) for direct/socks5 mode.
+#: This is the floor for backoff intervals when connection is degraded.
+_MIN_DEGRADED_INTERVAL: float = _env_float("FAST_RECONNECT_MIN_DEGRADED_INTERVAL", 5.0)
 
 #: How often the interruptible backoff wait probes connectivity during a
 #: NO_INTERNET / TELEGRAM_DOWN / post-RetryError backoff (seconds). A raw
@@ -266,7 +266,7 @@ _PROBE_INTERVAL: float = _env_float("FAST_RECONNECT_PROBE_INTERVAL", 3.0)
 _CF_HEALTHY_INTERVAL: float = _env_float("FAST_RECONNECT_CF_HEALTHY_INTERVAL", 10.0)
 
 #: Minimum degraded interval for CF mode (seconds).
-_CF_MIN_DEGRADED_INTERVAL: float = 3.0
+_CF_MIN_DEGRADED_INTERVAL: float = _env_float("FAST_RECONNECT_CF_MIN_DEGRADED_INTERVAL", 3.0)
 
 
 # ── Authorization loss (v3.1.10) ─────────────────────────────────────────────
@@ -277,9 +277,8 @@ _CF_MIN_DEGRADED_INTERVAL: float = 3.0
 #: harder cannot fix a revoked session, so the wait's only job is to stop
 #: hammering Telegram (and the battery / log file on Termux) until a human
 #: re-logs in.
-_AUTH_FAILURE_BACKOFF_START: float = 600.0
-_AUTH_FAILURE_BACKOFF_MAX: float = 1800.0
-
+_AUTH_FAILURE_BACKOFF_START: float = _env_float("AUTH_FAILURE_BACKOFF_START", 600.0)
+_AUTH_FAILURE_BACKOFF_MAX: float = _env_float("AUTH_FAILURE_BACKOFF_MAX", 1800.0)
 
 class _AuthorizationLost(RuntimeError):
     """

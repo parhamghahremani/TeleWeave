@@ -19,7 +19,7 @@ import json
 import sys
 from pathlib import Path
 
-from Userbot.config.env import env_int, env_str, load_dotenv
+from Userbot.config.env import env_int, env_str, env_float, _env_bool, load_dotenv
 from Userbot.config.models import (
     AccountConfig,
     ConnectionSettings,
@@ -45,6 +45,33 @@ def load_settings(env_file: Path | None = None) -> Settings:
     return Settings(
         history_limit=env_int("HISTORY_LIMIT", 2000),
         log_level=env_str("LOG_LEVEL", "DEBUG").upper(),
+        fast_reconnect_enabled=_env_bool("FAST_RECONNECT_ENABLED", True),
+        fast_reconnect_healthy_interval=env_float("FAST_RECONNECT_HEALTHY_INTERVAL", 30.0),
+        fast_reconnect_probe_interval=env_float("FAST_RECONNECT_PROBE_INTERVAL", 3.0),
+        fast_reconnect_min_degraded_interval=env_float("FAST_RECONNECT_MIN_DEGRADED_INTERVAL", 5.0),
+        fast_reconnect_cf_healthy_interval=env_float("FAST_RECONNECT_CF_HEALTHY_INTERVAL", 10.0),
+        fast_reconnect_cf_min_degraded_interval=env_float("FAST_RECONNECT_CF_MIN_DEGRADED_INTERVAL", 3.0),
+        auth_failure_backoff_start=env_float("AUTH_FAILURE_BACKOFF_START", 600.0),
+        auth_failure_backoff_max=env_float("AUTH_FAILURE_BACKOFF_MAX", 1800.0),
+        notifier_enabled=_env_bool("NOTIFIER_ENABLED", False),
+        notifier_bot_token=env_str("NOTIFIER_BOT_TOKEN", ""),
+        notifier_chat_id=env_str("NOTIFIER_CHAT_ID", ""),
+        health_endpoint_enabled=_env_bool("HEALTH_ENDPOINT_ENABLED", False),
+        health_endpoint_port=env_int("HEALTH_ENDPOINT_PORT", 8080),
+        ws_keepalive_interval=env_float("WS_KEEPALIVE_INTERVAL", 15.0),
+        ws_keepalive_interval_cf=env_float("WS_KEEPALIVE_INTERVAL_CF", 10.0),
+        session_max_creations_24h=env_int("SESSION_MAX_CREATIONS_24H", 2),
+        session_code_timeout=env_float("SESSION_CODE_TIMEOUT", 90.0),
+        login_connect_timeout=env_float("LOGIN_CONNECT_TIMEOUT", 30.0),
+        login_code_timeout=env_float("LOGIN_CODE_TIMEOUT", 30.0),
+        login_signin_timeout=env_float("LOGIN_SIGNIN_TIMEOUT", 30.0),
+        login_get_me_timeout=env_float("LOGIN_GET_ME_TIMEOUT", 10.0),
+        login_max_retries=env_int("LOGIN_MAX_RETRIES", 5),
+        telegram_flood_sleep_threshold=env_float("TELEGRAM_FLOOD_SLEEP_THRESHOLD", 0.5),
+        telegram_request_retries=env_int("TELEGRAM_REQUEST_RETRIES", 3),
+        telegram_retry_delay=env_float("TELEGRAM_RETRY_DELAY", 1.0),
+        telegram_request_timeout=env_float("TELEGRAM_REQUEST_TIMEOUT", 15.0),
+        telegram_device_model=env_str("TELEGRAM_DEVICE_MODEL", "Userbot"),
     )
 
 
@@ -129,7 +156,10 @@ def discover_accounts(paths: Paths) -> list[AccountConfig]:
         two_fa = TwoFaConfig()
         raw_two_fa = raw.get("two_fa")
         if isinstance(raw_two_fa, dict):
-            two_fa = TwoFaConfig(password=str(raw_two_fa.get("password", "")))
+            two_fa = TwoFaConfig(
+                password=str(raw_two_fa.get("password", "")),
+                user_id=int(raw_two_fa.get("user_id", 0) or 0),
+            )
         elif isinstance(raw_two_fa, str):
             # Backward compatibility: if it was a string (old format)
             two_fa = TwoFaConfig(password=raw_two_fa)

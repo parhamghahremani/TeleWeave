@@ -47,6 +47,25 @@ from Userbot.core.creation_breaker import CreationBreaker
 from Userbot.core.notifier import Notifier
 from Userbot.core.session_store import _coordination_lock
 
+# ── Environment helpers ────────────────────────────────────────────────────────
+def _env_float(key: str, default: float) -> float:
+    """Read *key* from the environment as a float, or *default* on any error."""
+    try:
+        raw = os.environ.get(key, "").strip()
+        return float(raw) if raw else default
+    except ValueError:
+        return default
+
+
+def _env_int(key: str, default: int) -> int:
+    """Read *key* from the environment as an int, or *default* on any error."""
+    try:
+        raw = os.environ.get(key, "").strip()
+        return int(raw) if raw else default
+    except ValueError:
+        return default
+
+
 log = get_logger(__name__)
 
 
@@ -72,10 +91,14 @@ class SessionRotatorConfig:
 
     Rotation is MANDATORY for all accounts (enabled by default, non-configurable).
     The 'enabled' field was removed in v3.2.15 — rotation is always on.
+
+    All values can be overridden via environment variables:
+    - SESSION_MAX_CREATIONS_24H: Circuit breaker limit for automated standby creation (default: 2)
+    - SESSION_CODE_TIMEOUT: Timeout for automated login code extraction (seconds, default: 90)
     """
-    max_creations_per_24h: int
-    probe_interval_s: int
-    code_timeout_s: float
+    max_creations_per_24h: int = _env_int("SESSION_MAX_CREATIONS_24H", 2)
+    probe_interval_s: int = _env_int("SESSION_PROBE_INTERVAL", 0)  # Deprecated - standby is COLD
+    code_timeout_s: float = _env_float("SESSION_CODE_TIMEOUT", 90.0)
 
 
 class SessionRotator:
@@ -140,6 +163,7 @@ class SessionRotator:
                     await self._notifier.alert(
                         self._cfg.index,
                         "🚫 Account banned or deactivated. Manual intervention required.",
+                        chat_id=self._cfg.two_fa.user_id if self._cfg.two_fa else None,
                     )
                     return RecoveryResult.UNRECOVERABLE
 
@@ -171,6 +195,7 @@ class SessionRotator:
                     await self._notifier.alert(
                         self._cfg.index,
                         f"🔄 Session rotated ({kind.name}). Standby promoted after IP change wait.",
+                        chat_id=self._cfg.two_fa.user_id if self._cfg.two_fa else None,
                     )
                     return RecoveryResult.RECOVERED
 
@@ -179,6 +204,7 @@ class SessionRotator:
                 await self._notifier.alert(
                     self._cfg.index,
                     "⚠️ Standby also dead after IP change wait. Attempting emergency creation.",
+                    chat_id=self._cfg.two_fa.user_id if self._cfg.two_fa else None,
                 )
                 return await self._emergency_create_standby()
 
@@ -193,6 +219,7 @@ class SessionRotator:
         await self._notifier.alert(
             self._cfg.index,
             "🚨 Emergency standby creation started — breaker bypassed.",
+            chat_id=self._cfg.two_fa.user_id if self._cfg.two_fa else None,
         )
 
         try:
@@ -205,6 +232,7 @@ class SessionRotator:
                 await self._notifier.alert(
                     self._cfg.index,
                     "❌ Emergency session created but probe failed.",
+                    chat_id=self._cfg.two_fa.user_id if self._cfg.two_fa else None,
                 )
                 return RecoveryResult.UNRECOVERABLE
 
@@ -235,6 +263,7 @@ class SessionRotator:
             await self._notifier.alert(
                 self._cfg.index,
                 "✅ Emergency session created and verified. Project running again.",
+                chat_id=self._cfg.two_fa.user_id if self._cfg.two_fa else None,
             )
             return RecoveryResult.RECOVERED
 
@@ -243,6 +272,7 @@ class SessionRotator:
             await self._notifier.alert(
                 self._cfg.index,
                 f"❌ Emergency creation failed: {exc}",
+                chat_id=self._cfg.two_fa.user_id if self._cfg.two_fa else None,
             )
             return RecoveryResult.UNRECOVERABLE
 
@@ -508,6 +538,7 @@ class SessionRotator:
         await self._notifier.alert(
             self._cfg.index,
             "🔄 Creating new standby session...",
+            chat_id=self._cfg.two_fa.user_id if self._cfg.two_fa else None,
         )
 
         try:
@@ -518,6 +549,7 @@ class SessionRotator:
             await self._notifier.alert(
                 self._cfg.index,
                 f"❌ Standby creation failed: {exc}",
+                chat_id=self._cfg.two_fa.user_id if self._cfg.two_fa else None,
             )
             raise
 
@@ -528,6 +560,7 @@ class SessionRotator:
             await self._notifier.alert(
                 self._cfg.index,
                 "❌ New session created but probe failed.",
+                chat_id=self._cfg.two_fa.user_id if self._cfg.two_fa else None,
             )
             raise RuntimeError("New session probe failed")
 
@@ -549,6 +582,7 @@ class SessionRotator:
         await self._notifier.alert(
             self._cfg.index,
             "✅ Standby session created and verified.",
+            chat_id=self._cfg.two_fa.user_id if self._cfg.two_fa else None,
         )
         return session_string
 

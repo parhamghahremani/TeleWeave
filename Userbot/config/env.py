@@ -68,4 +68,21 @@ def env_int(key: str, default: int) -> int:
         return default
 
 
-__all__ = ["load_dotenv", "load_env_file", "env_str", "env_int"]
+def env_float(key: str, default: float) -> float:
+    """Read *key* from the environment as a float, or *default* on any error."""
+    try:
+        raw = os.environ.get(key, "").strip()
+        return float(raw) if raw else default
+    except ValueError:
+        return default
+
+
+def _env_bool(key: str, default: bool) -> bool:
+    """Read *key* from the environment as a bool, or *default* if unset/unrecognized."""
+    raw = os.environ.get(key, "").strip().lower()
+    if not raw:
+        return default
+    return raw in ("1", "true", "yes", "on")
+
+
+__all__ = ["load_dotenv", "load_env_file", "env_str", "env_int", "env_float", "_env_bool"]

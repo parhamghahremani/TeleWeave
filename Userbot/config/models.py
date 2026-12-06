@@ -83,13 +83,37 @@ class Settings:
     Global runtime settings, overridable via environment variables or a
     `.env` file. Same variables/defaults as the original config.py:
 
-    | Variable                         | Default | Description                                     |
-    |----------------------------------|---------|--------------------------------------------------|
-    | HISTORY_LIMIT                    | 2000    | Max messages scanned by clearer modules          |
-    | LOG_LEVEL                        | DEBUG   | Root logging level (file sinks only)             |
-    | FAST_RECONNECT_ENABLED           | true    | Master switch for v3.1.1 fast reconnect          |
-    | FAST_RECONNECT_HEALTHY_INTERVAL  | 30      | Healthy-connection check interval (seconds)      |
-    | FAST_RECONNECT_PROBE_INTERVAL    | 3       | Backoff-probe interval during outages (seconds)  |
+    | Variable                                 | Default | Description                                     |
+    |------------------------------------------|---------|--------------------------------------------------|
+    | HISTORY_LIMIT                            | 2000    | Max messages scanned by clearer modules          |
+    | LOG_LEVEL                                | DEBUG   | Root logging level (file sinks only)             |
+    | FAST_RECONNECT_ENABLED                   | true    | Master switch for v3.1.1 fast reconnect          |
+    | FAST_RECONNECT_HEALTHY_INTERVAL          | 30      | Healthy-connection check interval (seconds)      |
+    | FAST_RECONNECT_PROBE_INTERVAL            | 3       | Backoff-probe interval during outages (seconds)  |
+    | FAST_RECONNECT_MIN_DEGRADED_INTERVAL     | 5       | Min degraded interval direct/socks5 (seconds)    |
+    | FAST_RECONNECT_CF_HEALTHY_INTERVAL       | 10      | CF mode healthy interval (seconds)               |
+    | FAST_RECONNECT_CF_MIN_DEGRADED_INTERVAL  | 3       | CF mode min degraded interval (seconds)          |
+    | AUTH_FAILURE_BACKOFF_START               | 600     | Auth failure backoff start (seconds)             |
+    | AUTH_FAILURE_BACKOFF_MAX                 | 1800    | Auth failure backoff max (seconds)               |
+    | NOTIFIER_ENABLED                         | false   | Enable notifier bot                              |
+    | NOTIFIER_BOT_TOKEN                       | -       | Notifier bot token from @BotFather              |
+    | NOTIFIER_CHAT_ID                         | -       | Notifier target chat ID                         |
+    | HEALTH_ENDPOINT_ENABLED                  | false   | Enable HTTP health endpoint                     |
+    | HEALTH_ENDPOINT_PORT                     | 8080    | Health endpoint port                            |
+    | WS_KEEPALIVE_INTERVAL                    | 15      | WS keepalive direct/socks5 (seconds)            |
+    | WS_KEEPALIVE_INTERVAL_CF                 | 10      | WS keepalive CF mode (seconds)                  |
+    | SESSION_MAX_CREATIONS_24H                | 2       | Circuit breaker: max creations per 24h          |
+    | SESSION_CODE_TIMEOUT                     | 90      | Automated code retrieval timeout (seconds)      |
+    | LOGIN_CONNECT_TIMEOUT                    | 30      | CLI connect timeout (seconds)                   |
+    | LOGIN_CODE_TIMEOUT                       | 30      | CLI code request timeout (seconds)              |
+    | LOGIN_SIGNIN_TIMEOUT                     | 30      | CLI sign-in timeout (seconds)                   |
+    | LOGIN_GET_ME_TIMEOUT                     | 10      | CLI get_me timeout (seconds)                    |
+    | LOGIN_MAX_RETRIES                        | 5       | CLI max input retries                           |
+    | TELEGRAM_FLOOD_SLEEP_THRESHOLD           | 0.5     | Flood sleep threshold (seconds)                 |
+    | TELEGRAM_REQUEST_RETRIES                 | 3       | Telegram request retries                        |
+    | TELEGRAM_RETRY_DELAY                     | 1.0     | Telegram retry delay (seconds)                  |
+    | TELEGRAM_REQUEST_TIMEOUT                 | 15      | Telegram request timeout (seconds)              |
+    | TELEGRAM_DEVICE_MODEL                    | Userbot | Custom device model                             |
 
     Note: BACKOFF_START and BACKOFF_MAX were removed in v3.2.12 as they
     were never consumed by core/reconnector.py (its backoff formulas are
@@ -108,22 +132,52 @@ class Settings:
     # captured on disk, not what's shown live.
     log_level:     str = "DEBUG"
 
-    # v3.1.1 — documented here for discoverability; NOT wired through this
-    # object at runtime (core/reconnector.py reads the corresponding
-    # FAST_RECONNECT_* environment variables directly). These fields exist
-    # so `Settings` remains a complete inventory of configurable values
-    # even though the reconnector doesn't currently receive a `Settings`
-    # instance at all (composition_root.py constructs `AccountReconnector`
-    # with just `(ac, loader)`). Wiring these through end-to-end — passing
-    # `Settings` into `AccountReconnector` via `config/loader.py` and
-    # `app/composition_root.py` — is a natural follow-up if a single
-    # source of truth for all config becomes worth the extra plumbing;
-    # out of scope for this release, which only touched
-    # `core/reconnector.py`, this file, `README.md`, `VERSION`, and
-    # `CHANGELOG.md`.
-    fast_reconnect_enabled:          bool  = True
-    fast_reconnect_healthy_interval: float = 30.0
-    fast_reconnect_probe_interval:   float = 3.0
+    # v3.1.1 — documented here for discoverability; core/reconnector.py
+    # reads the corresponding FAST_RECONNECT_* environment variables directly.
+    # These fields exist so `Settings` remains a complete inventory of
+    # configurable values even though the reconnector doesn't currently
+    # receive a `Settings` instance at runtime.
+    fast_reconnect_enabled:           bool  = True
+    fast_reconnect_healthy_interval:  float = 30.0
+    fast_reconnect_probe_interval:    float = 3.0
+    fast_reconnect_min_degraded_interval: float = 5.0
+    fast_reconnect_cf_healthy_interval:   float = 10.0
+    fast_reconnect_cf_min_degraded_interval: float = 3.0
+
+    # Auth failure backoff (v3.1.10) - read by reconnector.py
+    auth_failure_backoff_start:  float = 600.0
+    auth_failure_backoff_max:    float = 1800.0
+
+    # Notifier (v3.2.15+) - read by notifier.py
+    notifier_enabled:  bool = False
+    notifier_bot_token: str = ""
+    notifier_chat_id:   str = ""
+
+    # Health Endpoint (v3.2.15+) - read by health_endpoint.py
+    health_endpoint_enabled: bool = False
+    health_endpoint_port:    int  = 8080
+
+    # WebSocket Keepalive (v3.2.9+) - read by connection_ws.py
+    ws_keepalive_interval:     float = 15.0
+    ws_keepalive_interval_cf:  float = 10.0
+
+    # Session Rotation (v3.2.15+) - read by session_rotator.py, creation_breaker.py
+    session_max_creations_24h: int   = 2
+    session_code_timeout:      float = 90.0
+
+    # CLI Login (v3.2.15+) - read by account_management/cli.py
+    login_connect_timeout: float = 30.0
+    login_code_timeout:    float = 30.0
+    login_signin_timeout:  float = 30.0
+    login_get_me_timeout:  float = 10.0
+    login_max_retries:     int   = 5
+
+    # Telegram Client tuning (v3.2.15+) - read by telegram_client.py
+    telegram_flood_sleep_threshold: float = 0.5
+    telegram_request_retries:     int   = 3
+    telegram_retry_delay:         float = 1.0
+    telegram_request_timeout:     float = 15.0
+    telegram_device_model:        str   = "Userbot"
 
 
 # ── ConnectionSettings (v3.2.7) ────────────────────────────────────────────────
@@ -235,11 +289,14 @@ class TwoFaConfig:
 
     Stores the 2FA password directly in account.json for simple automated standby creation.
     No passphrase, no vault, no encryption — direct plaintext storage for simplicity.
+    Also stores the account's user_id (from get_me()) for per-account notifications.
 
     Attributes:
         password: The 2FA password from Telegram (if 2FA is enabled).
+        user_id:  The Telegram user ID of this account (for per-account notifier alerts).
     """
     password: str = ""
+    user_id: int = 0
 
 
 @dataclass(frozen=True, slots=True)

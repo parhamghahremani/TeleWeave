@@ -10,7 +10,12 @@ data/
 *.session
 *.session-journal
 .env
-.env.*
+# .env.example is NOT ignored (template for users)
+# .env.* ignores .env.local, .env.production, etc. but not .env.example
+.env.local
+.env.production
+.env.development
+.env.*.local
 
 # ===============================
 # کش‌های پایتون و فایل‌های کامپایل شده

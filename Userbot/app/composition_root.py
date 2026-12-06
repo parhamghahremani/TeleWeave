@@ -100,7 +100,9 @@ class CompositionRoot:
         """
         global log
 
-        self.settings = load_settings(env_file=self.paths.base / ".env")
+        # Load .env from project root (parent of userbot/) so a single .env serves the whole project
+        project_root = self.paths.base.parent
+        self.settings = load_settings(env_file=project_root / ".env")
         # v3.2.7: load the system-wide connection mode right after Settings —
         # both are read once at bootstrap; every client built afterwards
         # (per-account AND login/verify) goes through this single instance.
@@ -262,13 +264,9 @@ class CompositionRoot:
             # Step 4: Set up session rotation infrastructure FIRST (needed for health updates)
             log.info("[Account%d] Session rotation mandatory — initializing SessionRotator", acc_cfg.index)
             session_store = SessionStore(acc_cfg.account_dir, acc_cfg.index)
-            rot_config = SessionRotatorConfig(
-                max_creations_per_24h=2,  # Hardcoded
-                probe_interval_s=0,  # Deprecated - standby is COLD, probe on-demand only
-                code_timeout_s=90.0,  # Hardcoded
-            )
-            # Real implementations
-            breaker = CreationBreaker(max_creations_per_24h=2)
+            rot_config = SessionRotatorConfig()  # Uses env vars with defaults
+            # Real implementations - CreationBreaker also reads from env
+            breaker = CreationBreaker()
             notifier = Notifier()
             health_monitor = HealthMonitor(acc_cfg.account_dir, acc_cfg.index, session_store)
 

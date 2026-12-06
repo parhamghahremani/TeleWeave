@@ -40,6 +40,8 @@ APP_VERSION now import the single canonical `userbot.__version__`.
 """
 from __future__ import annotations
 
+import os
+
 from telethon import TelegramClient
 from telethon.network.connection import ConnectionTcpFull
 from telethon.sessions import StringSession
@@ -49,6 +51,30 @@ from Userbot.config.models import AccountConfig, ConnectionSettings
 from Userbot.core.connection_selector import connection_mode_kwargs
 from Userbot.core.logging_setup import get_logger
 
+# Environment helpers
+def _env_float(key: str, default: float) -> float:
+    """Read *key* from the environment as a float, or *default* on any error."""
+    try:
+        raw = os.environ.get(key, "").strip()
+        return float(raw) if raw else default
+    except ValueError:
+        return default
+
+
+def _env_int(key: str, default: int) -> int:
+    """Read *key* from the environment as an int, or *default* on any error."""
+    try:
+        raw = os.environ.get(key, "").strip()
+        return int(raw) if raw else default
+    except ValueError:
+        return default
+
+
+def _env_str(key: str, default: str) -> str:
+    """Read *key* from the environment as a stripped string, or *default*."""
+    return (os.environ.get(key, default) or default).strip()
+
+
 log = get_logger(__name__)
 
 
@@ -57,20 +83,20 @@ log = get_logger(__name__)
 #: Seconds before triggering a FloodWait sleep. Setting this to a small
 #: positive value makes Telethon proactively throttle requests before
 #: Telegram sends a FloodWait error.
-FLOOD_SLEEP_THRESHOLD: float = 0.5
+FLOOD_SLEEP_THRESHOLD: float = _env_float("TELEGRAM_FLOOD_SLEEP_THRESHOLD", 0.5)
 
 #: Number of automatic retries on transient network failures.
 #: Increased to 3 for better resilience on mobile networks (Termux).
-REQUEST_RETRIES: int = 3
+REQUEST_RETRIES: int = _env_int("TELEGRAM_REQUEST_RETRIES", 3)
 
 #: Seconds to wait between retries.
-RETRY_DELAY: float = 1.0
+RETRY_DELAY: float = _env_float("TELEGRAM_RETRY_DELAY", 1.0)
 
 #: Timeout for individual requests in seconds.
-REQUEST_TIMEOUT: float = 15.0
+REQUEST_TIMEOUT: float = _env_float("TELEGRAM_REQUEST_TIMEOUT", 15.0)
 
 #: Custom device model shown in Telegram's "Active Sessions" list.
-DEVICE_MODEL: str = "Userbot"
+DEVICE_MODEL: str = _env_str("TELEGRAM_DEVICE_MODEL", "Userbot")
 
 #: Custom system version shown in Telegram's "Active Sessions" list.
 #: Read from the single canonical userbot.__version__.

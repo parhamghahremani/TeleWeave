@@ -75,6 +75,11 @@ from Userbot.core.health_monitor import HealthMonitor
 from Userbot.config.loader import load_connection_settings
 from Userbot.config.models import Paths, AccountConfig, TwoFaConfig
 from Userbot.core.telegram_client import AccountClient
+from Userbot.config.env import load_dotenv
+
+# Load .env from project root (parent of userbot/) so a single .env serves the whole project
+PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+load_dotenv(PROJECT_ROOT / ".env")
 
 # -- Enable ANSI colors on Windows 10+ ------------------------------------------
 if sys.platform == "win32":
@@ -97,14 +102,32 @@ _LABEL_MAX_LEN = 40
 # connect with it — not a strict format check.
 _SESSION_STRING_MIN_LEN = 50
 
-# Network timeouts (seconds)
-_CONNECT_TIMEOUT = 30.0
-_CODE_REQUEST_TIMEOUT = 30.0
-_SIGNIN_TIMEOUT = 30.0
-_GET_ME_TIMEOUT = 10.0
+# Network timeouts (seconds) - configurable via environment
+def _env_float(key: str, default: float) -> float:
+    """Read *key* from the environment as a float, or *default* on any error."""
+    try:
+        raw = os.environ.get(key, "").strip()
+        return float(raw) if raw else default
+    except ValueError:
+        return default
+
+
+def _env_int(key: str, default: int) -> int:
+    """Read *key* from the environment as an int, or *default* on any error."""
+    try:
+        raw = os.environ.get(key, "").strip()
+        return int(raw) if raw else default
+    except ValueError:
+        return default
+
+
+_CONNECT_TIMEOUT = _env_float("LOGIN_CONNECT_TIMEOUT", 30.0)
+_CODE_REQUEST_TIMEOUT = _env_float("LOGIN_CODE_TIMEOUT", 30.0)
+_SIGNIN_TIMEOUT = _env_float("LOGIN_SIGNIN_TIMEOUT", 30.0)
+_GET_ME_TIMEOUT = _env_float("LOGIN_GET_ME_TIMEOUT", 10.0)
 
 # Max retries for user inputs
-_MAX_RETRIES = 5
+_MAX_RETRIES = _env_int("LOGIN_MAX_RETRIES", 5)
 
 
 # -- Terminal Colors -----------------------------------------------------------
@@ -910,6 +933,10 @@ async def _login_with_2fa(index: int, cfg: dict, account_dir: Path, two_fa_passw
         try:
             me = await asyncio.wait_for(client.get_me(), timeout=_GET_ME_TIMEOUT)
             _ok(f"Login successful - {me.first_name} (ID: {me.id})")
+            # Save user_id to account.json for per-account notifier
+            cfg.setdefault("two_fa", {})["user_id"] = me.id
+            if not _write_cfg(account_dir, cfg):
+                _warn("Failed to save user_id to account.json")
         except Exception as exc:
             _warn(f"Login succeeded but couldn't fetch user info: {exc}")
 
@@ -1284,6 +1311,8 @@ async def _action_add_string() -> None:
                 _ok(f"String session verified - {me.first_name} (ID: {me.id})")
                 if cfg["phone"]:
                     _ok(f"Phone: {cfg['phone']}")
+                # Save user_id to account.json for per-account notifier
+                cfg.setdefault("two_fa", {})["user_id"] = me.id
             except TimeoutError:
                 _warn("Session authorized but couldn't fetch user info (timed out).")
             except Exception as exc:
@@ -1627,6 +1656,10 @@ async def _action_relogin_full(idx: int, account_dir: Path, cfg: dict) -> None:
             # Verify and get user info
             me = await asyncio.wait_for(new_client.get_me(), timeout=_GET_ME_TIMEOUT)
             _ok(f"Login successful - {me.first_name} (ID: {me.id})")
+            # Save user_id to account.json for per-account notifier
+            cfg.setdefault("two_fa", {})["user_id"] = me.id
+            if not _write_cfg(account_dir, cfg):
+                _warn("Failed to save user_id to account.json")
 
             # NOW logout the old active session (after new one is verified working)
             _info("Logging out old session...")

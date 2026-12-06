@@ -13,6 +13,7 @@ All mutations serialized by SessionStore's asyncio.Lock.
 from __future__ import annotations
 
 import asyncio
+import os
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -20,6 +21,16 @@ from typing import Optional
 
 from Userbot.core.logging_setup import get_logger
 from Userbot.core.session_store import BreakerState
+
+# Environment helpers
+def _env_int(key: str, default: int) -> int:
+    """Read *key* from the environment as an int, or *default* on any error."""
+    try:
+        raw = os.environ.get(key, "").strip()
+        return int(raw) if raw else default
+    except ValueError:
+        return default
+
 
 log = get_logger(__name__)
 
@@ -38,10 +49,13 @@ class CreationBreaker:
 
     def __init__(
         self,
-        max_creations_per_24h: int = 2,
+        max_creations_per_24h: int | None = None,
         window_seconds: int = 86400,
         half_open_probe_interval: int = 3600,  # 1 hour
     ) -> None:
+        # Allow override via environment variable SESSION_MAX_CREATIONS_24H
+        if max_creations_per_24h is None:
+            max_creations_per_24h = _env_int("SESSION_MAX_CREATIONS_24H", 2)
         self._max_creations = max_creations_per_24h
         self._window_seconds = window_seconds
         self._half_open_probe_interval = half_open_probe_interval
