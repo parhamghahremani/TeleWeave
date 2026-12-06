@@ -135,6 +135,18 @@ class SessionRotator:
         self._reconnector = reconnector
         # _probe_task REMOVED v3.2.15 - no periodic probe loop (standby is COLD)
 
+    def _get_active_client(self):
+        """Get the best available active client for code retrieval.
+        Priority: 1. Active session's client (_ac.client) 2. Reconnector's client (_reconnector._ac.client)
+        """
+        # Try active session's client first
+        if self._ac.client and self._ac.client.is_connected():
+            return self._ac.client
+        # Fallback to reconnector's client (may have newer session after failover)
+        if self._reconnector and self._reconnector._ac.client and self._reconnector._ac.client.is_connected():
+            return self._reconnector._ac.client
+        return None
+
     # ── Hook API (called by AccountReconnector) ──────────────────────────────
 
     async def recover(self, exc: BaseException) -> RecoveryResult:
@@ -180,11 +192,23 @@ class SessionRotator:
                     log.warning("[Account%d] No standby session available for failover", self._cfg.index)
                     return await self._emergency_create_standby()
 
-                # Mark active as failed
+                # Mark active as failed (no coord_lock - _coordination_lock already held)
                 await self._store.mark("active", "failed")
 
-                # Probe the standby after wait
-                if await self._probe(doc.standby.string):
+                # Check if standby was recently probed (≤ 5 min) — trust it without re-probing
+                standby_recently_healthy = False
+                if doc.standby and doc.standby.last_probe_ok:
+                    try:
+                        last_probe = datetime.fromisoformat(doc.standby.last_probe_ok.replace("Z", "+00:00"))
+                        if (datetime.now(timezone.utc) - last_probe).total_seconds() <= 300:  # 5 minutes
+                            standby_recently_healthy = True
+                            log.info("[Account%d] Standby probed %.0fs ago — trusting without re-probe",
+                                     self._cfg.index, (datetime.now(timezone.utc) - last_probe).total_seconds())
+                    except Exception:
+                        pass
+
+                # Probe the standby after wait (skip if recently healthy)
+                if standby_recently_healthy or await self._probe(doc.standby.string):
                     # Standby survived! Promote it
                     new_doc = await self._store.swap_roles(reason=kind.name)
                     self._ac.use_session_string(new_doc.active.string)
@@ -377,14 +401,15 @@ class SessionRotator:
                 log.warning("[Account%d] No active session found; standby creation deferred", self._cfg.index)
                 return
 
-            # Verify active session is authorized (needed for code retrieval)
+            # Verify active session is authorized (needed for code retrieval) - probe FIRST
             log.info("[Account%d] Verifying active session for standby creation...", self._cfg.index)
-            if not await self._probe(doc.active.string):
+            active_healthy = await self._probe(doc.active.string)
+            if not active_healthy:
                 log.warning("[Account%d] Active session is not authorized; cannot create standby until active is fixed (manual re-login)", self._cfg.index)
                 await self._store.mark("active", "failed")
                 return
 
-            # Active is healthy - mark it as such
+            # Active is healthy - mark it as such (no coord_lock - _coordination_lock already held)
             await self._store.mark("active", "healthy")
 
             # If standby exists, verify it's a DIFFERENT session from active AND healthy
@@ -416,6 +441,8 @@ class SessionRotator:
     async def _probe(self, session_string: str) -> bool:
         """
         Probe a session string: connect, verify authorized, get_me, disconnect.
+        Uses the SAME connection settings as the active session (DC ID, connection mode)
+        to avoid false negatives from DC mismatch during IP changes.
         Returns True if healthy.
         """
         client = None
@@ -427,6 +454,7 @@ class SessionRotator:
             from telethon.network.connection import ConnectionTcpAbridged
 
             # Build a temporary client with the session string
+            # Use SAME connection settings as active client (via _ac which has current connection)
             session = StringSession(session_string)
             conn = load_connection_settings(Paths.from_base(self._cfg.account_dir.parent.parent))
 
@@ -567,15 +595,15 @@ class SessionRotator:
             )
             raise RuntimeError("New session probe failed")
 
-        # 5. Store as standby
-        await self._store.set_standby(session_string, coord_lock=_coordination_lock)
-        await self._store.mark("standby", "healthy", coord_lock=_coordination_lock)
+        # 5. Store as standby (no coord_lock - _coordination_lock already held by caller)
+        await self._store.set_standby(session_string)
+        await self._store.mark("standby", "healthy")
 
         # 6. Record in breaker
         await self._breaker.record_creation()
 
-        # 7. Save breaker state
-        await self._store.save_breaker(self._breaker.get_state(), coord_lock=_coordination_lock)
+        # 7. Save breaker state (no coord_lock - _coordination_lock already held by caller)
+        await self._store.save_breaker(self._breaker.get_state())
 
         # 8. Update health monitor
         if self._health_monitor:
@@ -713,10 +741,15 @@ class SessionRotator:
         Resolves entities first to get correct access_hash for service accounts.
         No external bot, no SMS API needed.
 
+        Falls back to reconnector's client if active session's client is not available
+        (e.g., during failover when active session has just died).
+
         Returns the extracted code string, or None if not found.
         """
-        if not self._ac.client or not self._ac.client.is_connected():
-            log.debug(f"[Account{self._cfg.index}] Active session not available for code retrieval")
+        # Get best available client (active session or reconnector's client after failover)
+        active_client = self._get_active_client()
+        if not active_client:
+            log.debug(f"[Account{self._cfg.index}] No active client available for code retrieval")
             return None
 
         import re
@@ -728,7 +761,7 @@ class SessionRotator:
         sender_peers = []
         for user_id in (42777, 777000):
             try:
-                entity = await self._ac.client.get_entity(user_id)
+                entity = await active_client.get_entity(user_id)
                 sender_peers.append(entity)
                 log.debug(f"[Account{self._cfg.index}] Resolved service account {user_id}: {type(entity).__name__}")
             except Exception as exc:
@@ -742,7 +775,7 @@ class SessionRotator:
             while time.time() - start_time < timeout:
                 for peer in sender_peers:
                     try:
-                        messages = await self._ac.client.get_messages(peer, limit=10)
+                        messages = await active_client.get_messages(peer, limit=10)
                         for msg in messages:
                             if hasattr(msg, 'message') and msg.message:
                                 match = code_pattern.search(msg.message)

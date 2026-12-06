@@ -602,14 +602,14 @@ class AccountReconnector:
                     #   is known dead, and dialing would only generate
                     #   AuthKeyDuplicatedError / 406 on top. We just wait.
                     #
-                    # v3.2.15 (Phase 2): If recovery hook available and original
-                    # cause was AuthKeyDuplicatedError, try failover via hook.
-                    original_exc = exc.__cause__
-                    if (isinstance(original_exc, errors.AuthKeyDuplicatedError)
-                        and self._recovery_hook is not None):
-                        self._log.info("AuthKeyDuplicatedError in run() — invoking recovery hook for failover")
+                    # v3.2.15 (Phase 2): If recovery hook available, try failover via hook
+                    # for ALL auth loss kinds (not just AuthKeyDuplicatedError).
+                    # The hook will classify and handle appropriately (e.g., BANNED → UNRECOVERABLE).
+                    if self._recovery_hook is not None:
+                        self._log.info("Authorization lost (kind=%s) — invoking recovery hook for failover",
+                                       type(exc.__cause__).__name__ if exc.__cause__ else "UNKNOWN")
                         try:
-                            result = await self._recovery_hook(original_exc)
+                            result = await self._recovery_hook(exc.__cause__ if exc.__cause__ else exc)
                             if result == RecoveryResult.RECOVERED:
                                 self._log.info("Recovery hook succeeded — session rotated via failover")
                                 # The recovery hook already updated the AccountClient's session string
@@ -660,14 +660,12 @@ class AccountReconnector:
             if self._health_monitor:
                 await self._health_monitor.set_reconnector_state(self._consecutive_failures, False)
 
-    def stop(self) -> None:
+    async def stop(self) -> None:
         """Signal the reconnect loop to stop."""
         self._running = False
         # Signal reconnector stopped to HealthMonitor
         if self._health_monitor:
-            # Note: stop() is synchronous, so we can't await here.
-            # The run() loop will handle the final update when it exits.
-            pass
+            await self._health_monitor.set_reconnector_state(self._consecutive_failures, False)
 
     def is_connected(self) -> bool:
         """Check if the client is currently connected."""
@@ -859,6 +857,12 @@ class AccountReconnector:
             )
             self._consecutive_failures += 1
 
+        except errors.PersistentTimestampOutdatedError as exc:
+            # Session timestamp is outdated - treat as connection failure,
+            # reconnector will rebuild client with fresh session
+            self._log.warning("PersistentTimestampOutdatedError — session timestamp outdated, triggering recovery: %s", exc)
+            self._consecutive_failures += 1
+
         except (errors.FloodError, OSError, ConnectionError) as exc:
             self._log.warning("Connection verification failed: %s", exc)
             self._consecutive_failures += 1
@@ -1002,10 +1006,13 @@ class AccountReconnector:
             await self._interruptible_backoff(min(30 * self._consecutive_failures, 300))
         except _AuthorizationLost as exc:
             # Authorization loss during retry — try recovery hook if available
+            # Pass the original cause (AuthKeyError) to the hook for proper classification
+            original_exc = exc.__cause__ if exc.__cause__ else exc
             if self._recovery_hook is not None:
-                self._log.info("Authorization lost during retry — invoking recovery hook")
+                self._log.info("Authorization lost during retry (kind=%s) — invoking recovery hook",
+                               type(original_exc).__name__)
                 try:
-                    result = await self._recovery_hook(exc)
+                    result = await self._recovery_hook(original_exc)
                     if result == RecoveryResult.RECOVERED:
                         self._log.info("Recovery hook succeeded — session rotated, rebuilding client with new session")
                         # Force rebuild with new session string from recovery hook
@@ -1144,6 +1151,7 @@ class AccountReconnector:
             self._auth_failures = 0
             self._auth_loss_logged = False
             self._notify(connected=True)
+            self._log.success("Reconnected and authorized successfully.")
             if self._health_monitor:
                 await self._health_monitor.update()
 
@@ -1156,9 +1164,11 @@ class AccountReconnector:
             except Exception:
                 pass
 
-            # Check if this is AuthKeyDuplicatedError and recovery hook is available
-            if isinstance(exc, errors.AuthKeyDuplicatedError) and self._recovery_hook is not None:
-                self._log.info("AuthKeyDuplicatedError detected — invoking recovery hook for failover")
+            # For ALL AuthKeyError types, try recovery hook if available
+            # The hook will classify and handle appropriately (e.g., BANNED → UNRECOVERABLE)
+            if self._recovery_hook is not None:
+                self._log.info("AuthKeyError detected (%s) — invoking recovery hook for failover",
+                               type(exc).__name__)
                 try:
                     result = await self._recovery_hook(exc)
                     if result == RecoveryResult.RECOVERED:
@@ -1175,7 +1185,7 @@ class AccountReconnector:
                 except Exception as hook_exc:
                     self._log.exception("Recovery hook raised: %s", hook_exc)
 
-            # For all AuthKeyError (including AuthKeyDuplicatedError if hook failed/unavailable)
+            # For all AuthKeyError (if hook failed/unavailable)
             # convert to _AuthorizationLost so run() applies escalating backoff
             raise _AuthorizationLost(
                 f"[Account{self._cfg.index}] Authorization lost: {exc}"

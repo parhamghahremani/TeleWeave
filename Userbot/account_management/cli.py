@@ -762,8 +762,10 @@ async def _login_with_2fa(index: int, cfg: dict, account_dir: Path, two_fa_passw
 
     try:
         # ── Step 1: Connect with timeout ────────────────────────────
+        _info(f"[1/6] Connecting to Telegram...")
         try:
             await asyncio.wait_for(client.connect(), timeout=_CONNECT_TIMEOUT)
+            _ok("Connected to Telegram")
         except TimeoutError:
             _err(f"Connection timed out after {_CONNECT_TIMEOUT}s. Check your network.")
             return False
@@ -772,6 +774,7 @@ async def _login_with_2fa(index: int, cfg: dict, account_dir: Path, two_fa_passw
             return False
 
         # ── Step 2: Already authorized? ─────────────────────────────
+        _info("[2/6] Checking authorization...")
         try:
             authorized = await asyncio.wait_for(
                 client.is_user_authorized(), timeout=_GET_ME_TIMEOUT
@@ -790,7 +793,7 @@ async def _login_with_2fa(index: int, cfg: dict, account_dir: Path, two_fa_passw
             return True
 
         # ── Step 3: Send code with retry ────────────────────────────
-        _info(f"Sending verification code to {cfg['phone']}...")
+        _info(f"[3/6] Sending verification code to {cfg['phone']}...")
         code_request_ok = False
         for attempt in range(1, _MAX_RETRIES + 1):
             try:
@@ -822,7 +825,10 @@ async def _login_with_2fa(index: int, cfg: dict, account_dir: Path, two_fa_passw
             _err("Could not send verification code after multiple attempts.")
             return False
 
+        _ok("Verification code sent successfully")
+
         # ── Step 4: Enter code with retry ───────────────────────────
+        _info("[4/6] Waiting for verification code...")
         code = ""
         # v3.1.10: this loop had no "did it actually succeed?" guard, unlike
         # Step 3 above (`code_request_ok`) and Step 5 below (`password_ok`).
@@ -848,9 +854,11 @@ async def _login_with_2fa(index: int, cfg: dict, account_dir: Path, two_fa_passw
                     timeout=_SIGNIN_TIMEOUT,
                 )
                 code_accepted = True
+                _ok("Verification code accepted")
                 break
             except tl_errors.SessionPasswordNeededError:
                 code_accepted = True
+                _ok("Verification code accepted, 2FA required")
                 break
             except tl_errors.PhoneCodeInvalidError:
                 _err(f"Invalid code. (Attempt {attempt}/{_MAX_RETRIES})")
@@ -871,6 +879,7 @@ async def _login_with_2fa(index: int, cfg: dict, account_dir: Path, two_fa_passw
             return False
 
         # ── Step 5: 2FA password (if needed) with retry ─────────────
+        _info("[5/6] Checking authorization...")
         try:
             authorized = await asyncio.wait_for(
                 client.is_user_authorized(), timeout=_GET_ME_TIMEOUT
@@ -881,6 +890,7 @@ async def _login_with_2fa(index: int, cfg: dict, account_dir: Path, two_fa_passw
         if not authorized:
             print()
             _warn("Two-step verification (2FA) is enabled.")
+            _info("[5/6] 2FA required - entering password...")
             password_ok = False
 
             # If we have a stored 2FA password, try it automatically first
@@ -900,6 +910,7 @@ async def _login_with_2fa(index: int, cfg: dict, account_dir: Path, two_fa_passw
 
             # If automated 2FA failed or not available, prompt user
             if not password_ok:
+                _info("[6/6] Entering 2FA password...")
                 for attempt in range(1, _MAX_RETRIES + 1):
                     password = _ask("2FA password")
                     if not password:
@@ -911,6 +922,7 @@ async def _login_with_2fa(index: int, cfg: dict, account_dir: Path, two_fa_passw
                             timeout=_SIGNIN_TIMEOUT,
                         )
                         password_ok = True
+                        _ok("2FA password accepted")
                         # Store the working password directly in account.json for automated rotation
                         cfg["two_fa"] = {"password": password}
                         if not _write_cfg(account_dir, cfg):
@@ -930,6 +942,7 @@ async def _login_with_2fa(index: int, cfg: dict, account_dir: Path, two_fa_passw
                 return False
 
         # ── Step 6: Success ─────────────────────────────────────────
+        _info("[6/6] Finalizing login...")
         try:
             me = await asyncio.wait_for(client.get_me(), timeout=_GET_ME_TIMEOUT)
             _ok(f"Login successful - {me.first_name} (ID: {me.id})")
@@ -1960,6 +1973,88 @@ async def _action_list() -> None:
     await _list_accounts(verbose=True)
 
 
+async def _action_force_failover(idx: int, account_dir: Path, cfg: dict, doc) -> None:
+    """Force failover to standby session when active failed but standby is healthy."""
+    _print_header(f"Force Failover - Account #{idx}")
+
+    label_or_phone = cfg.get("label") or cfg.get("phone", "?")
+    _warn(f"Initiating failover for account #{idx} ({label_or_phone})...")
+    print()
+
+    try:
+        from Userbot.core.session_store import SessionStore
+        store = SessionStore(account_dir, idx)
+
+        # Swap roles: standby becomes active
+        new_doc = await store.swap_roles(reason="MANUAL_FAILOVER")
+        _ok(f"Failover complete! Standby promoted to active (slot: {new_doc.active.slot})")
+
+        # Update AccountClient if we can access it (not available in CLI context)
+        # The running bot will pick up the new active session on next rotation check
+        _info("The running bot will detect the new active session automatically.")
+        _info("If bot is not running, restart it to use the new active session.")
+
+        # Schedule new standby creation
+        _info("Scheduling new standby session creation...")
+        try:
+            from Userbot.core.session_rotator import SessionRotator, SessionRotatorConfig
+            from Userbot.core.creation_breaker import CreationBreaker
+            from Userbot.core.notifier import Notifier
+            from Userbot.core.health_monitor import HealthMonitor
+            from Userbot.config.loader import load_connection_settings
+            from Userbot.config.models import Paths, AccountConfig, TwoFaConfig
+            from Userbot.core.telegram_client import AccountClient
+
+            # Build minimal AccountConfig for rotator
+            session_string = new_doc.active.string
+            two_fa_cfg = TwoFaConfig()
+            if cfg.get("two_fa"):
+                two_fa_cfg = TwoFaConfig(password=cfg["two_fa"].get("password", ""))
+
+            acc_cfg = AccountConfig(
+                index=idx,
+                account_dir=account_dir,
+                session_path=str(account_dir / "session"),
+                api_id=cfg["api_id"],
+                api_hash=cfg["api_hash"],
+                phone=cfg.get("phone", ""),
+                log_file=str(account_dir / "account.log"),
+                settings_dir=Paths.from_base(BASE_DIR).settings / str(idx),
+                session_string=session_string,
+                two_fa=two_fa_cfg,
+            )
+
+            session_store = SessionStore(account_dir, idx)
+            rot_config = SessionRotatorConfig()
+            breaker = CreationBreaker()
+            notifier = Notifier()
+            health_monitor = HealthMonitor(account_dir, idx, session_store)
+            conn_settings = load_connection_settings(Paths.from_base(BASE_DIR))
+            ac = AccountClient(acc_cfg, conn_settings)
+
+            session_rotator = SessionRotator(
+                cfg=acc_cfg,
+                store=session_store,
+                ac=ac,
+                breaker=breaker,
+                notifier=notifier,
+                rotation_config=rot_config,
+                health_monitor=health_monitor,
+                reconnector=None,
+            )
+
+            # Fire-and-forget background standby creation
+            asyncio.create_task(session_rotator._create_standby_background())
+            await health_monitor.update()
+            _ok("New standby creation scheduled in background.")
+        except Exception as exc:
+            _warn(f"Standby creation will happen on bot startup: {exc}")
+
+    except Exception as exc:
+        _err(f"Failover failed: {exc}")
+        _info("Try re-login (option 2) as fallback.")
+
+
 async def _action_verify() -> None:
     """Option 6: Verify if active and standby sessions are valid by actually connecting to Telegram."""
     _print_header("Verify Session")
@@ -2004,8 +2099,11 @@ async def _action_verify() -> None:
     active_error = None
     active_info = None
 
-    if doc and doc.active and doc.active.string:
-        _info("Checking active session...")
+    # Try sessions.json active session first
+    has_active_string = doc and doc.active and doc.active.string
+
+    if has_active_string:
+        _info("Checking active session (from sessions.json)...")
         is_valid, error = await _verify_session_with_telegram(cfg, account_dir, idx)
         if is_valid:
             active_valid = True
@@ -2028,6 +2126,28 @@ async def _action_verify() -> None:
             active_error = error
     else:
         _warn("No active session found in sessions.json")
+        # Fallback: check file-based session
+        if _has_file_session(account_dir):
+            _info("Checking active session (from file-based session)...")
+            is_valid, error = await _verify_session_with_telegram(cfg, account_dir, idx)
+            if is_valid:
+                active_valid = True
+                client = _build_client(cfg, account_dir, idx)
+                try:
+                    await asyncio.wait_for(client.connect(), timeout=_CONNECT_TIMEOUT)
+                    me = await asyncio.wait_for(client.get_me(), timeout=_GET_ME_TIMEOUT)
+                    active_info = f"{me.first_name} (ID: {me.id})"
+                    if me.username:
+                        active_info += f", @{me.username}"
+                except Exception:
+                    active_info = "verified (no user info)"
+                finally:
+                    try:
+                        await client.disconnect()
+                    except Exception:
+                        pass
+            else:
+                active_error = error
 
     # Check standby session
     standby_valid = False
@@ -2108,12 +2228,27 @@ async def _action_verify() -> None:
 
     _sep("=")
 
-    # Summary
-    if active_valid and (standby_valid or not (doc and doc.standby and doc.standby.string)):
-        if active_valid and standby_valid:
-            _ok("Both active and standby sessions are healthy!")
-        else:
-            _ok("Active session is healthy. Standby will be created automatically on next startup or via re-login.")
+    # Summary with actionable guidance
+    if active_valid and standby_valid:
+        _ok("Both active and standby sessions are healthy!")
+    elif active_valid and not (doc and doc.standby and doc.standby.string):
+        _ok("Active session is healthy. Standby will be created automatically on next startup or via re-login.")
+    elif not active_valid and standby_valid:
+        _err("ACTIVE: FAILED → STANDBY: HEALTHY")
+        _warn("Action required: Failover to standby session NOW")
+        print()
+        print(f"  {C.YELLOW}{C.BOLD}Options:{C.RESET}")
+        print(f"    {C.WHITE}7{C.RESET}  Force failover to standby NOW (recommended)")
+        print(f"    {C.WHITE}2{C.RESET}  Re-login (creates new session, loses standby)")
+        print(f"    {C.WHITE}Enter{C.RESET}  Return to main menu")
+        print()
+        try:
+            action = _ask("Action", default="7")
+            if action == "7":
+                await _action_force_failover(idx, account_dir, cfg, doc)
+                return
+        except (KeyboardInterrupt, EOFError):
+            pass
     elif not active_valid:
         _err("Active session is invalid! Use option 2 (Re-login) to fix.")
     else:
