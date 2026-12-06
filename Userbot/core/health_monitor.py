@@ -39,6 +39,10 @@ from Userbot.core.session_store import BreakerState, SessionSlot, SessionsDoc, S
 
 log = get_logger(__name__)
 
+# Forward reference for type hints
+if False:
+    from Userbot.core.creation_breaker import CreationBreaker
+
 HEALTH_FILENAME = "health.json"
 SCHEMA_VERSION = 1
 
@@ -89,18 +93,27 @@ class HealthMonitor:
     on significant events (rotation, breaker change, startup/shutdown).
     """
 
-    def __init__(self, account_dir: Path, account_index: int, session_store: SessionStore) -> None:
+    def __init__(
+        self,
+        account_dir: Path,
+        account_index: int,
+        session_store: SessionStore,
+        breaker: "CreationBreaker | None" = None,
+    ) -> None:
         self._path = account_dir / HEALTH_FILENAME
         self._index = account_index
         self._store = session_store
+        self._breaker = breaker
         self._lock = asyncio.Lock()
         self._reconnector_failures = 0
         self._reconnector_running = False
 
-    def set_reconnector_state(self, consecutive_failures: int, running: bool) -> None:
-        """Update reconnector state (called from AccountReconnector)."""
+    async def set_reconnector_state(self, consecutive_failures: int, running: bool) -> None:
+        """Update reconnector state (called from AccountReconnector) and persist."""
         self._reconnector_failures = consecutive_failures
         self._reconnector_running = running
+        # Write to disk immediately so health.json reflects current state
+        await self.update()
 
     async def update(self) -> None:
         """Write current health snapshot to health.json."""
@@ -128,9 +141,17 @@ class HealthMonitor:
             elif doc:
                 standby_health = StandbyHealth(status="missing")
 
-            # Build breaker health
+            # Build breaker health - use breaker instance if available (has auto-transitioned state)
             breaker_health = BreakerHealth()
-            if doc and doc.breaker:
+            if self._breaker is not None:
+                state = self._breaker.get_state()
+                breaker_health = BreakerHealth(
+                    state=state.state,
+                    open_until=state.open_until,
+                    failures=state.failures,
+                    creations_24h=len(state.creations_24h),
+                )
+            elif doc and doc.breaker:
                 breaker_health = BreakerHealth(
                     state=doc.breaker.state,
                     open_until=doc.breaker.open_until,

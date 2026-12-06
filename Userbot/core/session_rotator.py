@@ -181,12 +181,12 @@ class SessionRotator:
                     return await self._emergency_create_standby()
 
                 # Mark active as failed
-                await self._store.mark("active", "failed", coord_lock=_coordination_lock)
+                await self._store.mark("active", "failed")
 
                 # Probe the standby after wait
                 if await self._probe(doc.standby.string):
                     # Standby survived! Promote it
-                    new_doc = await self._store.swap_roles(reason=kind.name, coord_lock=_coordination_lock)
+                    new_doc = await self._store.swap_roles(reason=kind.name)
                     self._ac.use_session_string(new_doc.active.string)
                     if self._health_monitor:
                         await self._health_monitor.update()
@@ -200,7 +200,7 @@ class SessionRotator:
                     return RecoveryResult.RECOVERED
 
                 log.error("[Account%d] Standby session probe failed after wait", self._cfg.index)
-                await self._store.mark("standby", "failed", coord_lock=_coordination_lock)
+                await self._store.mark("standby", "failed")
                 await self._notifier.alert(
                     self._cfg.index,
                     "⚠️ Standby also dead after IP change wait. Attempting emergency creation.",
@@ -251,7 +251,7 @@ class SessionRotator:
 
             # Update breaker state (record creation but don't enforce limit immediately)
             await self._breaker.record_creation()
-            await self._store.save_breaker(self._breaker.get_state(), coord_lock=_coordination_lock)
+            await self._store.save_breaker(self._breaker.get_state())
 
             if self._health_monitor:
                 await self._health_monitor.update()
@@ -378,32 +378,35 @@ class SessionRotator:
                 return
 
             # Verify active session is authorized (needed for code retrieval)
+            log.info("[Account%d] Verifying active session for standby creation...", self._cfg.index)
             if not await self._probe(doc.active.string):
                 log.warning("[Account%d] Active session is not authorized; cannot create standby until active is fixed (manual re-login)", self._cfg.index)
-                await self._store.mark("active", "failed", coord_lock=_coordination_lock)
+                await self._store.mark("active", "failed")
                 return
 
             # Active is healthy - mark it as such
-            await self._store.mark("active", "healthy", coord_lock=_coordination_lock)
+            await self._store.mark("active", "healthy")
 
             # If standby exists, verify it's a DIFFERENT session from active AND healthy
             if doc.standby is not None:
                 # Check if standby is same as active (same auth key = not a real backup)
                 if doc.standby.string == doc.active.string:
                     log.warning("[Account%d] Standby is same as active session (same auth key) — not a valid backup", self._cfg.index)
-                    await self._store.mark("standby", "failed", coord_lock=_coordination_lock)
+                    await self._store.mark("standby", "failed")
                     # Fall through to create new standby
                 else:
                     # Probe the standby to ensure it's healthy
-                    log.info("[Account%d] Existing standby found, verifying health...", self._cfg.index)
+                    log.info("[Account%d] Existing standby found (slot=%s), verifying health...", self._cfg.index, doc.standby.slot)
                     if await self._probe(doc.standby.string):
                         # Mark as healthy in sessions.json
-                        await self._store.mark("standby", "healthy", coord_lock=_coordination_lock)
+                        await self._store.mark("standby", "healthy")
                         log.info("[Account%d] Standby session verified healthy", self._cfg.index)
+                        if self._health_monitor:
+                            await self._health_monitor.update()
                         return
                     else:
                         log.warning("[Account%d] Standby session probe failed, marking as failed and creating new one", self._cfg.index)
-                        await self._store.mark("standby", "failed", coord_lock=_coordination_lock)
+                        await self._store.mark("standby", "failed")
                         # Fall through to create new standby
 
             # No standby, same as active, or unhealthy — schedule creation

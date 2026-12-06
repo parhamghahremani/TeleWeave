@@ -484,6 +484,7 @@ class AccountReconnector:
         loader: AccountLoader,
         conn: ConnectionSettings | None = None,
         recovery_hook: RecoveryHook | None = None,
+        health_monitor: "HealthMonitor | None" = None,
     ) -> None:
         self._ac = account_client
         self._loader = loader
@@ -524,6 +525,9 @@ class AccountReconnector:
         # Recovery hook for session rotation (ADR-3, Phase 1)
         self._recovery_hook: RecoveryHook | None = recovery_hook
 
+        # HealthMonitor for writing health.json updates
+        self._health_monitor: "HealthMonitor | None" = health_monitor
+
         # v3.1.9: use the project's logger factory instead of a raw
         # loguru `logger.bind()` call — see the module docstring's
         # "v3.1.9" section for why the old form silently never reached
@@ -555,19 +559,33 @@ class AccountReconnector:
         name string.
         """
         self._running = True
+        # Signal reconnector running to HealthMonitor
+        if self._health_monitor:
+            await self._health_monitor.set_reconnector_state(0, True)
+
         with _loguru_core.contextualize(account=self._cfg.index):
             self._log.info("Reconnector started.")
+            print(f"[DEBUG] Reconnector.run() started for account {self._cfg.index}", flush=True)
 
             # v3.1.1: if a client already exists (composition_root connects
             # the initial client before starting the reconnector), start
             # watching it for an instant disconnect signal right away
             # rather than only after the first rebuild.
             if self._ac.client is not None:
+                print(f"[DEBUG] Starting disconnect watcher for account {self._cfg.index}", flush=True)
                 self._start_disconnect_watcher(self._ac.client)
+            else:
+                print(f"[DEBUG] Client is None for account {self._cfg.index}", flush=True)
 
+            print(f"[DEBUG] Entering while loop for account {self._cfg.index}", flush=True)
             while self._running:
+                print(f"[DEBUG] Calling _reconnect_cycle() for account {self._cfg.index}", flush=True)
                 try:
                     await self._reconnect_cycle()
+                    print(f"[DEBUG] _reconnect_cycle() returned for account {self._cfg.index}", flush=True)
+                    # Update health monitor periodically with current state
+                    if self._health_monitor:
+                        await self._health_monitor.set_reconnector_state(self._consecutive_failures, True)
                 except asyncio.CancelledError:
                     self._log.info("Reconnector cancelled.")
                     break
@@ -598,6 +616,8 @@ class AccountReconnector:
                                 # Reset auth failure counters and continue
                                 self._auth_failures = 0
                                 self._auth_loss_logged = False
+                                if self._health_monitor:
+                                    await self._health_monitor.update()
                                 continue
                             elif result == RecoveryResult.UNRECOVERABLE:
                                 self._log.error("Recovery hook reports unrecoverable — session dead")
@@ -636,10 +656,18 @@ class AccountReconnector:
 
             self._cancel_disconnect_watcher()
             self._log.info("Reconnector stopped.")
+            # Signal reconnector stopped to HealthMonitor
+            if self._health_monitor:
+                await self._health_monitor.set_reconnector_state(self._consecutive_failures, False)
 
     def stop(self) -> None:
         """Signal the reconnect loop to stop."""
         self._running = False
+        # Signal reconnector stopped to HealthMonitor
+        if self._health_monitor:
+            # Note: stop() is synchronous, so we can't await here.
+            # The run() loop will handle the final update when it exits.
+            pass
 
     def is_connected(self) -> bool:
         """Check if the client is currently connected."""
@@ -964,6 +992,8 @@ class AccountReconnector:
         try:
             await self._rebuild_client_with_retry()
             # _attempt_connect() resets _consecutive_failures to 0 on success.
+            if self._health_monitor:
+                await self._health_monitor.update()
         except RetryError as exc:
             self._log.error("All reconnect attempts failed: %s", exc)
             self._consecutive_failures += 1
@@ -981,6 +1011,8 @@ class AccountReconnector:
                         # Force rebuild with new session string from recovery hook
                         # The recovery hook already updated the AccountClient's session string
                         await self._rebuild_client_with_retry()
+                        if self._health_monitor:
+                            await self._health_monitor.update()
                         return
                     elif result == RecoveryResult.UNRECOVERABLE:
                         self._log.error("Recovery hook reports unrecoverable — session dead")
@@ -1112,6 +1144,8 @@ class AccountReconnector:
             self._auth_failures = 0
             self._auth_loss_logged = False
             self._notify(connected=True)
+            if self._health_monitor:
+                await self._health_monitor.update()
 
         except errors.AuthKeyError as exc:
             # AuthKeyDuplicatedError (406) and other AuthKeyError subclasses

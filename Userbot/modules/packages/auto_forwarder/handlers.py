@@ -228,7 +228,12 @@ class AutoForwarder(Module):
             return
 
         # فقط چت‌های خصوصی
-        chat = await event.get_chat()
+        try:
+            chat = await event.get_chat()
+        except (TimeoutError, OSError, ConnectionError) as exc:
+            # Network down during incoming event handling - skip gracefully
+            self._log_debug("[Account%d] Skipping forward: network error in get_chat: %s", self.cfg.index, exc)
+            return
         if not isinstance(chat, User):
             return
 
