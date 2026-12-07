@@ -31,6 +31,22 @@ from Userbot.config.models import (
 from Userbot.helpers.utils import write_json_file_atomic
 
 
+def _validate_string_session(session_str: str) -> bool:
+    """
+    Validate that a string can be used as a Telethon StringSession.
+    Returns True if valid (including empty/None which create fresh sessions),
+    False if non-empty but invalid format.
+    """
+    if not session_str:
+        return True  # Empty string or None creates a fresh session
+    try:
+        from telethon.sessions import StringSession
+        StringSession(session_str)
+        return True
+    except (ValueError, TypeError):
+        return False
+
+
 def load_settings(env_file: Path | None = None) -> Settings:
     """
     Load a `.env` file (if given) into the process environment, then build
@@ -131,13 +147,54 @@ def discover_accounts(paths: Paths) -> list[AccountConfig]:
             try:
                 import json as json_lib
                 sessions_data = json_lib.loads(sessions_file.read_text(encoding="utf-8"))
-                if sessions_data.get("active") and sessions_data["active"].get("string"):
-                    candidate = sessions_data["active"]["string"]
-                    # sessions.json is the single source of truth - if present, it's valid
-                    if candidate:
-                        session_string = candidate
-            except Exception:
-                pass  # Fall back to empty string
+
+                active_str = sessions_data.get("active", {}).get("string", "") if sessions_data.get("active") else ""
+                standby_str = sessions_data.get("standby", {}).get("string", "") if sessions_data.get("standby") else ""
+
+                valid_active = _validate_string_session(active_str)
+                valid_standby = _validate_string_session(standby_str)
+
+                if valid_active:
+                    session_string = active_str
+                    # If standby is invalid, clear it to avoid issues later
+                    if not valid_standby and standby_str:
+                        sessions_data["standby"] = None
+                        try:
+                            json_lib.dump(sessions_data, folder / "sessions.json", indent=2)
+                        except Exception:
+                            pass
+                elif valid_standby:
+                    # Promote standby to active
+                    session_string = standby_str
+                    # Write back the promotion to sessions.json (swap roles)
+                    now_iso = __import__('datetime').datetime.now(__import__('datetime').timezone.utc).isoformat().replace("+00:00", "Z")
+                    standby_data = sessions_data.get("standby") if isinstance(sessions_data.get("standby"), dict) else {}
+                    sessions_data["active"] = {
+                        "slot": standby_data.get("slot", "B"),
+                        "string": standby_str,
+                        "created_at": standby_data.get("created_at", now_iso),
+                        "status": "healthy",
+                        "last_probe_ok": now_iso,
+                    }
+                    sessions_data["standby"] = None
+                    try:
+                        json_lib.dump(sessions_data, folder / "sessions.json", indent=2)
+                        print(f"[CONFIG] #{idx}: active session invalid, promoted standby to active", file=sys.stderr)
+                    except Exception:
+                        pass
+                else:
+                    # Both invalid - clear sessions.json to start fresh
+                    if active_str or standby_str:
+                        print(f"[CONFIG] #{idx}: both active and standby sessions invalid — cleared sessions.json", file=sys.stderr)
+                        try:
+                            (folder / "sessions.json").unlink(missing_ok=True)
+                        except Exception:
+                            pass
+                    # session_string remains empty - will create fresh session on login
+
+            except Exception as exc:
+                print(f"[CONFIG] #{idx}: error reading sessions.json — {exc}", file=sys.stderr)
+                # Fall back to empty string - will create fresh session
 
         # Optional (v3.2.15+). Rotation settings — rotation is MANDATORY (always enabled) v3.2.15+.
         # The 'enabled' field was removed in v3.2.15; we ignore it for backward compatibility.

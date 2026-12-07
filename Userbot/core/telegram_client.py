@@ -141,7 +141,16 @@ def _build_connection_kwargs(
     # If session_string is set in AccountConfig, it's a valid StringSession (no heuristics needed)
     session_source = session_override or cfg.session_string or ""
     is_string_session = bool(session_source)
-    session = StringSession(session_source) if is_string_session else cfg.session_path
+    if is_string_session:
+        try:
+            session = StringSession(session_source)
+        except (ValueError, TypeError) as exc:
+            # Invalid string session (corrupted sessions.json) - fall back to file session
+            log.warning("Invalid string session, falling back to file session: %s", exc)
+            is_string_session = False
+            session = cfg.session_path
+    else:
+        session = cfg.session_path
     kwargs = {
         "session":               session,
         "api_id":                cfg.api_id,
@@ -281,7 +290,14 @@ class AccountClient:
         # sessions.json is the single source of truth - if session_string is set, it's valid
         session_string = self.cfg.session_string
         if session_string:
-            return session_string
+            # Validate session string before returning
+            try:
+                from telethon.sessions import StringSession
+                StringSession(session_string)
+                return session_string
+            except (ValueError, TypeError):
+                log.warning("[Account%d] Invalid session_string in config, falling back to file session", self.cfg.index)
+                return self.cfg.session_path
         return self.cfg.session_path
 
     async def get_user_dc_id(self) -> int:
