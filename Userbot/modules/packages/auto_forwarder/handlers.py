@@ -16,12 +16,14 @@ import asyncio
 
 from telethon import TelegramClient, events
 from telethon.tl.types import User
+from telethon import errors as tl_errors
 
 from Userbot.core.context import ModuleContext
 from Userbot.helpers.utils import (
     read_json_file,
     safe_delete,
     write_json_file_atomic,
+    flood_seconds,
 )
 from Userbot.modules._infra.base import Module
 from Userbot.modules.packages.auto_forwarder.content import (
@@ -230,16 +232,33 @@ class AutoForwarder(Module):
         # فقط چت‌های خصوصی
         try:
             chat = await event.get_chat()
-        except Exception as exc:
+        except tl_errors.FloodError as exc:
+            wait = flood_seconds(exc)
+            self._log_warning("[Account%d] FloodWait in get_chat: %ss", self.cfg.index, wait)
+            await asyncio.sleep(wait + 5)
+            return
+        except (tl_errors.ConnectionError, OSError, asyncio.TimeoutError) as exc:
             # Network down or other error during incoming event handling - skip gracefully
-            self._log_debug("[Account%d] Skipping forward: error in get_chat: %s", self.cfg.index, exc)
+            self._log_warning("[Account%d] Skipping forward: network error in get_chat: %s", self.cfg.index, exc)
+            return
+        except Exception as exc:
+            self._log_error("[Account%d] Unexpected error in get_chat: %s", self.cfg.index, exc)
             return
         if not isinstance(chat, User):
             return
 
         try:
             sender = await event.get_sender()
-        except Exception:
+        except tl_errors.FloodError as exc:
+            wait = flood_seconds(exc)
+            self._log_warning("[Account%d] FloodWait in get_sender: %ss", self.cfg.index, wait)
+            await asyncio.sleep(wait + 5)
+            return
+        except (tl_errors.ConnectionError, OSError, asyncio.TimeoutError) as exc:
+            self._log_warning("[Account%d] Network error in get_sender: %s", self.cfg.index, exc)
+            return
+        except Exception as exc:
+            self._log_error("[Account%d] Unexpected error in get_sender: %s", self.cfg.index, exc)
             return
         if sender is None or not getattr(sender, "bot", False):
             return
@@ -265,6 +284,12 @@ class AutoForwarder(Module):
                     "[Account%d] %s forwarded to bot %d.",
                     self.cfg.index, ctype, sender.id,
                 )
+            except tl_errors.FloodError as exc:
+                wait = flood_seconds(exc)
+                self._log_warning("[Account%d] FloodWait in send_message: %ss", self.cfg.index, wait)
+                await asyncio.sleep(wait + 5)
+            except (tl_errors.ConnectionError, OSError, asyncio.TimeoutError) as exc:
+                self._log_warning("[Account%d] Network error in send_message: %s", self.cfg.index, exc)
             except Exception as exc:
                 self._log_error(
                     "[Account%d] %s forward error: %s", self.cfg.index, ctype, exc

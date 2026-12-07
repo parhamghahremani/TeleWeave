@@ -105,13 +105,12 @@ class SessionStore:
                 # First reader blocks writers
                 await self._write_lock.acquire()
 
-    def _release_read(self) -> None:
+    async def _release_read(self) -> None:
         """Release read access."""
-        # No lock needed for decrement, but use read_lock for symmetry
-        # Actually we need to be careful here - use a simple approach
-        self._readers -= 1
-        if self._readers == 0:
-            self._write_lock.release()
+        async with self._read_lock:
+            self._readers -= 1
+            if self._readers == 0:
+                self._write_lock.release()
 
     async def _acquire_write(self) -> None:
         """Acquire exclusive write access."""
@@ -156,7 +155,7 @@ class SessionStore:
                 self._cached_mtime = 0.0
             return doc
         finally:
-            self._release_read()
+            await self._release_read()
 
     async def ensure_exists(self, active_string: str = "", coord_lock: asyncio.Lock = None) -> SessionsDoc:
         """
@@ -240,11 +239,24 @@ class SessionStore:
 
     async def force_reload(self) -> Optional[SessionsDoc]:
         """Bypass cache and reload from disk."""
+        # Direct read without calling load() to avoid deadlock (we hold write lock)
         await self._acquire_write()
         try:
             self._cached_doc = None
             self._cached_mtime = 0.0
-            return await self.load()
+            # Read directly
+            try:
+                raw = json.loads(self._path.read_text(encoding="utf-8"))
+            except (json.JSONDecodeError, OSError) as exc:
+                log.warning("Failed to read %s: %s", self._path, exc)
+                return None
+            doc = self._parse_doc(raw)
+            self._cached_doc = doc
+            try:
+                self._cached_mtime = self._path.stat().st_mtime
+            except OSError:
+                self._cached_mtime = 0.0
+            return doc
         finally:
             self._release_write()
 
@@ -646,14 +658,16 @@ class SessionStore:
         """
         Crash-consistent atomic write:
         1. Serialize to JSON
-        2. Write to temp file in same directory
+        2. Write to temp file in same directory (unique name to avoid collisions)
         3. flush + fsync
         4. os.replace (atomic on POSIX, same-volume on Windows)
         5. fsync directory (POSIX)
         6. chmod 0600
         """
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = self._path.with_suffix(".json.tmp")
+        # Use unique temp file name to avoid collisions with concurrent processes
+        import uuid
+        tmp_path = self._path.with_suffix(f".json.tmp.{uuid.uuid4().hex[:8]}")
 
         # Serialize
         data = {

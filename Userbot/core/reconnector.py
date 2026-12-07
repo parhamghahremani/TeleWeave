@@ -1080,6 +1080,7 @@ class AccountReconnector:
             asyncio.TimeoutError,
             sqlite3.OperationalError,
             asyncio.IncompleteReadError,  # EOFError subclass; not caught by OSError
+            errors.FloodError,  # v3.2.15: FloodWaitError, FloodPremiumWaitError, SlowModeWaitError
         )),
         # v3.1.9: `_tenacity_retry_log` (module-level, created via this
         # project's own get_logger() factory) replaces the raw loguru

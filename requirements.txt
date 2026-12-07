@@ -41,3 +41,8 @@ tenacity>=8.2.0
 # Advanced structured logging with auto-rotation and filtering
 # Replaces stdlib logging for better debugging in unstable networks
 loguru>=0.7.0
+
+# ── HTTP Client ──────────────────────────────────────────────
+
+# Async HTTP client for Notifier (Telegram Bot API alerts)
+aiohttp>=3.9.0

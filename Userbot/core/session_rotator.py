@@ -85,7 +85,7 @@ class RecoveryResult(Enum):
     DEFER = "DEFER"                  # Let normal reconnector backoff handle it
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class SessionRotatorConfig:
     """Configuration for the rotator (extracted from AccountConfig.rotation).
 
@@ -157,77 +157,100 @@ class SessionRotator:
         on the `not authorized` branch and `AuthKeyError` branch.
 
         Strategy for IP change scenarios (v3.2.15+):
-        1. For all auth loss kinds (including DUPLICATED), wait 60s before failover
-           AuthKeyDuplicatedError can indicate IP change rather than true duplication,
-           so waiting gives Telegram time to normalize the new IP.
-        2. After wait, probe standby — if healthy, promote it
-        3. If standby dead, try emergency standby creation (breaker bypass)
-        4. Returns RECOVERED if failover succeeded, UNRECOVERABLE if no recovery possible.
+        1. For IP-change related auth loss (REVOKED, UNREGISTERED, OTHER), wait 60s before failover
+           AuthKeyDuplicatedError (DUPLICATED) is a session conflict, NOT an IP change — failover immediately.
+        2. Check standby cache FIRST — if recently healthy (≤ 5 min), promote immediately without wait.
+        3. After wait (if needed), probe standby — if healthy, promote it
+        4. If standby dead, try emergency standby creation (breaker bypass)
+        5. Returns RECOVERED if failover succeeded, UNRECOVERABLE if no recovery possible.
         """
-        # Use coordination lock to prevent race with ensure_standby()
-        async with _coordination_lock:
-            async with self._lock:
-                kind = self._classify(exc)
-                log.info("[Account%d] SessionRotator.recover: kind=%s", self._cfg.index, kind.name)
+        kind = self._classify(exc)
+        log.info("[Account%d] SessionRotator.recover: kind=%s", self._cfg.index, kind.name)
 
-                if kind == AuthLossKind.BANNED:
-                    log.error("[Account%d] Account banned/deactivated — no auto-recovery", self._cfg.index)
-                    await self._notifier.alert(
-                        self._cfg.index,
-                        "🚫 Account banned or deactivated. Manual intervention required.",
-                        chat_id=self._cfg.two_fa.user_id if self._cfg.two_fa else None,
-                    )
-                    return RecoveryResult.UNRECOVERABLE
+        if kind == AuthLossKind.BANNED:
+            log.error("[Account%d] Account banned/deactivated — no auto-recovery", self._cfg.index)
+            await self._notifier.alert(
+                self._cfg.index,
+                "🚫 Account banned or deactivated. Manual intervention required.",
+                chat_id=self._cfg.two_fa.user_id if self._cfg.two_fa else None,
+            )
+            return RecoveryResult.UNRECOVERABLE
 
-                # For IP change resilience: wait 60s for ALL auth loss kinds (including DUPLICATED)
-                # AuthKeyDuplicatedError (406) can occur when Telegram sees the same auth key
-                # from a new IP — it's not necessarily true session duplication. Waiting gives
-                # Telegram time to normalize the new IP without revoking all sessions.
-                log.info("[Account%d] Auth loss detected (kind=%s) — waiting 60s before failover attempt for IP change resilience",
-                         self._cfg.index, kind.name)
-                await asyncio.sleep(60)
+        # Load sessions FIRST (outside lock) to check standby cache
+        doc = await self._store.load()
+        if doc is None or doc.standby is None:
+            log.warning("[Account%d] No standby session available for failover", self._cfg.index)
+            return await self._emergency_create_standby()
 
-                doc = await self._store.load()
-                if doc is None or doc.standby is None:
-                    log.warning("[Account%d] No standby session available for failover", self._cfg.index)
-                    return await self._emergency_create_standby()
+        # Check if standby was recently probed (≤ 5 min) — trust it and promote IMMEDIATELY
+        standby_recently_healthy = False
+        if doc.standby and doc.standby.last_probe_ok:
+            try:
+                last_probe = datetime.fromisoformat(doc.standby.last_probe_ok.replace("Z", "+00:00"))
+                if (datetime.now(timezone.utc) - last_probe).total_seconds() <= 300:  # 5 minutes
+                    standby_recently_healthy = True
+                    log.info("[Account%d] Standby probed %.0fs ago — promoting immediately without wait",
+                             self._cfg.index, (datetime.now(timezone.utc) - last_probe).total_seconds())
+            except Exception:
+                pass
 
-                # Mark active as failed (no coord_lock - _coordination_lock already held)
-                await self._store.mark("active", "failed")
-
-                # Check if standby was recently probed (≤ 5 min) — trust it without re-probing
-                standby_recently_healthy = False
-                if doc.standby and doc.standby.last_probe_ok:
-                    try:
-                        last_probe = datetime.fromisoformat(doc.standby.last_probe_ok.replace("Z", "+00:00"))
-                        if (datetime.now(timezone.utc) - last_probe).total_seconds() <= 300:  # 5 minutes
-                            standby_recently_healthy = True
-                            log.info("[Account%d] Standby probed %.0fs ago — trusting without re-probe",
-                                     self._cfg.index, (datetime.now(timezone.utc) - last_probe).total_seconds())
-                    except Exception:
-                        pass
-
-                # Probe the standby after wait (skip if recently healthy)
-                if standby_recently_healthy or await self._probe(doc.standby.string):
-                    # Standby survived! Promote it
+        if standby_recently_healthy:
+            # Standby is fresh and healthy — promote IMMEDIATELY (no wait, no probe)
+            async with _coordination_lock:
+                async with self._lock:
                     new_doc = await self._store.swap_roles(reason=kind.name)
                     self._ac.use_session_string(new_doc.active.string)
                     if self._health_monitor:
                         await self._health_monitor.update()
                     self._schedule_standby_creation()
-                    log.info("[Account%d] Failover to standby succeeded after wait", self._cfg.index)
+                    log.info("[Account%d] Failover to standby succeeded (cached healthy)", self._cfg.index)
                     await self._notifier.alert(
                         self._cfg.index,
-                        f"🔄 Session rotated ({kind.name}). Standby promoted after IP change wait.",
+                        f"🔄 Session rotated ({kind.name}). Standby promoted from cache.",
                         chat_id=self._cfg.two_fa.user_id if self._cfg.two_fa else None,
                     )
                     return RecoveryResult.RECOVERED
 
-                log.error("[Account%d] Standby session probe failed after wait", self._cfg.index)
-                await self._store.mark("standby", "failed")
+        # For DUPLICATED: it's a session conflict, not IP change — failover IMMEDIATELY without 60s wait
+        # For REVOKED, UNREGISTERED, OTHER: these CAN indicate IP change — wait 60s
+        needs_ip_wait = kind in (AuthLossKind.REVOKED, AuthLossKind.UNREGISTERED, AuthLossKind.OTHER)
+
+        if needs_ip_wait:
+            log.info("[Account%d] Auth loss (kind=%s) — waiting 60s for IP change resilience", self._cfg.index, kind.name)
+            await asyncio.sleep(60)
+        else:
+            log.info("[Account%d] Auth loss (kind=%s) — immediate failover (session conflict, not IP change)", self._cfg.index, kind.name)
+
+        # Now probe the standby and promote if healthy
+        async with _coordination_lock:
+            async with self._lock:
+                # Reload doc in case it changed during wait
+                doc = await self._store.load()
+                if doc is None or doc.standby is None:
+                    log.warning("[Account%d] No standby session available after wait", self._cfg.index)
+                    return await self._emergency_create_standby()
+
+                # Probe the standby
+                if await self._probe(doc.standby.string):
+                    # Standby survived! Promote it
+                    new_doc = await self._store.swap_roles(reason=kind.name, coord_lock=_coordination_lock)
+                    self._ac.use_session_string(new_doc.active.string)
+                    if self._health_monitor:
+                        await self._health_monitor.update()
+                    self._schedule_standby_creation()
+                    log.info("[Account%d] Failover to standby succeeded after probe", self._cfg.index)
+                    await self._notifier.alert(
+                        self._cfg.index,
+                        f"🔄 Session rotated ({kind.name}). Standby promoted after probe.",
+                        chat_id=self._cfg.two_fa.user_id if self._cfg.two_fa else None,
+                    )
+                    return RecoveryResult.RECOVERED
+
+                log.error("[Account%d] Standby session probe failed", self._cfg.index)
+                await self._store.mark("standby", "failed", coord_lock=_coordination_lock)
                 await self._notifier.alert(
                     self._cfg.index,
-                    "⚠️ Standby also dead after IP change wait. Attempting emergency creation.",
+                    "⚠️ Standby probe failed. Attempting emergency creation.",
                     chat_id=self._cfg.two_fa.user_id if self._cfg.two_fa else None,
                 )
                 return await self._emergency_create_standby()
@@ -275,7 +298,7 @@ class SessionRotator:
 
             # Update breaker state (record creation but don't enforce limit immediately)
             await self._breaker.record_creation()
-            await self._store.save_breaker(self._breaker.get_state())
+            await self._store.save_breaker(self._breaker.get_state(), coord_lock=_coordination_lock)
 
             if self._health_monitor:
                 await self._health_monitor.update()
@@ -410,28 +433,28 @@ class SessionRotator:
                 return
 
             # Active is healthy - mark it as such (no coord_lock - _coordination_lock already held)
-            await self._store.mark("active", "healthy")
+            await self._store.mark("active", "healthy", coord_lock=_coordination_lock)
 
             # If standby exists, verify it's a DIFFERENT session from active AND healthy
             if doc.standby is not None:
                 # Check if standby is same as active (same auth key = not a real backup)
                 if doc.standby.string == doc.active.string:
                     log.warning("[Account%d] Standby is same as active session (same auth key) — not a valid backup", self._cfg.index)
-                    await self._store.mark("standby", "failed")
+                    await self._store.mark("standby", "failed", coord_lock=_coordination_lock)
                     # Fall through to create new standby
                 else:
                     # Probe the standby to ensure it's healthy
                     log.info("[Account%d] Existing standby found (slot=%s), verifying health...", self._cfg.index, doc.standby.slot)
                     if await self._probe(doc.standby.string):
                         # Mark as healthy in sessions.json
-                        await self._store.mark("standby", "healthy")
+                        await self._store.mark("standby", "healthy", coord_lock=_coordination_lock)
                         log.info("[Account%d] Standby session verified healthy", self._cfg.index)
                         if self._health_monitor:
                             await self._health_monitor.update()
                         return
                     else:
                         log.warning("[Account%d] Standby session probe failed, marking as failed and creating new one", self._cfg.index)
-                        await self._store.mark("standby", "failed")
+                        await self._store.mark("standby", "failed", coord_lock=_coordination_lock)
                         # Fall through to create new standby
 
             # No standby, same as active, or unhealthy — schedule creation
@@ -480,6 +503,10 @@ class SessionRotator:
                 log.warning("[Account%d] Standby session belongs to different user!", self._cfg.index)
                 return False
 
+            # Also verify auth key is different from active session (string comparison is not enough)
+            # We do this by comparing the auth_key directly via the client's session
+            # But since we only have the string, we can't easily compare auth_keys here
+            # The check in ensure_standby() handles string equality; this probe verifies it works
             log.debug("[Account%d] Standby probe OK (user=%s)", self._cfg.index, me.id)
             return True
 
@@ -523,7 +550,7 @@ class SessionRotator:
             self._standby_creation_task = None
 
 
-    async def _create_standby(self) -> str:
+    async def _create_standby(self, code_timeout_override: float | None = None) -> str:
         """
         Automated standby creation with breaker, 2FA, and notifier (v3.2.15+).
 
@@ -536,8 +563,15 @@ class SessionRotator:
         6. Record creation in breaker
         7. Alert via notifier
         8. Update health monitor
+
+        Args:
+            code_timeout_override: Optional timeout override for background creation.
+                                   If not provided, uses self._rot_config.code_timeout_s.
         """
         # Rotation is ALWAYS enabled (mandatory v3.2.15+) — no enabled check needed
+
+        # Use override if provided, else config value
+        code_timeout = code_timeout_override if code_timeout_override is not None else self._rot_config.code_timeout_s
 
         # 1. Check breaker
         can_create = await self._breaker.can_create()
@@ -573,7 +607,7 @@ class SessionRotator:
         )
 
         try:
-            session_string = await self._create_session_via_telethon(two_fa_password)
+            session_string = await self._create_session_via_telethon(two_fa_password, code_timeout)
         except Exception as exc:
             log.error("[Account%d] Failed to create session: %s", self._cfg.index, exc)
             await self._breaker.record_failure()
@@ -595,15 +629,15 @@ class SessionRotator:
             )
             raise RuntimeError("New session probe failed")
 
-        # 5. Store as standby (no coord_lock - _coordination_lock already held by caller)
-        await self._store.set_standby(session_string)
-        await self._store.mark("standby", "healthy")
+        # 5. Store as standby (coord_lock passed explicitly)
+        await self._store.set_standby(session_string, coord_lock=_coordination_lock)
+        await self._store.mark("standby", "healthy", coord_lock=_coordination_lock)
 
         # 6. Record in breaker
         await self._breaker.record_creation()
 
-        # 7. Save breaker state (no coord_lock - _coordination_lock already held by caller)
-        await self._store.save_breaker(self._breaker.get_state())
+        # 7. Save breaker state (coord_lock passed explicitly)
+        await self._store.save_breaker(self._breaker.get_state(), coord_lock=_coordination_lock)
 
         # 8. Update health monitor
         if self._health_monitor:
@@ -617,7 +651,7 @@ class SessionRotator:
         )
         return session_string
 
-    async def _create_session_via_telethon(self, two_fa_password: str | None) -> str:
+    async def _create_session_via_telethon(self, two_fa_password: str | None, code_timeout: float | None = None) -> str:
         """
         Create a new StringSession using Telethon with automated code retrieval.
 
@@ -627,6 +661,8 @@ class SessionRotator:
 
         Returns the StringSession string.
         """
+        # Use override if provided, else config value
+        code_timeout = code_timeout if code_timeout is not None else self._rot_config.code_timeout_s
         from telethon import TelegramClient
         from telethon.network.connection import ConnectionTcpAbridged
         from telethon import errors as tl_errors
@@ -660,7 +696,7 @@ class SessionRotator:
                     api_hash=self._cfg.api_hash,
                     settings=CodeSettings(allow_flashcall=False, current_number=False),
                 )),
-                timeout=self._rot_config.code_timeout_s,
+                timeout=code_timeout,
             )
 
             phone_code_hash = sent_code.phone_code_hash
@@ -696,7 +732,7 @@ class SessionRotator:
                         phone_code_hash=phone_code_hash,
                         phone_code=code,
                     )),
-                    timeout=self._rot_config.code_timeout_s,
+                    timeout=code_timeout,
                 )
             except tl_errors.SessionPasswordNeededError:
                 # 2FA required - use the decrypted 2FA password from vault via high-level sign_in
@@ -704,7 +740,7 @@ class SessionRotator:
                     log.info(f"[Account{self._cfg.index}] Using decrypted 2FA password for sign in")
                     await asyncio.wait_for(
                         client.sign_in(password=two_fa_password),
-                        timeout=self._rot_config.code_timeout_s,
+                        timeout=code_timeout,
                     )
                 else:
                     raise RuntimeError("2FA required but no password available (automated decryption failed or not configured)")
@@ -800,13 +836,13 @@ class SessionRotator:
         """
         Fire-and-forget standby creation for non-blocking setup.
         Runs in background, logs result but doesn't block caller.
+        Uses a local timeout override instead of mutating frozen config.
         """
+        # Use shorter timeout for background creation (local variable, not mutating config)
+        background_timeout = min(self._rot_config.code_timeout_s, 30.0)
         try:
-            # Use shorter timeout for background creation
-            original_timeout = self._rot_config.code_timeout_s
-            self._rot_config.code_timeout_s = min(self._rot_config.code_timeout_s, 30.0)
-            await self._create_standby()
-            self._rot_config.code_timeout_s = original_timeout
+            # Pass timeout explicitly to _create_standby
+            await self._create_standby(code_timeout_override=background_timeout)
         except Exception as exc:
             log.warning(f"[Account{self._cfg.index}] Background standby creation failed: {exc}")
 
