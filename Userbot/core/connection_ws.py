@@ -440,9 +440,9 @@ class ConnectionWsDirect(_ConnectionWsBase):
         return (dc_ws_host(self._dc_id), "/apiws")
 
     async def _connect(self, timeout=None, ssl=None):
-        # Direct WebSocket to Telegram's endpoints - not a CF Worker
+        # Direct WebSocket to Telegram's endpoints - still CF mode (Cloudflare edge)
         host, path = self.ws_endpoint()
-        ws = WsStream(host, path, log=self._log, is_cf=False)
+        ws = WsStream(host, path, log=self._log, is_cf=True)
         await ws.connect(timeout=timeout, local_addr=self._local_addr)
         self._reader = ws
         self._writer = ws

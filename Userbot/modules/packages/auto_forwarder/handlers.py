@@ -237,7 +237,7 @@ class AutoForwarder(Module):
             self._log_warning("[Account%d] FloodWait in get_chat: %ss", self.cfg.index, wait)
             await asyncio.sleep(wait + 5)
             return
-        except (tl_errors.ConnectionError, OSError, asyncio.TimeoutError) as exc:
+        except (OSError, asyncio.TimeoutError) as exc:
             # Network down or other error during incoming event handling - skip gracefully
             self._log_warning("[Account%d] Skipping forward: network error in get_chat: %s", self.cfg.index, exc)
             return
@@ -254,7 +254,7 @@ class AutoForwarder(Module):
             self._log_warning("[Account%d] FloodWait in get_sender: %ss", self.cfg.index, wait)
             await asyncio.sleep(wait + 5)
             return
-        except (tl_errors.ConnectionError, OSError, asyncio.TimeoutError) as exc:
+        except (OSError, asyncio.TimeoutError) as exc:
             self._log_warning("[Account%d] Network error in get_sender: %s", self.cfg.index, exc)
             return
         except Exception as exc:
@@ -288,7 +288,7 @@ class AutoForwarder(Module):
                 wait = flood_seconds(exc)
                 self._log_warning("[Account%d] FloodWait in send_message: %ss", self.cfg.index, wait)
                 await asyncio.sleep(wait + 5)
-            except (tl_errors.ConnectionError, OSError, asyncio.TimeoutError) as exc:
+            except (OSError, asyncio.TimeoutError) as exc:
                 self._log_warning("[Account%d] Network error in send_message: %s", self.cfg.index, exc)
             except Exception as exc:
                 self._log_error(
