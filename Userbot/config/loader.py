@@ -34,11 +34,11 @@ from Userbot.helpers.utils import write_json_file_atomic
 def _validate_string_session(session_str: str) -> bool:
     """
     Validate that a string can be used as a Telethon StringSession.
-    Returns True if valid (including empty/None which create fresh sessions),
-    False if non-empty but invalid format.
+    Returns True if valid and non-empty, False if empty or invalid format.
+    Empty string creates a fresh session (handled by caller).
     """
     if not session_str:
-        return True  # Empty string or None creates a fresh session
+        return False  # Empty string is not a valid session string
     try:
         from telethon.sessions import StringSession
         StringSession(session_str)
@@ -195,6 +195,40 @@ def discover_accounts(paths: Paths) -> list[AccountConfig]:
             except Exception as exc:
                 print(f"[CONFIG] #{idx}: error reading sessions.json — {exc}", file=sys.stderr)
                 # Fall back to empty string - will create fresh session
+
+        # Legacy migration: if no sessions.json but a 'session' file exists, migrate it
+        legacy_session_file = folder / "session"
+        if not session_string and legacy_session_file.exists():
+            try:
+                legacy_str = legacy_session_file.read_text(encoding="utf-8").strip()
+                if _validate_string_session(legacy_str):
+                    session_string = legacy_str
+                    # Create sessions.json with the legacy session as active
+                    now_iso = __import__('datetime').datetime.now(__import__('datetime').timezone.utc).isoformat().replace("+00:00", "Z")
+                    import json as json_lib
+                    sessions_data = {
+                        "schema": 1,
+                        "active": {
+                            "slot": "A",
+                            "string": legacy_str,
+                            "created_at": now_iso,
+                            "status": "healthy",
+                            "last_probe_ok": now_iso,
+                        },
+                        "standby": None,
+                        "rotation_count": 0,
+                        "last_rotation": None,
+                        "breaker": {"state": "closed", "creations_24h": [], "open_until": None},
+                    }
+                    json_lib.dump(sessions_data, folder / "sessions.json", indent=2)
+                    print(f"[CONFIG] #{idx}: migrated legacy 'session' file to sessions.json", file=sys.stderr)
+                # Remove legacy session file after migration (whether valid or not)
+                try:
+                    legacy_session_file.unlink()
+                except Exception:
+                    pass
+            except Exception as exc:
+                print(f"[CONFIG] #{idx}: error migrating legacy session — {exc}", file=sys.stderr)
 
         # Optional (v3.2.15+). Rotation settings — rotation is MANDATORY (always enabled) v3.2.15+.
         # The 'enabled' field was removed in v3.2.15; we ignore it for backward compatibility.

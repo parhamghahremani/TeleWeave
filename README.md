@@ -27,7 +27,7 @@ teleweave
 You'll get an interactive menu:
 
 ```
-=== TeleWeave/Userbot — v3.2.13 ===
+=== TeleWeave/Userbot — v3.2.15 ===
 1) Run bot
 2) Manage accounts
 3) Connection settings

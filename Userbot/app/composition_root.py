@@ -301,19 +301,26 @@ class CompositionRoot:
                 reconnector=None,  # Set after reconnector created
             )
             recovery_hook = session_rotator.recover
-            # Ensure standby exists at startup (non-blocking)
-            await session_rotator.ensure_standby()
+            # Ensure standby exists at startup and verify health
+            standby_ready = await session_rotator.ensure_standby()
             # Initial health.json write
             await health_monitor.update()
 
-            # Send startup notification if notifier is enabled
+            # Send startup notification if notifier is enabled — only after standby verified
             if notifier.is_enabled:
                 chat_id = acc_cfg.two_fa.user_id if acc_cfg.two_fa else None
-                await notifier.alert(
-                    acc_cfg.index,
-                    "✅ Userbot started successfully — session rotation active.",
-                    chat_id=chat_id,
-                )
+                if standby_ready:
+                    await notifier.alert(
+                        acc_cfg.index,
+                        "✅ Userbot started successfully — session rotation active, standby verified healthy.",
+                        chat_id=chat_id,
+                    )
+                else:
+                    await notifier.alert(
+                        acc_cfg.index,
+                        "⚠️ Userbot started — session rotation active, but standby creation in progress (breaker-gated).",
+                        chat_id=chat_id,
+                    )
 
             # Step 6: Run reconnector + file watcher concurrently
             # v3.2.7: reconnector receives the connection settings too — its
