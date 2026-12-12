@@ -131,6 +131,7 @@ class Settings:
     # by default. Raising or lowering this value now only affects what's
     # captured on disk, not what's shown live.
     log_level:     str = "DEBUG"
+    terminal_log_level: str = "INFO"
 
     # v3.1.1 — documented here for discoverability; core/reconnector.py
     # reads the corresponding FAST_RECONNECT_* environment variables directly.

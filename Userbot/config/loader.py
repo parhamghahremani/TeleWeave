@@ -61,6 +61,7 @@ def load_settings(env_file: Path | None = None) -> Settings:
     return Settings(
         history_limit=env_int("HISTORY_LIMIT", 2000),
         log_level=env_str("LOG_LEVEL", "DEBUG").upper(),
+        terminal_log_level=env_str("TERMINAL_LOG_LEVEL", "INFO").upper(),
         fast_reconnect_enabled=_env_bool("FAST_RECONNECT_ENABLED", True),
         fast_reconnect_healthy_interval=env_float("FAST_RECONNECT_HEALTHY_INTERVAL", 30.0),
         fast_reconnect_probe_interval=env_float("FAST_RECONNECT_PROBE_INTERVAL", 3.0),
@@ -139,6 +140,42 @@ def discover_accounts(paths: Paths) -> list[AccountConfig]:
             print(f"[CONFIG] #{idx}: missing api_id or api_hash — skipped.", file=sys.stderr)
             continue
 
+        # Legacy migration: if no sessions.json but a 'session' file exists, migrate it FIRST
+        # This must run before sessions.json handling so migrated session can be validated
+        legacy_session_file = folder / "session"
+        legacy_session_str: str = ""
+        if legacy_session_file.exists():
+            try:
+                legacy_str = legacy_session_file.read_text(encoding="utf-8").strip()
+                if _validate_string_session(legacy_str):
+                    legacy_session_str = legacy_str
+                    # Create sessions.json with the legacy session as active
+                    now_iso = __import__('datetime').datetime.now(__import__('datetime').timezone.utc).isoformat().replace("+00:00", "Z")
+                    import json as json_lib
+                    sessions_data = {
+                        "schema": 1,
+                        "active": {
+                            "slot": "A",
+                            "string": legacy_str,
+                            "created_at": now_iso,
+                            "status": "healthy",
+                            "last_probe_ok": now_iso,
+                        },
+                        "standby": None,
+                        "rotation_count": 0,
+                        "last_rotation": None,
+                        "breaker": {"state": "closed", "creations_24h": [], "open_until": None, "failures": 0},
+                    }
+                    json_lib.dump(sessions_data, folder / "sessions.json", indent=2)
+                    print(f"[CONFIG] #{idx}: migrated legacy 'session' file to sessions.json", file=sys.stderr)
+                # Remove legacy session file after migration (whether valid or not)
+                try:
+                    legacy_session_file.unlink()
+                except Exception:
+                    pass
+            except Exception as exc:
+                print(f"[CONFIG] #{idx}: error migrating legacy session — {exc}", file=sys.stderr)
+
         # Load session_string from sessions.json (single source of truth)
         # account.json no longer stores session_string
         session_string: str = ""
@@ -195,40 +232,6 @@ def discover_accounts(paths: Paths) -> list[AccountConfig]:
             except Exception as exc:
                 print(f"[CONFIG] #{idx}: error reading sessions.json — {exc}", file=sys.stderr)
                 # Fall back to empty string - will create fresh session
-
-        # Legacy migration: if no sessions.json but a 'session' file exists, migrate it
-        legacy_session_file = folder / "session"
-        if not session_string and legacy_session_file.exists():
-            try:
-                legacy_str = legacy_session_file.read_text(encoding="utf-8").strip()
-                if _validate_string_session(legacy_str):
-                    session_string = legacy_str
-                    # Create sessions.json with the legacy session as active
-                    now_iso = __import__('datetime').datetime.now(__import__('datetime').timezone.utc).isoformat().replace("+00:00", "Z")
-                    import json as json_lib
-                    sessions_data = {
-                        "schema": 1,
-                        "active": {
-                            "slot": "A",
-                            "string": legacy_str,
-                            "created_at": now_iso,
-                            "status": "healthy",
-                            "last_probe_ok": now_iso,
-                        },
-                        "standby": None,
-                        "rotation_count": 0,
-                        "last_rotation": None,
-                        "breaker": {"state": "closed", "creations_24h": [], "open_until": None},
-                    }
-                    json_lib.dump(sessions_data, folder / "sessions.json", indent=2)
-                    print(f"[CONFIG] #{idx}: migrated legacy 'session' file to sessions.json", file=sys.stderr)
-                # Remove legacy session file after migration (whether valid or not)
-                try:
-                    legacy_session_file.unlink()
-                except Exception:
-                    pass
-            except Exception as exc:
-                print(f"[CONFIG] #{idx}: error migrating legacy session — {exc}", file=sys.stderr)
 
         # Optional (v3.2.15+). Rotation settings — rotation is MANDATORY (always enabled) v3.2.15+.
         # The 'enabled' field was removed in v3.2.15; we ignore it for backward compatibility.

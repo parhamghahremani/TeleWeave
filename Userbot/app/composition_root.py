@@ -120,6 +120,7 @@ class CompositionRoot:
 
         logging_setup.setup(
             log_level=self.settings.log_level,
+            terminal_level=self.settings.terminal_log_level,
             log_file=str(self.paths.logs / "main.log"),
         )
         log = logging_setup.get_logger(__name__)

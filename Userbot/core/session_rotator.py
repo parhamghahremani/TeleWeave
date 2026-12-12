@@ -490,7 +490,7 @@ class SessionRotator:
             self._schedule_standby_creation()
             return False
 
-    async def _probe(self, session_string: str, expected_user_id: int = 0) -> bool:
+    async def _probe(self, session_string: str, expected_user_id: int | None = None) -> bool:
         """
         Probe a session string: connect, verify authorized, get_me, disconnect.
         Uses the SAME connection settings as the active session (DC ID, connection mode)
@@ -532,7 +532,7 @@ class SessionRotator:
 
             me = await asyncio.wait_for(client.get_me(), timeout=10.0)
             # Verify it's the same user
-            if expected_user_id == 0:
+            if expected_user_id is None:
                 expected_user_id = await self._get_my_id()
             if me.id != expected_user_id:
                 log.warning("[Account%d] Standby session belongs to different user!", self._cfg.index)
@@ -547,6 +547,13 @@ class SessionRotator:
 
         except Exception as exc:
             log.warning("[Account%d] Standby probe failed: %s", self._cfg.index, exc)
+            return False
+        finally:
+            if client and client.is_connected():
+                try:
+                    await client.disconnect()
+                except Exception:
+                    pass
             return False
         finally:
             if client and client.is_connected():
