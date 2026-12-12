@@ -554,13 +554,6 @@ class SessionRotator:
                     await client.disconnect()
                 except Exception:
                     pass
-            return False
-        finally:
-            if client and client.is_connected():
-                try:
-                    await client.disconnect()
-                except Exception:
-                    pass
 
     async def _get_my_id(self) -> int:
         """Get the expected user ID from the current active client."""
