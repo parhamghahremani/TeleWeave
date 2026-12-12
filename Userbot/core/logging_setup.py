@@ -92,14 +92,20 @@ from typing import Any
 
 from loguru import logger
 
-# Windows-safe rotation: use `delay=True` to open file lazily and avoid
-# permission errors during rotation when antivirus/indexer holds the file.
-# Loguru's default rotation uses os.rename which fails on Windows if
-# another process has the file open. Using `delay=True` + larger rotation
-# size reduces frequency. For production Windows, consider external
-# log rotation (logrotate via WSL, or NSSM service wrapper).
+# Delay file open until first write (all platforms)
+# - Termux/Linux: avoids permission errors where fs may not be ready
+#   immediately after mkdir
+# - Windows: avoids rotation collisions with antivirus/indexer
+# For production Windows, consider external log rotation
+# (logrotate via WSL, or NSSM service wrapper).
+# v3.2.15+: Windows-safe rotation - use delay=True only on Windows
 _WINDOWS_SAFE_ROTATION = os.name == "nt"
-
+# Delay file open until first write (all platforms)
+# - Termux/Linux: avoids permission errors where fs may not be ready
+#   immediately after mkdir
+# - Windows: avoids rotation collisions with antivirus/indexer
+# For production Windows, consider external log rotation
+# (logrotate via WSL, or NSSM service wrapper).
 # â”€â”€ Telethon Noise Filter â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 class _TelethonNoiseFilter(logging.Filter):
@@ -417,8 +423,9 @@ def setup(
             # v3.1.9: offload file I/O to a background thread so it
             # can never block the event loop (see module docstring).
             enqueue=True,
-            # v3.2.15+: Windows-safe rotation - delay opening file until first write
-            # reduces chance of rename collision with antivirus/indexer
+            # v3.2.15+: Delay file open until first write (all platforms)
+            # avoids permission errors on Termux/Linux where fs may not be ready
+            # immediately after mkdir, and reduces rotation collisions on Windows.
             delay=_WINDOWS_SAFE_ROTATION,
         )
 
@@ -532,7 +539,7 @@ def add_account_handler(
         # v3.1.9: see the main file sink above — same non-blocking
         # rationale applies per-account.
         enqueue=True,
-        # v3.2.15+: Windows-safe rotation
+        # v3.2.15+: Delay file open until first write (all platforms)
         delay=_WINDOWS_SAFE_ROTATION,
     )
 

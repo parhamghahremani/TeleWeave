@@ -230,6 +230,7 @@ class SessionRotator:
                     log.warning("[Account%d] No standby session available after wait", self._cfg.index)
                     return await self._emergency_create_standby()
 
+<<<<<<< HEAD
                 # Get expected user ID BEFORE probing (active may be disconnected)
                 expected_user_id = 0
                 if doc.active and doc.active.string:
@@ -242,6 +243,19 @@ class SessionRotator:
                 cached_user_id = await self._get_my_id()  # This may return 0 if active is disconnected
                 # For failover, we accept any valid authorized session as the standby was created for this account
                 if await self._probe(doc.standby.string, expected_user_id=cached_user_id if cached_user_id else None):
+=======
+                # Probe the standby with expected user ID from active session
+                expected_user_id = 0
+                if doc.active:
+                    try:
+                        active_client = self._get_active_client()
+                        if active_client and active_client.is_connected():
+                            me = await active_client.get_me()
+                            expected_user_id = me.id
+                    except Exception:
+                        pass
+                if await self._probe(doc.standby.string, expected_user_id=expected_user_id):
+>>>>>>> 2206fc129ef591be658d9f59ea9000a7134bdf2b
                     # Standby survived! Promote it
                     new_doc = await self._store.swap_roles(reason=kind.name, coord_lock=_coordination_lock)
                     self._ac.use_session_string(new_doc.active.string)
@@ -257,8 +271,12 @@ class SessionRotator:
                     return RecoveryResult.RECOVERED
 
                 log.error("[Account%d] Standby session probe failed", self._cfg.index)
+<<<<<<< HEAD
                 # Deadlock fix: caller (recover) already holds _coordination_lock
                 await self._store.mark("standby", "failed", coord_lock=None)
+=======
+                await self._store.mark("standby", "failed", coord_lock=_coordination_lock)
+>>>>>>> 2206fc129ef591be658d9f59ea9000a7134bdf2b
                 await self._notifier.alert(
                     self._cfg.index,
                     "⚠️ Standby probe failed. Attempting emergency creation.",
@@ -285,7 +303,11 @@ class SessionRotator:
             session_string = await self._create_session_via_telethon_bypass(two_fa_password=self._cfg.two_fa.password if self._cfg.two_fa else "")
 
             # Verify the new session
+<<<<<<< HEAD
             if not await self._probe(session_string, expected_user_id=None):
+=======
+            if not await self._probe(session_string):
+>>>>>>> 2206fc129ef591be658d9f59ea9000a7134bdf2b
                 log.error("[Account%d] Emergency session probe failed", self._cfg.index)
                 await self._notifier.alert(
                     self._cfg.index,
@@ -309,8 +331,12 @@ class SessionRotator:
 
             # Update breaker state (record creation but don't enforce limit immediately)
             await self._breaker.record_creation()
+<<<<<<< HEAD
             # Deadlock fix: caller (recover) already holds _coordination_lock
             await self._store.save_breaker(self._breaker.get_state(), coord_lock=None)
+=======
+            await self._store.save_breaker(self._breaker.get_state(), coord_lock=_coordination_lock)
+>>>>>>> 2206fc129ef591be658d9f59ea9000a7134bdf2b
 
             if self._health_monitor:
                 await self._health_monitor.update()
@@ -423,8 +449,12 @@ class SessionRotator:
         Standby is COLD — no periodic probe, only on-demand in recover() or manual CLI.
 
         Returns:
+<<<<<<< HEAD
             True if standby was verified healthy (or already exists and is healthy), False otherwise.
             Caller can use this to delay startup notification until standby is confirmed.
+=======
+            True if standby is verified healthy, False if standby creation is in progress.
+>>>>>>> 2206fc129ef591be658d9f59ea9000a7134bdf2b
         """
         # Rotation is ALWAYS enabled (mandatory v3.2.15+) — no enabled check needed
 
@@ -443,11 +473,19 @@ class SessionRotator:
             # Verify active session is authorized (needed for code retrieval) - use EXISTING connected client
             log.info("[Account%d] Verifying active session for standby creation...", self._cfg.index)
             active_healthy = False
+<<<<<<< HEAD
+=======
+            expected_user_id = 0
+>>>>>>> 2206fc129ef591be658d9f59ea9000a7134bdf2b
             if self._ac.client and self._ac.client.is_connected():
                 try:
                     me = await self._ac.client.get_me()
                     if me.id == (await self._get_my_id()):
                         active_healthy = True
+<<<<<<< HEAD
+=======
+                        expected_user_id = me.id
+>>>>>>> 2206fc129ef591be658d9f59ea9000a7134bdf2b
                         log.debug("[Account%d] Active session healthy (using existing client)", self._cfg.index)
                     else:
                         log.warning("[Account%d] Active session belongs to different user!", self._cfg.index)
@@ -456,9 +494,13 @@ class SessionRotator:
 
             if not active_healthy:
                 # Fallback: no connected client or probe failed, probe with new connection
+<<<<<<< HEAD
                 # Use cached user ID from active session
                 cached_id = await self._get_my_id()
                 active_healthy = await self._probe(doc.active.string, expected_user_id=cached_id if cached_id else None)
+=======
+                active_healthy = await self._probe(doc.active.string)
+>>>>>>> 2206fc129ef591be658d9f59ea9000a7134bdf2b
                 if not active_healthy:
                     log.warning("[Account%d] Active session is not authorized; cannot create standby until active is fixed (manual re-login)", self._cfg.index)
                     await self._store.mark("active", "failed")
@@ -477,8 +519,12 @@ class SessionRotator:
                 else:
                     # Probe the standby to ensure it's healthy
                     log.info("[Account%d] Existing standby found (slot=%s), verifying health...", self._cfg.index, doc.standby.slot)
+<<<<<<< HEAD
                     cached_id = await self._get_my_id()
                     if await self._probe(doc.standby.string, expected_user_id=cached_id if cached_id else None):
+=======
+                    if await self._probe(doc.standby.string, expected_user_id=expected_user_id):
+>>>>>>> 2206fc129ef591be658d9f59ea9000a7134bdf2b
                         # Mark as healthy in sessions.json
                         await self._store.mark("standby", "healthy", coord_lock=None)
                         log.info("[Account%d] Standby session verified healthy", self._cfg.index)
@@ -503,9 +549,14 @@ class SessionRotator:
         Returns True if healthy.
 
         Args:
+<<<<<<< HEAD
             session_string: The StringSession to probe
             expected_user_id: Expected user ID for validation. If None, uses cached ID from active session.
                              This avoids the bug where _get_my_id() returns 0 when active is disconnected.
+=======
+            session_string: The session string to probe
+            expected_user_id: Expected user ID to verify against. If 0, uses active client's user ID.
+>>>>>>> 2206fc129ef591be658d9f59ea9000a7134bdf2b
         """
         client = None
         try:
@@ -537,10 +588,18 @@ class SessionRotator:
                 return False
 
             me = await asyncio.wait_for(client.get_me(), timeout=10.0)
+<<<<<<< HEAD
             # Verify it's the same user - use passed expected_user_id or cached ID
             if expected_user_id is not None and me.id != expected_user_id:
                 log.warning("[Account%d] Standby session belongs to different user! (expected=%d, got=%d)",
                            self._cfg.index, expected_user_id, me.id)
+=======
+            # Verify it's the same user
+            if expected_user_id is None:
+                expected_user_id = await self._get_my_id()
+            if me.id != expected_user_id:
+                log.warning("[Account%d] Standby session belongs to different user!", self._cfg.index)
+>>>>>>> 2206fc129ef591be658d9f59ea9000a7134bdf2b
                 return False
 
             # Also verify auth key is different from active session (string comparison is not enough)
@@ -559,6 +618,16 @@ class SessionRotator:
                     await client.disconnect()
                 except Exception:
                     pass
+<<<<<<< HEAD
+=======
+            return False
+        finally:
+            if client and client.is_connected():
+                try:
+                    await client.disconnect()
+                except Exception:
+                    pass
+>>>>>>> 2206fc129ef591be658d9f59ea9000a7134bdf2b
 
     async def _get_my_id(self) -> int:
         """Get the expected user ID from the current active client."""
@@ -659,7 +728,11 @@ class SessionRotator:
             raise
 
         # 4. Verify the new session
+<<<<<<< HEAD
         if not await self._probe(session_string, expected_user_id=None):
+=======
+        if not await self._probe(session_string):
+>>>>>>> 2206fc129ef591be658d9f59ea9000a7134bdf2b
             log.error("[Account%d] New session probe failed", self._cfg.index)
             await self._breaker.record_failure()
             await self._notifier.alert(
