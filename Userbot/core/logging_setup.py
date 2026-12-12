@@ -100,12 +100,7 @@ from loguru import logger
 # (logrotate via WSL, or NSSM service wrapper).
 # v3.2.15+: Windows-safe rotation - use delay=True only on Windows
 _WINDOWS_SAFE_ROTATION = os.name == "nt"
-# Delay file open until first write (all platforms)
-# - Termux/Linux: avoids permission errors where fs may not be ready
-#   immediately after mkdir
-# - Windows: avoids rotation collisions with antivirus/indexer
-# For production Windows, consider external log rotation
-# (logrotate via WSL, or NSSM service wrapper).
+
 # â”€â”€ Telethon Noise Filter â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 class _TelethonNoiseFilter(logging.Filter):
