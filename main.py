@@ -16,8 +16,14 @@ directory.)
 ════════════════════════════════════════════════════════════════
 """
 import sys
+from pathlib import Path
 
 sys.dont_write_bytecode = True  # Prevent __pycache__ folders
+
+# Load .env FIRST — before any module that reads os.environ directly
+# (telegram_client.py, reconnector.py evaluate constants at import time)
+from Userbot.config.env import load_dotenv
+load_dotenv(Path(__file__).parent / ".env")
 
 from Userbot.app.application import main  # noqa: E402 — must follow dont_write_bytecode above
 

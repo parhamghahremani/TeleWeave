@@ -35,10 +35,10 @@ def _validate_string_session(session_str: str) -> bool:
     """
     Validate that a string can be used as a Telethon StringSession.
     Returns True if valid and non-empty, False if empty or invalid format.
-    Empty string creates a fresh session (handled by caller).
+    Empty string creates a fresh session but is NOT a valid existing session.
     """
     if not session_str:
-        return False  # Empty string is not a valid session string
+        return False  # Empty string is NOT a valid session (creates fresh)
     try:
         from telethon.sessions import StringSession
         StringSession(session_str)
@@ -140,46 +140,55 @@ def discover_accounts(paths: Paths) -> list[AccountConfig]:
             print(f"[CONFIG] #{idx}: missing api_id or api_hash — skipped.", file=sys.stderr)
             continue
 
-        # Legacy migration: if no sessions.json but a 'session' file exists, migrate it FIRST
-        # This must run before sessions.json handling so migrated session can be validated
+        # Load session_string from sessions.json (single source of truth)
+        # account.json no longer stores session_string
+        session_string: str = ""
+        sessions_file = folder / "sessions.json"
+
+        # Auto-migration for old accounts (v3.2.15+): migrate legacy 'session' file to sessions.json
         legacy_session_file = folder / "session"
-        legacy_session_str: str = ""
-        if legacy_session_file.exists():
+        if not sessions_file.exists() and legacy_session_file.exists():
             try:
-                legacy_str = legacy_session_file.read_text(encoding="utf-8").strip()
-                if _validate_string_session(legacy_str):
-                    legacy_session_str = legacy_str
-                    # Create sessions.json with the legacy session as active
-                    now_iso = __import__('datetime').datetime.now(__import__('datetime').timezone.utc).isoformat().replace("+00:00", "Z")
-                    import json as json_lib
+                legacy_session_str = legacy_session_file.read_text(encoding="utf-8").strip()
+                if _validate_string_session(legacy_session_str):
+                    print(f"[CONFIG] #{idx}: migrating legacy session file to sessions.json", file=sys.stderr)
+                    # Create initial sessions.json with the legacy session as active
+                    from datetime import datetime, timezone
+                    now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
                     sessions_data = {
                         "schema": 1,
                         "active": {
                             "slot": "A",
-                            "string": legacy_str,
+                            "string": legacy_session_str,
                             "created_at": now_iso,
                             "status": "healthy",
                             "last_probe_ok": now_iso,
                         },
                         "standby": None,
                         "rotation_count": 0,
-                        "last_rotation": None,
-                        "breaker": {"state": "closed", "creations_24h": [], "open_until": None, "failures": 0},
+                        "last_rotation": now_iso,
+                        "breaker": {
+                            "state": "closed",
+                            "open_until": None,
+                            "failures": 0,
+                            "creations_24h": [],
+                        },
                     }
-                    json_lib.dump(sessions_data, folder / "sessions.json", indent=2)
-                    print(f"[CONFIG] #{idx}: migrated legacy 'session' file to sessions.json", file=sys.stderr)
-                # Remove legacy session file after migration (whether valid or not)
-                try:
-                    legacy_session_file.unlink()
-                except Exception:
-                    pass
+                    try:
+                        with sessions_file.open("w", encoding="utf-8") as f:
+                            import json as json_lib
+                            json_lib.dump(sessions_data, f, indent=2)
+                        print(f"[CONFIG] #{idx}: migration complete — standby creation will be scheduled", file=sys.stderr)
+                        # Use the migrated session as active
+                        session_string = legacy_session_str
+                    except Exception as exc:
+                        print(f"[CONFIG] #{idx}: failed to write sessions.json after migration — {exc}", file=sys.stderr)
+                        # session_string will remain empty, will create fresh on login
+                else:
+                    print(f"[CONFIG] #{idx}: legacy session file invalid, will create fresh session", file=sys.stderr)
             except Exception as exc:
-                print(f"[CONFIG] #{idx}: error migrating legacy session — {exc}", file=sys.stderr)
+                print(f"[CONFIG] #{idx}: error reading legacy session file — {exc}", file=sys.stderr)
 
-        # Load session_string from sessions.json (single source of truth)
-        # account.json no longer stores session_string
-        session_string: str = ""
-        sessions_file = folder / "sessions.json"
         if sessions_file.exists():
             try:
                 import json as json_lib
@@ -215,7 +224,8 @@ def discover_accounts(paths: Paths) -> list[AccountConfig]:
                     }
                     sessions_data["standby"] = None
                     try:
-                        json_lib.dump(sessions_data, folder / "sessions.json", indent=2)
+                        with (folder / "sessions.json").open("w", encoding="utf-8") as f:
+                            json_lib.dump(sessions_data, f, indent=2)
                         print(f"[CONFIG] #{idx}: active session invalid, promoted standby to active", file=sys.stderr)
                     except Exception:
                         pass

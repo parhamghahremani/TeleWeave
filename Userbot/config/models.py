@@ -114,7 +114,7 @@ class Settings:
     | TELEGRAM_RETRY_DELAY                     | 1.0     | Telegram retry delay (seconds)                  |
     | TELEGRAM_REQUEST_TIMEOUT                 | 15      | Telegram request timeout (seconds)              |
     | TELEGRAM_DEVICE_MODEL                    | Userbot | Custom device model                             |
-    | TERMINAL_LOG_LEVEL                       | INFO    | Terminal/console log level (independent of file) |
+| TERMINAL_LOG_LEVEL                       | INFO    | Terminal/console log level (independent of file) |
 
     Note: BACKOFF_START and BACKOFF_MAX were removed in v3.2.12 as they
     were never consumed by core/reconnector.py (its backoff formulas are
@@ -132,7 +132,6 @@ class Settings:
     # by default. Raising or lowering this value now only affects what's
     # captured on disk, not what's shown live.
     log_level:     str = "DEBUG"
-    terminal_log_level: str = "INFO"
 
     # v3.1.1 — documented here for discoverability; core/reconnector.py
     # reads the corresponding FAST_RECONNECT_* environment variables directly.
