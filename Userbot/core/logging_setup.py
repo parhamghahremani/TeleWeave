@@ -98,8 +98,6 @@ from loguru import logger
 # - Windows: avoids rotation collisions with antivirus/indexer
 # For production Windows, consider external log rotation
 # (logrotate via WSL, or NSSM service wrapper).
-# v3.2.15+: Windows-safe rotation - use delay=True only on Windows
-_WINDOWS_SAFE_ROTATION = os.name == "nt"
 
 # â”€â”€ Telethon Noise Filter â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
@@ -421,7 +419,7 @@ def setup(
             # v3.2.15+: Delay file open until first write (all platforms)
             # avoids permission errors on Termux/Linux where fs may not be ready
             # immediately after mkdir, and reduces rotation collisions on Windows.
-            delay=_WINDOWS_SAFE_ROTATION,
+            delay=True,
         )
 
         # Third-party/intercepted logs (no 'name' in extra) — written to same
@@ -440,7 +438,7 @@ def setup(
             diagnose=False,
             filter=lambda record: "name" not in record["extra"] and not _should_suppress_in_file(record["message"]),
             enqueue=True,
-            delay=_WINDOWS_SAFE_ROTATION,
+            delay=True,
         )
 
     _configured = True
@@ -535,7 +533,7 @@ def add_account_handler(
         # rationale applies per-account.
         enqueue=True,
         # v3.2.15+: Delay file open until first write (all platforms)
-        delay=_WINDOWS_SAFE_ROTATION,
+        delay=True,
     )
 
     _account_handlers[account_index] = handler_id
