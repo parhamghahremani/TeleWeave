@@ -211,7 +211,6 @@ class CompositionRoot:
         `reconnector.account{N}` already do, without reintroducing a
         manual text prefix.
         """
-        print(f"[DEBUG] start_account() ENTRY for account {acc_cfg.index}", flush=True)
         logging_setup.add_account_handler(
             account_index=acc_cfg.index,
             log_file=acc_cfg.log_file,
@@ -330,29 +329,27 @@ class CompositionRoot:
             # Telegram-IP probe would misclassify a proxy-mode outage as
             # TELEGRAM_DOWN forever in a network where Telegram IPs are
             # blocked but the CF route works.
-            print(f"[DEBUG] Creating AccountReconnector for account {acc_cfg.index}", flush=True)
+            log.debug("Creating AccountReconnector for account %d", acc_cfg.index)
             reconnector = AccountReconnector(ac, loader, self.connection_settings, recovery_hook, health_monitor)
-            print(f"[DEBUG] AccountReconnector created for account {acc_cfg.index}", flush=True)
+            log.debug("AccountReconnector created for account %d", acc_cfg.index)
 
             # Link rotator to reconnector for health monitoring
             if session_rotator:
                 session_rotator._reconnector = reconnector
             # Probe loop REMOVED v3.2.15 - standby is COLD, probe on-demand only
 
-            print(f"[DEBUG] About to call asyncio.gather for account {acc_cfg.index}", flush=True)
+            log.debug("About to call asyncio.gather for account %d", acc_cfg.index)
             try:
-                print(f"[DEBUG] Starting asyncio.gather for account {acc_cfg.index}", flush=True)
+                log.debug("Starting asyncio.gather for account %d", acc_cfg.index)
                 await asyncio.gather(
                     reconnector.run(),
                     loader.watch(),
                 )
-                print(f"[DEBUG] asyncio.gather completed for account {acc_cfg.index}", flush=True)
+                log.debug("asyncio.gather completed for account %d", acc_cfg.index)
             except asyncio.CancelledError:
                 log.info("Shutdown requested.")
             except Exception as exc:
-                print(f"[DEBUG] Exception in asyncio.gather for account {acc_cfg.index}: {type(exc).__name__}: {exc}", flush=True)
-                import traceback
-                traceback.print_exc()
+                log.exception("Exception in asyncio.gather for account %d: %s", acc_cfg.index, exc)
                 raise
             finally:
                 # session_rotator.stop_probe_loop() REMOVED v3.2.15 - no probe loop
@@ -363,7 +360,7 @@ class CompositionRoot:
                     except Exception:
                         pass
                 log.info("Disconnected.")
-            print(f"[DEBUG] start_account() EXIT for account {acc_cfg.index}", flush=True)
+            log.debug("start_account() EXIT for account %d", acc_cfg.index)
 
 
 __all__ = ["CompositionRoot"]

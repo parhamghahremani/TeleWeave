@@ -565,24 +565,24 @@ class AccountReconnector:
 
         with _loguru_core.contextualize(account=self._cfg.index):
             self._log.info("Reconnector started.")
-            print(f"[DEBUG] Reconnector.run() started for account {self._cfg.index}", flush=True)
+            self._log.debug("Reconnector.run() started for account %d", self._cfg.index)
 
             # v3.1.1: if a client already exists (composition_root connects
             # the initial client before starting the reconnector), start
             # watching it for an instant disconnect signal right away
             # rather than only after the first rebuild.
             if self._ac.client is not None:
-                print(f"[DEBUG] Starting disconnect watcher for account {self._cfg.index}", flush=True)
+                self._log.debug("Starting disconnect watcher for account %d", self._cfg.index)
                 self._start_disconnect_watcher(self._ac.client)
             else:
-                print(f"[DEBUG] Client is None for account {self._cfg.index}", flush=True)
+                self._log.debug("Client is None for account %d", self._cfg.index)
 
-            print(f"[DEBUG] Entering while loop for account {self._cfg.index}", flush=True)
+            self._log.debug("Entering while loop for account %d", self._cfg.index)
             while self._running:
-                print(f"[DEBUG] Calling _reconnect_cycle() for account {self._cfg.index}", flush=True)
+                self._log.debug("Calling _reconnect_cycle() for account %d", self._cfg.index)
                 try:
                     await self._reconnect_cycle()
-                    print(f"[DEBUG] _reconnect_cycle() returned for account {self._cfg.index}", flush=True)
+                    self._log.debug("_reconnect_cycle() returned for account %d", self._cfg.index)
                     # Update health monitor periodically with current state
                     if self._health_monitor:
                         await self._health_monitor.set_reconnector_state(self._consecutive_failures, True)
