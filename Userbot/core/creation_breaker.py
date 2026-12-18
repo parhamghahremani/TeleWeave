@@ -59,8 +59,13 @@ class CreationBreaker:
         self._max_creations = max_creations_per_24h
         self._window_seconds = window_seconds
         self._half_open_probe_interval = half_open_probe_interval
+        if max_creations_per_24h < 1:
+            raise ValueError("max_creations_per_24h must be at least 1")
+        if window_seconds < 1 or half_open_probe_interval < 1:
+            raise ValueError("breaker time intervals must be positive")
         self._state = BreakerState()
         self._lock = asyncio.Lock()
+        self._half_open_probe_in_flight = False
 
     # ── Public API ──────────────────────────────────────────────────────────────
 
@@ -85,6 +90,7 @@ class CreationBreaker:
             except Exception:
                 pass  # If parsing fails, keep original state
 
+        self._half_open_probe_in_flight = False
         self._state = BreakerState(
             state=loaded_state,
             open_until=loaded_open_until,
@@ -126,6 +132,7 @@ class CreationBreaker:
                             creations_24h=self._state.creations_24h,
                         )
                         log.info("CreationBreaker: transitioning to half_open")
+                        self._half_open_probe_in_flight = True
                         return True
                 else:
                     # open state but no open_until - treat as half_open
@@ -136,11 +143,15 @@ class CreationBreaker:
                         creations_24h=self._state.creations_24h,
                     )
                     log.info("CreationBreaker: open without open_until, transitioning to half_open")
+                    self._half_open_probe_in_flight = True
                     return True
                 return False
 
             if self._state.state == "half_open":
-                # Allow one probe creation
+                # Exactly one caller may own the half-open probe at a time.
+                if self._half_open_probe_in_flight:
+                    return False
+                self._half_open_probe_in_flight = True
                 return True
 
             return False
@@ -149,10 +160,22 @@ class CreationBreaker:
         """Record a successful session creation."""
         async with self._lock:
             now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            was_half_open = self._state.state == "half_open"
             self._state.creations_24h.append(now_iso)
             self._prune_old()
+            self._half_open_probe_in_flight = False
 
-            if len(self._state.creations_24h) >= self._max_creations:
+            if was_half_open:
+                # A successful probe restores the breaker, while the sliding
+                # window still prevents further creations if its quota is full.
+                self._state = BreakerState(
+                    state="closed",
+                    open_until=None,
+                    failures=0,
+                    creations_24h=self._state.creations_24h,
+                )
+                log.info("CreationBreaker: half-open probe succeeded → CLOSED")
+            elif len(self._state.creations_24h) >= self._max_creations:
                 # Open the breaker
                 next_window = datetime.now(timezone.utc).timestamp() + self._window_seconds
                 open_until_iso = datetime.fromtimestamp(next_window, tz=timezone.utc).isoformat().replace("+00:00", "Z")
@@ -177,6 +200,7 @@ class CreationBreaker:
         """Record a failed creation attempt (probe failed in half-open)."""
         async with self._lock:
             if self._state.state == "half_open":
+                self._half_open_probe_in_flight = False
                 # Probe failed — stay open, schedule next probe
                 next_probe = datetime.now(timezone.utc).timestamp() + self._half_open_probe_interval
                 open_until_iso = datetime.fromtimestamp(next_probe, tz=timezone.utc).isoformat().replace("+00:00", "Z")
@@ -204,6 +228,7 @@ class CreationBreaker:
         """Record a successful probe (half-open → closed)."""
         async with self._lock:
             if self._state.state == "half_open":
+                self._half_open_probe_in_flight = False
                 self._state = BreakerState(
                     state="closed",
                     open_until=None,

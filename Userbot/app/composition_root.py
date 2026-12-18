@@ -53,12 +53,11 @@ from Userbot.core.loader import AccountLoader
 from Userbot.core.reconnector import AccountReconnector
 from Userbot.core.registry import AccountLoaderRegistry, AccountRegistry
 from Userbot.core.telegram_client import AccountClient
+from Userbot.core.connection_manager import get_connection_manager, compute_auth_key_fingerprint
 from Userbot.core.session_rotator import SessionRotator, SessionRotatorConfig
 from Userbot.core.session_store import SessionStore
 from Userbot.core.creation_breaker import CreationBreaker
-from Userbot.core.notifier import Notifier
 from Userbot.core.health_monitor import HealthMonitor
-from Userbot.core.health_endpoint import create_health_endpoint
 
 log: logging.Logger
 
@@ -224,17 +223,18 @@ class CompositionRoot:
         log = logging_setup.get_logger(f"composition_root.account{acc_cfg.index}")
 
         with _loguru_core.contextualize(account=acc_cfg.index):
-            # Step 1: Build client
+            # Step 1: Build client via ConnectionManager (Phase 2 F-04)
             # v3.2.7: every account's client is built with the one
             # system-wide connection mode — never per-account.
             ac = AccountClient(acc_cfg, self.connection_settings)
-            client = ac.build()
 
             # Step 2: Load modules on the (not-yet-connected) client.
             # Telethon registers handlers on the client object, not the
             # connection, so this is safe before connect(). It also closes
             # the race window where a message arrives between connect() and
             # load_all().
+            # We need a client object for module registration even before connect
+            temp_client = ac.build()
             context = self.build_module_context(acc_cfg)
             # v3.1.0: second, optional root for per-account enable/disable
             # plugins. Everything else about the extra-module system —
@@ -242,25 +242,41 @@ class CompositionRoot:
             # the enabled-set cache — is self-contained inside AccountLoader;
             # this is the only line composition_root.py needed to change.
             loader = AccountLoader(context, self.paths.modules, self.paths.modules_extra)
-            loader.load_all(client)
+            loader.load_all(temp_client)
             self.loader_registry.register(acc_cfg.index, loader)
 
-            # Step 3: Connect with retry (exponential backoff for mobile networks)
-            max_attempts = 5
-            for attempt in range(1, max_attempts + 1):
+            # Step 3: Connect via ConnectionManager (Phase 2 F-04, F-11)
+            # This enforces single-owner-per-auth-key and handles partial connect cleanup
+            log.info("[Account%d] Connecting via SessionConnectionManager...", acc_cfg.index)
+            max_initial_attempts = 5
+            for attempt in range(1, max_initial_attempts + 1):
                 try:
-                    await asyncio.wait_for(client.connect(), timeout=30.0)
-                    log.info("Connected to Telegram.")
+                    client = await ac.build_async()
                     break
-                except Exception as exc:  # TimeoutError (from wait_for) is an Exception
+                except (ConnectionError, OSError, asyncio.TimeoutError, asyncio.IncompleteReadError) as exc:
+                    if attempt >= max_initial_attempts:
+                        log.error(
+                            "Managed initial connection failed after %d attempts: %s",
+                            max_initial_attempts, exc,
+                        )
+                        raise
+                    delay = min(2 ** attempt, 10)
                     log.warning(
-                        "Connect attempt %d/%d failed: %s",
-                        attempt, max_attempts, exc,
+                        "Managed initial connection attempt %d/%d failed (%s); retrying in %ds",
+                        attempt, max_initial_attempts, type(exc).__name__, delay,
                     )
-                    if attempt == max_attempts:
-                        log.error("Initial connect failed — reconnector will keep trying.")
-                    else:
-                        await asyncio.sleep(min(2 ** attempt, 10))
+                    await asyncio.sleep(delay)
+                    # A failed connect may leave the Client internally unusable.
+                    # Rebuild and move handlers before retrying; the next attempt
+                    # still goes exclusively through ConnectionManager.
+                    temp_client = ac.build()
+                    loader.reattach(temp_client)
+            else:  # Defensive: the loop must either break or raise.
+                raise RuntimeError("Managed initial connection attempts exhausted")
+
+            if client is not temp_client:
+                loader.reattach(client)
+            log.info("Connected to Telegram via the managed connection path.")
 
             # Step 4: Set up session rotation infrastructure FIRST (needed for health updates)
             log.info("[Account%d] Session rotation mandatory — initializing SessionRotator", acc_cfg.index)
@@ -268,7 +284,6 @@ class CompositionRoot:
             rot_config = SessionRotatorConfig()  # Uses env vars with defaults
             # Real implementations - CreationBreaker also reads from env
             breaker = CreationBreaker()
-            notifier = Notifier()
             health_monitor = HealthMonitor(acc_cfg.account_dir, acc_cfg.index, session_store, breaker)
 
             # Load persisted breaker state
@@ -295,7 +310,6 @@ class CompositionRoot:
                 store=session_store,
                 ac=ac,
                 breaker=breaker,
-                notifier=notifier,
                 rotation_config=rot_config,
                 health_monitor=health_monitor,
                 reconnector=None,  # Set after reconnector created
@@ -303,24 +317,10 @@ class CompositionRoot:
             recovery_hook = session_rotator.recover
             # Ensure standby exists at startup and verify health
             standby_ready = await session_rotator.ensure_standby()
+            if not standby_ready:
+                log.warning("[Account%d] Standby is not ready; recovery capacity is reduced", acc_cfg.index)
             # Initial health.json write
             await health_monitor.update()
-
-            # Send startup notification if notifier is enabled — only after standby verified
-            if notifier.is_enabled:
-                chat_id = acc_cfg.two_fa.user_id if acc_cfg.two_fa else None
-                if standby_ready:
-                    await notifier.alert(
-                        acc_cfg.index,
-                        "✅ Userbot started successfully — session rotation active, standby verified healthy.",
-                        chat_id=chat_id,
-                    )
-                else:
-                    await notifier.alert(
-                        acc_cfg.index,
-                        "⚠️ Userbot started — session rotation active, but standby creation in progress (breaker-gated).",
-                        chat_id=chat_id,
-                    )
 
             # Step 6: Run reconnector + file watcher concurrently
             # v3.2.7: reconnector receives the connection settings too — its
@@ -354,11 +354,40 @@ class CompositionRoot:
             finally:
                 # session_rotator.stop_probe_loop() REMOVED v3.2.15 - no probe loop
                 pass
-                if client and client.is_connected():
+
+                try:
+                    log.info("Shutdown: stopping reconnector and cleaning up clients...")
+                    await reconnector.stop()
+                except Exception as exc:
+                    log.warning("Error stopping reconnector: %s", exc)
+
+                manager = get_connection_manager()
+                try:
+                    await manager.shutdown_account(acc_cfg.index)
+                except Exception as exc:
+                    log.warning("ConnectionManager account shutdown failed: %s", exc)
+
+                # Only clients absent from the manager registry use the legacy
+                # direct close path (notably brand-new file sessions without an auth key).
+                candidates = [ac.client]
+                if client is not ac.client:
+                    candidates.append(client)
+                for candidate in candidates:
+                    if candidate is None or not candidate.is_connected():
+                        continue
+                    fingerprint = compute_auth_key_fingerprint(candidate.session)
+                    registration = manager.get_registration(fingerprint) if fingerprint else None
+                    if registration is not None:
+                        log.warning(
+                            "Client remains registered after shutdown attempt (state=%s); retaining manager ownership",
+                            registration.state.name,
+                        )
+                        continue
                     try:
-                        await client.disconnect()
-                    except Exception:
-                        pass
+                        await asyncio.wait_for(candidate.disconnect(), timeout=10.0)
+                    except Exception as exc:
+                        log.warning("Unmanaged client disconnect failed: %s", exc)
+
                 log.info("Disconnected.")
             log.debug("start_account() EXIT for account %d", acc_cfg.index)
 

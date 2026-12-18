@@ -86,7 +86,7 @@ class Settings:
     | Variable                                 | Default | Description                                     |
     |------------------------------------------|---------|--------------------------------------------------|
     | HISTORY_LIMIT                            | 2000    | Max messages scanned by clearer modules          |
-    | LOG_LEVEL                                | DEBUG   | Root logging level (file sinks only)             |
+    | LOG_LEVEL                                | DEBUG   | Root logging level (file sinks only) — HARDCODED, not configurable via .env |
     | FAST_RECONNECT_ENABLED                   | true    | Master switch for v3.1.1 fast reconnect          |
     | FAST_RECONNECT_HEALTHY_INTERVAL          | 30      | Healthy-connection check interval (seconds)      |
     | FAST_RECONNECT_PROBE_INTERVAL            | 3       | Backoff-probe interval during outages (seconds)  |
@@ -95,11 +95,6 @@ class Settings:
     | FAST_RECONNECT_CF_MIN_DEGRADED_INTERVAL  | 3       | CF mode min degraded interval (seconds)          |
     | AUTH_FAILURE_BACKOFF_START               | 600     | Auth failure backoff start (seconds)             |
     | AUTH_FAILURE_BACKOFF_MAX                 | 1800    | Auth failure backoff max (seconds)               |
-    | NOTIFIER_ENABLED                         | false   | Enable notifier bot                              |
-    | NOTIFIER_BOT_TOKEN                       | -       | Notifier bot token from @BotFather              |
-    | NOTIFIER_CHAT_ID                         | -       | Notifier target chat ID                         |
-    | HEALTH_ENDPOINT_ENABLED                  | false   | Enable HTTP health endpoint                     |
-    | HEALTH_ENDPOINT_PORT                     | 8080    | Health endpoint port                            |
     | WS_KEEPALIVE_INTERVAL                    | 15      | WS keepalive direct/socks5 (seconds)            |
     | WS_KEEPALIVE_INTERVAL_CF                 | 10      | WS keepalive CF mode (seconds)                  |
     | SESSION_MAX_CREATIONS_24H                | 2       | Circuit breaker: max creations per 24h          |
@@ -148,15 +143,6 @@ class Settings:
     # Auth failure backoff (v3.1.10) - read by reconnector.py
     auth_failure_backoff_start:  float = 600.0
     auth_failure_backoff_max:    float = 1800.0
-
-    # Notifier (v3.2.15+) - read by notifier.py
-    notifier_enabled:  bool = False
-    notifier_bot_token: str = ""
-    notifier_chat_id:   str = ""
-
-    # Health Endpoint (v3.2.15+) - read by health_endpoint.py
-    health_endpoint_enabled: bool = False
-    health_endpoint_port:    int  = 8080
 
     # WebSocket Keepalive (v3.2.9+) - read by connection_ws.py
     ws_keepalive_interval:     float = 15.0

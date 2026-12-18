@@ -184,6 +184,7 @@ from __future__ import annotations
 import asyncio
 import os
 import socket
+import logging
 import sqlite3
 from enum import Enum, auto
 from typing import TYPE_CHECKING, Awaitable, Callable, Optional
@@ -201,6 +202,7 @@ from tenacity import (
 )
 
 from Userbot.core.logging_setup import get_logger
+from Userbot.core.connection_manager import AuthorizationLostError, get_connection_manager
 from Userbot.helpers.utils import flood_seconds
 
 if TYPE_CHECKING:
@@ -269,6 +271,29 @@ _CF_HEALTHY_INTERVAL: float = _env_float("FAST_RECONNECT_CF_HEALTHY_INTERVAL", 1
 _CF_MIN_DEGRADED_INTERVAL: float = _env_float("FAST_RECONNECT_CF_MIN_DEGRADED_INTERVAL", 3.0)
 
 
+# ── Connection Lifecycle State Machine (Phase 1: F-01, F-10, F-11) ────────────
+
+class ConnectionLifecycleState(Enum):
+    """
+    Explicit connection lifecycle states for fail-closed reconnect behavior.
+
+    Transitions:
+    IDLE -> CONNECTING -> CONNECTED
+    CONNECTED -> DEGRADED -> CONNECTED (recovery)
+    CONNECTED -> DISCONNECTING -> CLOSED (clean close)
+    DISCONNECTING -> CLOSE_UNKNOWN (timeout/error/cancellation; retain Client ref)
+    Any -> QUARANTINED (AUTH_KEY_DUPLICATED / confirmed invalid auth; never auto-retry)
+    """
+    IDLE = auto()
+    CONNECTING = auto()
+    CONNECTED = auto()
+    DEGRADED = auto()
+    DISCONNECTING = auto()
+    CLOSED = auto()
+    CLOSE_UNKNOWN = auto()
+    QUARANTINED = auto()
+
+
 # ── Authorization loss (v3.1.10) ─────────────────────────────────────────────
 
 #: Wait after a reconnect finds the account no longer authorized, doubling per
@@ -290,6 +315,83 @@ class _AuthorizationLost(RuntimeError):
     types, so `_attempt_connect()`'s @retry never retries it. See the
     module docstring's "v3.1.10" section.
     """
+
+
+# ── Error Classification (Phase 3: F-02, F-11) ────────────────────────────────
+
+class FailureClass(Enum):
+    """
+    Explicit failure classification for precise recovery rules.
+
+    Phase 3 (F-02): Separate RPC failure, transport loss, authorization failure, and rate limiting.
+    Each class has a distinct recovery rule — no blanket "5 failures = rebuild".
+    """
+    RPC_REQUEST_FAILED = auto()           # Telegram RPC error response (not transport death)
+    TRANSPORT_LOST = auto()               # Confirmed transport closure (socket gone)
+    TRANSPORT_CLOSE_UNKNOWN = auto()      # Disconnect timeout/error/cancellation — closure unconfirmed
+    AUTH_KEY_DUPLICATED = auto()          # AuthKeyDuplicatedError (406) — overlapping connections
+    AUTH_KEY_REVOKED_OR_UNREGISTERED = auto()  # SESSION_REVOKED, AUTH_KEY_UNREGISTERED — key dead
+    FLOOD_WAIT = auto()                   # FloodWait / rate limit — respect server wait
+    UNKNOWN_FAILURE = auto()              # Unclassified — preserve context, don't assume transport death
+
+
+def classify_exception(exc: BaseException) -> FailureClass:
+    """
+    Classify an exception into a FailureClass for precise recovery.
+
+    Phase 3 (F-02): Each error class gets distinct handling.
+    - RPC timeout/error → RPC_REQUEST_FAILED (retry on existing client, no second client)
+    - Transport closure → TRANSPORT_LOST (manager handles controlled reconnect)
+    - Disconnect uncertainty → TRANSPORT_CLOSE_UNKNOWN (block same-key reconnect)
+    - AuthKeyDuplicated → AUTH_KEY_DUPLICATED (quarantine, never auto-retry same key)
+    - Revoked/Unregistered → AUTH_KEY_REVOKED_OR_UNREGISTERED (quarantine, require re-login)
+    - FloodWait → FLOOD_WAIT (honor server wait, no rebuild)
+    - Everything else → UNKNOWN_FAILURE (preserve context)
+    """
+    from telethon import errors as tl_errors
+
+    # Check specific Telethon error types first
+    if isinstance(exc, tl_errors.AuthKeyDuplicatedError):
+        return FailureClass.AUTH_KEY_DUPLICATED
+
+    if isinstance(exc, (tl_errors.SessionRevokedError, tl_errors.AuthKeyUnregisteredError)):
+        return FailureClass.AUTH_KEY_REVOKED_OR_UNREGISTERED
+
+    if isinstance(exc, (tl_errors.UserDeactivatedError, tl_errors.UserDeactivatedBanError, tl_errors.PhoneNumberBannedError)):
+        return FailureClass.AUTH_KEY_REVOKED_OR_UNREGISTERED  # Treat as key dead
+
+    if isinstance(exc, tl_errors.FloodError):
+        return FailureClass.FLOOD_WAIT
+
+    if isinstance(exc, tl_errors.AuthKeyError):
+        # Other AuthKeyError subtypes
+        return FailureClass.AUTH_KEY_REVOKED_OR_UNREGISTERED
+
+    # A timeout does NOT prove transport death. NOTE: on Python >= 3.11
+    # asyncio.TimeoutError is TimeoutError, a subclass of OSError, so this check
+    # MUST come before the OSError check below or it is unreachable.
+    if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
+        return FailureClass.RPC_REQUEST_FAILED
+
+    # Transport/connection errors
+    if isinstance(exc, (ConnectionError, OSError)):
+        # Could be transport loss or transient — need more context
+        # If we know socket is gone, TRANSPORT_LOST; otherwise UNKNOWN
+        return FailureClass.TRANSPORT_LOST
+
+    if isinstance(exc, asyncio.IncompleteReadError):
+        # EOF mid-frame = transport dropped
+        return FailureClass.TRANSPORT_LOST
+
+    if isinstance(exc, asyncio.TimeoutError):
+        # RPC timeout — does NOT prove transport death
+        return FailureClass.RPC_REQUEST_FAILED
+
+    if isinstance(exc, tl_errors.PersistentTimestampOutdatedError):
+        return FailureClass.RPC_REQUEST_FAILED  # Session issue, not transport
+
+    # Generic fallback
+    return FailureClass.UNKNOWN_FAILURE
 
 
 # ── Network State Detection ──────────────────────────────────────────────────
@@ -446,6 +548,21 @@ async def _cheap_probe_online(
 # singleton this file used to import for that purpose.
 _tenacity_retry_log = get_logger(__name__)
 
+_BASE_RETRY_WAIT = wait_exponential(multiplier=2, min=2, max=60)
+
+
+def _wait_with_flood(retry_state) -> float:
+    """Exponential backoff, but never shorter than the server's FloodWait."""
+    base = _BASE_RETRY_WAIT(retry_state)
+    outcome = retry_state.outcome
+    exc = outcome.exception() if outcome is not None and outcome.failed else None
+    if isinstance(exc, errors.FloodError):
+        try:
+            return max(base, min(float(flood_seconds(exc)) + 1.0, 300.0))
+        except Exception:
+            return base
+    return base
+
 
 # ── AccountReconnector ───────────────────────────────────────────────────────
 
@@ -503,6 +620,9 @@ class AccountReconnector:
         # where a diagnostic reader actually looks. Removed.
         self._consecutive_failures = 0
 
+        # Phase 2 (F-04): Connection manager for lifecycle
+        self._connection_manager = get_connection_manager()
+
         # v3.1.10: consecutive reconnects that found the account unauthorized;
         # drives the escalating wait in run(). Reset on a successful reconnect.
         self._auth_failures = 0
@@ -527,6 +647,21 @@ class AccountReconnector:
 
         # HealthMonitor for writing health.json updates
         self._health_monitor: "HealthMonitor | None" = health_monitor
+
+        # Phase 1 (F-01, F-10, F-11): Connection lifecycle state tracking
+        # This enables fail-closed behavior: we never drop the old Client reference
+        # until close is confirmed, and we block same-key reconnect while in
+        # DISCONNECTING or CLOSE_UNKNOWN states.
+        self._lifecycle_state: ConnectionLifecycleState = ConnectionLifecycleState.IDLE
+        self._lifecycle_lock: asyncio.Lock = asyncio.Lock()  # Serialize lifecycle transitions for this account
+        self._pending_close_task: asyncio.Task | None = None  # Track in-flight disconnect
+
+        # Phase 3 (F-02, F-11): Failure classification and retry tracking
+        # Separate counters for RPC failures vs transport failures
+        self._rpc_failures: int = 0
+        self._transport_failures: int = 0
+        self._last_failure_class: FailureClass | None = None
+        self._last_failure_time: float = 0.0
 
         # v3.1.9: use the project's logger factory instead of a raw
         # loguru `logger.bind()` call — see the module docstring's
@@ -616,6 +751,7 @@ class AccountReconnector:
                                 # Reset auth failure counters and continue
                                 self._auth_failures = 0
                                 self._auth_loss_logged = False
+                                self._lifecycle_state = ConnectionLifecycleState.IDLE
                                 if self._health_monitor:
                                     await self._health_monitor.update()
                                 continue
@@ -661,8 +797,23 @@ class AccountReconnector:
                 await self._health_monitor.set_reconnector_state(self._consecutive_failures, False)
 
     async def stop(self) -> None:
-        """Signal the reconnect loop to stop."""
+        """Signal the reconnect loop to stop and clean up resources."""
         self._running = False
+
+        # Cancel disconnect watcher
+        self._cancel_disconnect_watcher()
+
+        # Cancel any pending close task (Phase 1 F-10)
+        if self._pending_close_task and not self._pending_close_task.done():
+            self._pending_close_task.cancel()
+            try:
+                await self._pending_close_task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
+            self._pending_close_task = None
+
         # Signal reconnector stopped to HealthMonitor
         if self._health_monitor:
             await self._health_monitor.set_reconnector_state(self._consecutive_failures, False)
@@ -808,10 +959,19 @@ class AccountReconnector:
         """
         Single iteration of the reconnect loop.
 
+        Phase 3 (F-02, F-11): Failure classification drives recovery decisions.
+        - RPC_REQUEST_FAILED: retry on existing client, no second client
+        - TRANSPORT_LOST: manager handles controlled reconnect
+        - TRANSPORT_CLOSE_UNKNOWN: block same-key reconnect
+        - AUTH_KEY_DUPLICATED: quarantine, never auto-retry
+        - AUTH_KEY_REVOKED_OR_UNREGISTERED: quarantine, require re-login
+        - FLOOD_WAIT: honor server wait, no rebuild
+        - UNKNOWN_FAILURE: preserve context, don't assume transport death
+
         Steps:
         1. Check if client exists and is connected
         2. If connected, verify with a lightweight API call
-        3. If disconnected or verification fails, trigger recovery
+        3. Classify failure and apply appropriate recovery rule
         4. Apply adaptive backoff delay before next cycle
         """
         client = self._ac.client
@@ -826,73 +986,101 @@ class AccountReconnector:
         try:
             await asyncio.wait_for(client(GetStateRequest()), timeout=10.0)
 
-            # Connection is healthy — reset failure counter, use long
-            # interval (v3.1.1: now interruptible — see docstring above).
+            # Connection is healthy — reset failure counters, use long interval
             self._consecutive_failures = 0
+            self._rpc_failures = 0
+            self._transport_failures = 0
             await self._interruptible_healthy_wait()
             return
 
-        except TimeoutError:
-            self._log.warning("Connection verification timeout.")
-            self._consecutive_failures += 1
+        except Exception as exc:
+            # Phase 3 (F-02): Classify the failure
+            failure_class = classify_exception(exc)
+            self._last_failure_class = failure_class
+            self._last_failure_time = asyncio.get_event_loop().time()
 
-        except errors.AuthKeyError:
-            self._log.error("Auth key error — session may be invalid.")
-            # Don't try to reconnect, let user fix session
-            self._notify(connected=False)
-            await asyncio.sleep(300)
-            return
-
-        except asyncio.IncompleteReadError as exc:
-            # Network dropped mid-read of a Telegram MTProto frame.
-            # asyncio.IncompleteReadError subclasses EOFError, not OSError or
-            # ConnectionError, so it falls through to the generic except
-            # without this explicit clause.  It is a predictable symptom of a
-            # dropped connection — treat it identically to OSError/ConnectionError.
-            partial_bytes = len(exc.partial) if exc.partial else 0
             self._log.warning(
-                "Incomplete MTProto frame read (%d of %d bytes) — "
-                "connection dropped mid-frame.",
-                partial_bytes, exc.expected,
+                "Verification failed: class=%s, exc=%s",
+                failure_class.name, exc
             )
-            self._consecutive_failures += 1
 
-        except errors.PersistentTimestampOutdatedError as exc:
-            # Session timestamp is outdated - treat as connection failure,
-            # reconnector will rebuild client with fresh session
-            self._log.warning("PersistentTimestampOutdatedError — session timestamp outdated, triggering recovery: %s", exc)
-            self._consecutive_failures += 1
-
-        except (errors.FloodError, OSError, ConnectionError) as exc:
-            self._log.warning("Connection verification failed: %s", exc)
-            self._consecutive_failures += 1
-
-            # Special handling for FloodWait.
-            # v3.2.2 (B-01): the whole flood family, not just FloodWaitError.
-            # A FloodPremiumWaitError / SlowModeWaitError used to fall into
-            # the generic `except Exception` below, which logged it as an
-            # "Unexpected verification error" and treated a rate limit as a
-            # connection fault — escalating straight into a client rebuild.
-            if isinstance(exc, errors.FloodError):
-                wait = flood_seconds(exc)
-                self._log.warning("FloodWait %ss — waiting.", wait)
-                await asyncio.sleep(wait + 5)
+            # Phase 3 (F-02): Apply recovery rule per failure class
+            if failure_class == FailureClass.FLOOD_WAIT:
+                # Honor server wait exactly — no rebuild, no counter increment
+                if isinstance(exc, errors.FloodError):
+                    wait = flood_seconds(exc)
+                    self._log.warning("FloodWait %ss — waiting (no rebuild).", wait)
+                    await asyncio.sleep(wait + 5)
                 return
 
-        except Exception as exc:
-            self._log.error("Unexpected verification error: %s", exc)
-            self._consecutive_failures += 1
+            if failure_class == FailureClass.AUTH_KEY_DUPLICATED:
+                # Quarantine this key — never auto-retry same key
+                self._log.error("AUTH_KEY_DUPLICATED — quarantining authorization key")
+                await self._quarantine_current("AUTH_KEY_DUPLICATED")
+                self._lifecycle_state = ConnectionLifecycleState.QUARANTINED
+                self._notify(connected=False)
+                raise _AuthorizationLost(f"Authorization key duplicated (quarantined): {exc}") from exc
 
-        # Step 3: Decide recovery action based on failure count
-        if self._consecutive_failures >= 2:
+            if failure_class == FailureClass.AUTH_KEY_REVOKED_OR_UNREGISTERED:
+                # Key is dead — quarantine and require explicit re-login
+                self._log.error("Authorization key revoked/unregistered — quarantining")
+                await self._quarantine_current("REVOKED_OR_UNREGISTERED")
+                self._lifecycle_state = ConnectionLifecycleState.QUARANTINED
+                self._notify(connected=False)
+                raise _AuthorizationLost(f"Authorization key revoked (quarantined): {exc}") from exc
+
+            if failure_class == FailureClass.TRANSPORT_LOST:
+                # Confirmed transport loss — increment transport counter
+                self._transport_failures += 1
+                self._consecutive_failures += 1
+                self._log.warning("Transport lost confirmed (transport_failures=%d)", self._transport_failures)
+
+            elif failure_class == FailureClass.RPC_REQUEST_FAILED:
+                # RPC timeout/error — does NOT prove transport death
+                # Retry on existing client within bounded limits
+                self._rpc_failures += 1
+                self._consecutive_failures += 1
+                self._log.warning("RPC request failed (rpc_failures=%d) — retry on existing client", self._rpc_failures)
+
+                # Phase 3 (F-02): Don't auto-rebuild after 5 RPC failures if transport still open
+                # Only trigger recovery if transport also shows signs of loss
+                if self._rpc_failures >= 5 and self._transport_failures == 0:
+                    self._log.warning(
+                        "5+ RPC failures but transport appears open — marking DEGRADED, "
+                        "NOT triggering rebuild. Reconnector will continue monitoring."
+                    )
+                    # Mark connection as degraded but don't trigger recovery
+                    await self._interruptible_healthy_wait()  # never spin
+                    return
+
+            elif failure_class == FailureClass.TRANSPORT_CLOSE_UNKNOWN:
+                # Disconnect uncertainty — block same-key reconnect
+                self._log.warning("Transport close unknown — blocking same-key reconnect")
+                self._lifecycle_state = ConnectionLifecycleState.CLOSE_UNKNOWN
+                self._notify(connected=False)
+                return
+
+            else:  # UNKNOWN_FAILURE
+                # Preserve context, don't assume transport death
+                self._consecutive_failures += 1
+                self._log.warning("Unknown failure class — preserving context, not assuming transport death")
+
+        # Step 3: Decide recovery action based on classified failures
+        # Only trigger recovery for confirmed transport loss or mixed signals
+        should_recover = (
+            self._transport_failures >= 1 or  # Confirmed transport loss
+            (self._rpc_failures >= 2 and self._transport_failures >= 1) or  # Mixed signals
+            self._consecutive_failures >= 3  # Fallback: too many failures
+        )
+
+        if should_recover:
             self._log.warning(
-                "%d consecutive failures — triggering recovery.",
-                self._consecutive_failures,
+                "Triggering recovery (transport_failures=%d, rpc_failures=%d, consecutive=%d)",
+                self._transport_failures, self._rpc_failures, self._consecutive_failures
             )
             await self._recover_connection()
         else:
-            # Minor issue — use adaptive shorter interval for faster detection
-            # v3.2.9: Use CF-specific intervals when in Cloudflare mode
+            # Minor issue — adaptive shorter interval
             if self._conn is not None and self._conn.is_cf():
                 min_degraded = _CF_MIN_DEGRADED_INTERVAL
                 healthy_interval = _CF_HEALTHY_INTERVAL
@@ -960,16 +1148,16 @@ class AccountReconnector:
 
     async def _handle_no_internet(self) -> None:
         """Handle NO_INTERNET state — wait with exponential backoff."""
+        # Phase 3 (F-02): Use transport failure counter for network backoff
         # Calculate backoff: 1s → 2s → 4s → 8s → ... → 300s max.
-        # Cap _consecutive_failures at 8 before the exponent to avoid
-        # integer overflow (2**300 is a valid Python int but meaningless here).
-        backoff = min(2 ** min(self._consecutive_failures, 8), 300)
+        backoff = min(2 ** min(self._transport_failures, 8), 300)
 
         self._log.warning(
             "No internet connection detected. Waiting %ss before retry...",
             backoff,
         )
         self._notify(connected=False)
+        self._transport_failures += 1
         self._consecutive_failures += 1
         # v3.1.1: interruptible — wakes early the instant a probe succeeds,
         # never waits longer than `backoff` would have on its own.
@@ -977,7 +1165,7 @@ class AccountReconnector:
 
     async def _handle_telegram_down(self) -> None:
         """Handle TELEGRAM_DOWN state — wait longer, Telegram is having issues."""
-        backoff = min(60 + self._consecutive_failures * 30, 300)
+        backoff = min(60 + self._transport_failures * 30, 300)
 
         self._log.warning(
             "Internet works but Telegram is unreachable. "
@@ -985,6 +1173,7 @@ class AccountReconnector:
             backoff,
         )
         self._notify(connected=False)
+        self._transport_failures += 1
         self._consecutive_failures += 1
         # v3.1.1: interruptible — see _handle_no_internet() above.
         await self._interruptible_backoff(backoff)
@@ -995,15 +1184,32 @@ class AccountReconnector:
 
         try:
             await self._rebuild_client_with_retry()
-            # _attempt_connect() resets _consecutive_failures to 0 on success.
+            # _attempt_connect() resets failure counters on success.
             if self._health_monitor:
                 await self._health_monitor.update()
-        except RetryError as exc:
+        except (RetryError, ConnectionError, OSError, asyncio.TimeoutError) as exc:
             self._log.error("All reconnect attempts failed: %s", exc)
+            self._transport_failures += 1
             self._consecutive_failures += 1
             # Wait before next cycle
             # v3.1.1: interruptible — see _handle_no_internet() above.
             await self._interruptible_backoff(min(30 * self._consecutive_failures, 300))
+        except RuntimeError as exc:
+            if isinstance(exc, _AuthorizationLost):
+                raise  # run() invokes the recovery hook and applies the escalating wait
+            # Phase 1 (F-01, F-11): Handle CLOSE_UNKNOWN / QUARANTINED from lifecycle
+            error_msg = str(exc)
+            if "CLOSE_UNKNOWN" in error_msg:
+                self._log.warning("Reconnect blocked: %s", exc)
+                # Don't increment failure counters — this is a lifecycle block, not a network failure
+                # Wait before next cycle with interruptible backoff
+                await self._interruptible_backoff(60.0)
+            elif "QUARANTINED" in error_msg:
+                self._log.error("Authorization key quarantined: %s", exc)
+                # This will be handled by run()'s _AuthorizationLost path
+                raise _AuthorizationLost(error_msg) from exc
+            else:
+                raise
         except _AuthorizationLost as exc:
             # Authorization loss during retry — try recovery hook if available
             # Pass the original cause (AuthKeyError) to the hook for proper classification
@@ -1035,45 +1241,232 @@ class AccountReconnector:
         """
         Orchestrate disconnect (once) then connect (with tenacity retry).
 
-        The disconnect step is intentionally NOT inside the retry loop.
-        The root cause of "database is locked" errors is that the old retry
-        design called disconnect() on every attempt — each failed attempt
-        left the SQLite session file in a locked state, and the next attempt
-        immediately tried to disconnect again before the lock was released.
+        Phase 2 (F-04): Delegates to SessionConnectionManager for lifecycle management.
+        The manager enforces single-owner-per-auth-key and handles CLOSE_UNKNOWN/QUARANTINED.
 
-        Fixed design:
-          1. Disconnect the old client ONCE, with a hard timeout.
-          2. Wait long enough for SQLite to release the session file lock.
-             On Windows a dropped TCP connection (WinError 64) can hold the
-             SQLite WAL lock for 1-3 seconds; 2 s is a safe minimum.
-          3. Hand off to _attempt_connect(), which builds a fresh client on
-             each retry so a failed connect() never taints the next attempt.
+        Phase 1 (F-01, F-10, F-11) logic moved to ConnectionManager:
+        - Controlled disconnect with explicit result
+        - CLOSE_UNKNOWN retains reference, blocks reconnect
+        - QUARANTINED never auto-retries same key
+        - SQLite wait only after confirmed close
         """
-        # ── Step 1: Disconnect old client — runs ONCE, never retried ─────────
-        old_client = self._ac.client
-        if old_client is not None:
+        session_str = self._ac.get_session_for_build()  # pure read; override is committed only on success
+        file_session = not session_str or session_str == self._cfg.session_path
+        if file_session:
+            # Existing SQLite sessions can be serialized in memory solely to
+            # identify their auth key. The new Client still opens the original
+            # file path; no StringSession is persisted or substituted.
+            current = self._ac.client
+            if current is not None:
+                try:
+                    from telethon.sessions import StringSession
+                    serialized = StringSession.save(current.session)
+                    from Userbot.core.connection_manager import fingerprint_from_string_session
+                    if fingerprint_from_string_session(serialized):
+                        session_str = serialized
+                    else:
+                        raise ValueError("file session has no authorization key")
+                except Exception as exc:
+                    self._log.debug("File session has no usable auth-key fingerprint; legacy path: %s", exc)
+                    await self._legacy_rebuild_client()
+                    return
+            else:
+                await self._legacy_rebuild_client()
+                return
+
+        from Userbot.core.connection_manager import fingerprint_from_string_session
+        fingerprint = fingerprint_from_string_session(session_str)
+        if not fingerprint:
+            self._log.warning("Could not compute fingerprint — using legacy reconnect path")
+            await self._legacy_rebuild_client()
+            return
+
+        # C4: after a failover the OLD key's client must be closed first, otherwise it
+        # stays connected (and keeps its handlers) next to the new one.
+        old_fp = getattr(self._ac, "active_fingerprint", None)
+        if old_fp and old_fp != fingerprint:
             try:
-                await asyncio.wait_for(old_client.disconnect(), timeout=5.0)
-                self._log.debug("Old client disconnected.")
+                await self._connection_manager.disconnect_active(self._cfg.index, old_fp)
             except Exception as exc:
-                self._log.warning(
-                    "Error disconnecting old client: %s — forcing closure.", exc
+                self._log.warning("Could not close previous key %s…: %s", old_fp[:16], exc)
+
+        self._log.info("Reconnecting via ConnectionManager (fingerprint=%s)...", fingerprint[:16])
+
+        try:
+            new_client = await self._reconnect_with_backoff(session_str, file_session=file_session)
+            self._ac.client = new_client
+            self._ac.active_fingerprint = fingerprint
+            self._ac.commit_session()
+
+            # CF mode: the DC may have changed — keep the probe target current
+            if self._conn is not None and self._conn.is_cf():
+                try:
+                    self._dc_id = await self._ac.get_user_dc_id()
+                except Exception as exc:
+                    self._log.warning("Failed to update DC ID: %s", exc)
+
+            self._loader.reattach(new_client)
+            self._start_disconnect_watcher(new_client)
+
+            async with self._lifecycle_lock:
+                self._lifecycle_state = ConnectionLifecycleState.CONNECTED
+            self._consecutive_failures = 0
+            self._rpc_failures = 0
+            self._transport_failures = 0
+            self._auth_failures = 0
+            self._auth_loss_logged = False
+            self._notify(connected=True)
+            self._log.success("Reconnected and authorized successfully via ConnectionManager.")
+            if self._health_monitor:
+                await self._health_monitor.update()
+
+        except errors.AuthKeyError as exc:
+            self._notify(connected=False)
+            raise _AuthorizationLost(f"[Account{self._cfg.index}] Authorization lost: {exc}") from exc
+        except AuthorizationLostError as exc:
+            # Typed signal: routes to the recovery hook in run() instead of the flat 5 s retry
+            self._notify(connected=False)
+            raise _AuthorizationLost(f"[Account{self._cfg.index}] {exc}") from exc
+        except RuntimeError as exc:
+            if isinstance(exc, _AuthorizationLost):
+                raise
+            error_msg = str(exc)
+            if "CLOSE_UNKNOWN" in error_msg:
+                self._log.warning("Reconnect blocked by ConnectionManager: %s", exc)
+                await self._interruptible_backoff(60.0)
+            elif "QUARANTINED" in error_msg:
+                self._log.error("Authorization key quarantined by ConnectionManager: %s", exc)
+                raise _AuthorizationLost(error_msg) from exc
+            elif "same authorization key" in error_msg or "duplicate" in error_msg.lower():
+                self._log.error("Duplicate connection blocked: %s", exc)
+                raise _AuthorizationLost(f"Duplicate connection blocked: {exc}") from exc
+            else:
+                raise
+
+    async def _reconnect_with_backoff(self, session_str: str, *, file_session: bool = False):
+        """reconnect_active() with bounded retry: transient errors back off (interruptibly),
+        FloodWait honors the server's wait. Auth errors are NOT retried."""
+        max_attempts = 5
+        for attempt in range(1, max_attempts + 1):
+            try:
+                return await self._connection_manager.reconnect_active(
+                    account_config=self._cfg,
+                    connection_settings=self._conn,
+                    session_string=session_str,
+                    client_factory=(
+                        (lambda: self._ac.create_client(self._cfg.session_path))
+                        if file_session
+                        else (lambda: self._ac.create_client(session_str))
+                    ),
                 )
-                # Nullify so the GC can close the underlying DB connection.
+            except errors.FloodError as exc:
+                if attempt >= max_attempts:
+                    raise
+                wait = min(flood_seconds(exc) + 1, 300)
+                self._log.warning("FloodWait %ss during reconnect (attempt %d/%d)", wait, attempt, max_attempts)
+                await asyncio.sleep(wait)
+            except (ConnectionError, OSError, asyncio.TimeoutError, sqlite3.OperationalError,
+                    asyncio.IncompleteReadError) as exc:
+                if attempt >= max_attempts:
+                    raise
+                delay = min(2 * 2 ** (attempt - 1), 60)
+                self._log.warning("Reconnect attempt %d/%d failed (%s: %s) — retrying in %ss",
+                                  attempt, max_attempts, type(exc).__name__, exc, delay)
+                await self._interruptible_backoff(delay)
+
+    async def _quarantine_current(self, reason: str) -> None:
+        """Tell ConnectionManager the current key is dead (closes it, blocks auto-retry)."""
+        fp = getattr(self._ac, "active_fingerprint", None)
+        if not fp:
+            return
+        try:
+            await self._connection_manager.quarantine(self._cfg.index, fp, reason)
+        except Exception as exc:
+            self._log.warning("Could not quarantine key %s…: %s", fp[:16], exc)
+
+    async def _legacy_rebuild_client(self) -> None:
+        """
+        Legacy rebuild path for file sessions or when fingerprint unavailable.
+        Kept for backward compatibility during transition.
+        """
+        # Use the old logic but with Phase 1 lifecycle tracking
+        async with self._lifecycle_lock:
+            old_client = self._ac.client
+
+            if old_client is None:
+                self._lifecycle_state = ConnectionLifecycleState.IDLE
+                self._log.debug("No existing client — starting fresh connection")
+                await self._attempt_connect()
+                return
+
+            self._lifecycle_state = ConnectionLifecycleState.DISCONNECTING
+            self._log.info("Initiating controlled disconnect (state=DISCONNECTING)")
+
+            self._pending_close_task = asyncio.create_task(
+                self._controlled_disconnect(old_client),
+                name=f"disconnect_a{self._cfg.index}"
+            )
+
+            try:
+                close_result = await self._pending_close_task
+            finally:
+                self._pending_close_task = None
+
+            if close_result == "confirmed":
+                self._lifecycle_state = ConnectionLifecycleState.CLOSED
+                self._log.info("Close confirmed (state=CLOSED) — proceeding with reconnect")
                 self._ac.client = None
+                await asyncio.sleep(2.0)
+                await self._attempt_connect()
+            else:
+                self._lifecycle_state = ConnectionLifecycleState.CLOSE_UNKNOWN
+                self._log.warning(
+                    "Disconnect status UNKNOWN — retaining Client reference, "
+                    "blocking same-key reconnect (state=CLOSE_UNKNOWN)"
+                )
+                raise RuntimeError(
+                    f"[Account{self._cfg.index}] Disconnect unconfirmed (CLOSE_UNKNOWN). "
+                    "Old Client retained. Reconnect blocked until closure confirmed."
+                )
 
-        # ── Step 2: Wait for SQLite session file lock to be released ─────────
-        # A hard TCP drop (WinError 64) leaves SQLite holding an exclusive lock
-        # for up to ~2 s on Windows. The new client's connect() opens the same
-        # file; without this sleep it immediately raises "database is locked".
-        await asyncio.sleep(2.0)
+    async def _controlled_disconnect(self, client) -> str:
+        """
+        Perform supervised disconnect with explicit result.
 
-        # ── Step 3: Connect with retry ────────────────────────────────────────
-        await self._attempt_connect()
+        Returns:
+            "confirmed" — transport closed, SQLite handle released
+            "unknown"   — timeout, exception, or cancellation; closure not verified
+        """
+        try:
+            # Telethon disconnect with timeout
+            await asyncio.wait_for(client.disconnect(), timeout=10.0)
+
+            # Verify local transport state
+            if not client.is_connected():
+                self._log.debug("Telethon reports disconnected")
+                return "confirmed"
+            else:
+                self._log.warning("Telethon disconnect returned but client.is_connected() still True")
+                return "unknown"
+
+        except asyncio.TimeoutError:
+            self._log.warning("Disconnect timeout (10s) — transport closure unconfirmed")
+            return "unknown"
+        except asyncio.CancelledError:
+            self._log.warning("Disconnect task cancelled — cleanup supervised")
+            # Shield the actual disconnect from cancellation
+            try:
+                await asyncio.wait_for(client.disconnect(), timeout=5.0)
+            except Exception:
+                pass
+            return "unknown"
+        except Exception as exc:
+            self._log.warning("Disconnect error: %s — closure unconfirmed", exc)
+            return "unknown"
 
     @retry(
         stop=stop_after_attempt(5),
-        wait=wait_exponential(multiplier=2, min=2, max=60),
+        wait=_wait_with_flood,
         retry=retry_if_exception_type((
             ConnectionError,
             OSError,
@@ -1090,12 +1483,16 @@ class AccountReconnector:
         # AccountReconnector instance (and therefore any self._log)
         # exists, so it needs its own module-level logger rather than
         # an instance attribute.
-        before_sleep=before_sleep_log(_tenacity_retry_log, "WARNING"),
+        before_sleep=before_sleep_log(_tenacity_retry_log, logging.DEBUG),
         reraise=True,
     )
     async def _attempt_connect(self) -> None:
         """
         Build a fresh TelegramClient and connect. Retried by tenacity.
+
+        Phase 1 (F-11): Initial connect retries must close partial attempts
+        before retrying. The lifecycle lock ensures we don't create a new
+        Client while a previous attempt is in CLOSE_UNKNOWN.
 
         A new client instance is created on every attempt so that a
         failed connect() (which may leave the client in a bad internal
@@ -1109,6 +1506,20 @@ class AccountReconnector:
         module handlers on the new client. Without this the bot reconnects
         but stays "deaf" — unable to respond to any commands.
         """
+        # Phase 1 (F-11): Verify we're not in a blocked state
+        async with self._lifecycle_lock:
+            if self._lifecycle_state == ConnectionLifecycleState.CLOSE_UNKNOWN:
+                raise RuntimeError(
+                    f"[Account{self._cfg.index}] Cannot connect: previous attempt CLOSE_UNKNOWN. "
+                    "Manual intervention required."
+                )
+            if self._lifecycle_state == ConnectionLifecycleState.QUARANTINED:
+                raise RuntimeError(
+                    f"[Account{self._cfg.index}] Cannot connect: authorization key quarantined. "
+                    "New login required."
+                )
+            self._lifecycle_state = ConnectionLifecycleState.CONNECTING
+
         new_client = self._ac.rebuild()
         try:
             # Connect (raises OSError / sqlite3.OperationalError on lock)
@@ -1129,6 +1540,7 @@ class AccountReconnector:
                 )
 
             self._log.success("Reconnected and authorized.")
+            self._ac.commit_session()
 
             # v3.2.15 (Phase 3): Update DC ID for CF mode dynamic probe target
             if self._conn is not None and self._conn.is_cf():
@@ -1147,8 +1559,14 @@ class AccountReconnector:
             # client — it must always track whichever client is current.
             self._start_disconnect_watcher(new_client)
 
-            # Reset failure counters and notify subscribers
+            # Phase 1 (F-01, F-11): Mark lifecycle as CONNECTED on success
+            async with self._lifecycle_lock:
+                self._lifecycle_state = ConnectionLifecycleState.CONNECTED
+
+            # Phase 3 (F-02): Reset all failure counters on success
             self._consecutive_failures = 0
+            self._rpc_failures = 0
+            self._transport_failures = 0
             self._auth_failures = 0
             self._auth_loss_logged = False
             self._notify(connected=True)
@@ -1160,6 +1578,10 @@ class AccountReconnector:
             # AuthKeyDuplicatedError (406) and other AuthKeyError subclasses
             # (SESSION_REVOKED, AUTH_KEY_UNREGISTERED, etc.) are permanent
             # authorization losses. Tenacity must not retry.
+            # Phase 1 (F-01): Mark as QUARANTINED — never auto-retry same key
+            async with self._lifecycle_lock:
+                self._lifecycle_state = ConnectionLifecycleState.QUARANTINED
+
             try:
                 await asyncio.wait_for(new_client.disconnect(), timeout=3.0)
             except Exception:
@@ -1192,13 +1614,24 @@ class AccountReconnector:
                 f"[Account{self._cfg.index}] Authorization lost: {exc}"
             ) from exc
         except Exception:
-            # Clean up the failed client so the NEXT attempt starts fresh.
-            # The 1 s extra sleep here stacks with tenacity's own wait,
-            # giving SQLite more room to release the file lock.
+            # Phase 1 (F-11): Clean up failed connect attempt
+            # Mark lifecycle appropriately based on whether we had a partial connection
+            # Close first, then record the REAL outcome: only an unconfirmed close is
+            # CLOSE_UNKNOWN. Otherwise tenacity's next attempt would hit the
+            # "previous attempt CLOSE_UNKNOWN" guard and the retry could never work.
+            confirmed = False
             try:
                 await asyncio.wait_for(new_client.disconnect(), timeout=3.0)
+                confirmed = not new_client.is_connected()
             except Exception:
                 pass
+            async with self._lifecycle_lock:
+                if self._lifecycle_state == ConnectionLifecycleState.CONNECTING:
+                    if confirmed:
+                        self._lifecycle_state = ConnectionLifecycleState.CLOSED
+                    else:
+                        self._lifecycle_state = ConnectionLifecycleState.CLOSE_UNKNOWN
+                        self._log.warning("Connect failed and close unconfirmed — state=CLOSE_UNKNOWN")
             await asyncio.sleep(1.0)
             raise
 

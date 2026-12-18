@@ -47,21 +47,23 @@ def acquire_process_lock(paths) -> bool:
     Exits the process (sys.exit(1)) if another instance is running.
     """
     lock_path = paths.data / LOCK_FILENAME
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-
-    # Open the lock file (create if not exists)
-    # Use 'w' mode to truncate and write our PID
     try:
-        fd = os.open(lock_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC)
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        # Never truncate before acquiring the OS lock: another process may
+        # currently own this file and its diagnostic PID must remain intact.
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     except OSError as exc:
-        log.error("Failed to open lock file %s: %s", lock_path, exc)
+        log.error("Failed to prepare lock file %s: %s", lock_path, exc)
         return False
 
     acquired = False
     try:
         if sys.platform == "win32":
-            # Windows: msvcrt.locking
+            # Windows byte-range locking needs a byte-sized lock region.
             import msvcrt
+            if os.fstat(fd).st_size == 0:
+                os.write(fd, b"\0")
+            os.lseek(fd, 0, os.SEEK_SET)
 
             try:
                 # Try to lock the first byte (non-blocking)
@@ -80,7 +82,9 @@ def acquire_process_lock(paths) -> bool:
                 acquired = False
 
         if acquired:
-            # Write PID and start time for debugging
+            # Write PID and start time only after exclusive ownership is held.
+            os.ftruncate(fd, 0)
+            os.lseek(fd, 0, os.SEEK_SET)
             pid = os.getpid()
             start_time = time.time()
             os.write(fd, f"{pid}\n{start_time:.0f}\n".encode())
@@ -109,7 +113,10 @@ def acquire_process_lock(paths) -> bool:
             sys.exit(1)
 
     except Exception as exc:
-        os.close(fd)
+        try:
+            os.close(fd)
+        except OSError:
+            pass
         log.error("Unexpected error acquiring process lock: %s", exc)
         return False
 

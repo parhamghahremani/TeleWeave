@@ -54,13 +54,15 @@ def load_settings(env_file: Path | None = None) -> Settings:
 
     Note: BACKOFF_START and BACKOFF_MAX were removed in v3.2.12 as they
     were never consumed by core/reconnector.py.
+
+    LOG_LEVEL is HARDCODED to DEBUG — only TERMINAL_LOG_LEVEL is configurable via .env
     """
     if env_file is not None:
         load_dotenv(env_file)
 
     return Settings(
         history_limit=env_int("HISTORY_LIMIT", 2000),
-        log_level=env_str("LOG_LEVEL", "DEBUG").upper(),
+        log_level="DEBUG",  # HARDCODED: file sinks always get DEBUG
         terminal_log_level=env_str("TERMINAL_LOG_LEVEL", "INFO").upper(),
         fast_reconnect_enabled=_env_bool("FAST_RECONNECT_ENABLED", True),
         fast_reconnect_healthy_interval=env_float("FAST_RECONNECT_HEALTHY_INTERVAL", 30.0),
@@ -70,11 +72,6 @@ def load_settings(env_file: Path | None = None) -> Settings:
         fast_reconnect_cf_min_degraded_interval=env_float("FAST_RECONNECT_CF_MIN_DEGRADED_INTERVAL", 3.0),
         auth_failure_backoff_start=env_float("AUTH_FAILURE_BACKOFF_START", 600.0),
         auth_failure_backoff_max=env_float("AUTH_FAILURE_BACKOFF_MAX", 1800.0),
-        notifier_enabled=_env_bool("NOTIFIER_ENABLED", False),
-        notifier_bot_token=env_str("NOTIFIER_BOT_TOKEN", ""),
-        notifier_chat_id=env_str("NOTIFIER_CHAT_ID", ""),
-        health_endpoint_enabled=_env_bool("HEALTH_ENDPOINT_ENABLED", False),
-        health_endpoint_port=env_int("HEALTH_ENDPOINT_PORT", 8080),
         ws_keepalive_interval=env_float("WS_KEEPALIVE_INTERVAL", 15.0),
         ws_keepalive_interval_cf=env_float("WS_KEEPALIVE_INTERVAL_CF", 10.0),
         session_max_creations_24h=env_int("SESSION_MAX_CREATIONS_24H", 2),
@@ -255,8 +252,6 @@ def discover_accounts(paths: Paths) -> list[AccountConfig]:
         else:
             rotation = RotationSettings()
 
-        # Optional (v3.2.15+). 2FA configuration - stored directly in account.json as plaintext.
-        # Load from account.json if present.
         two_fa = TwoFaConfig()
         raw_two_fa = raw.get("two_fa")
         if isinstance(raw_two_fa, dict):

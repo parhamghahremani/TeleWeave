@@ -331,6 +331,7 @@ async def _test_connection_ws(conn: ConnectionSettings, host: str) -> None:
         # in its errors, so the operator sees WHY the upgrade failed.
         _warn(str(exc)[:200])
         _warn("If your network is filtered, set a Worker domain in CF mode, or use SOCKS5.")
+        _info("Note: This is a RAW WebSocket handshake test without MTProto. The bot uses Telethon with retry/keepalive and may still work even if this test fails.")
         print()
         return
 
@@ -340,7 +341,7 @@ async def _test_connection_ws(conn: ConnectionSettings, host: str) -> None:
     except Exception:
         pass
     _ok("TLS + WebSocket handshake succeeded (HTTP 101) on the exact route the bot uses.")
-    _info("To be fully sure, run the bot and check the 'Connection mode' log line.")
+    _info("Note: This is a RAW WebSocket handshake test without MTProto. The bot uses Telethon with retry/keepalive and may still work even if this test fails.")
     print()
 
 
@@ -382,7 +383,7 @@ async def _test_connection(conn: ConnectionSettings) -> None:
     except Exception:
         pass
     _ok("Target is reachable.")
-    _info("To be fully sure, run the bot and check the 'Connection mode' log line.")
+    _info("Note: This is a RAW TCP connectivity test. The bot uses Telethon with MTProto, retry, and keepalive — it may work even if this basic test fails.")
     print()
 
 

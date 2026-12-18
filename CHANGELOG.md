@@ -5,6 +5,100 @@ Format follows [Semantic Versioning](https://semver.org): **MAJOR.MINOR.PATCH**
 
 ---
 
+## [3.2.16] — 2026-12-16
+
+**Source:** Project owner — Comprehensive session stability fixes (Phases 0–7), CLI hardening, Cloudflare Worker v2.0.0, structured observability, legacy cleanup.
+
+### 🔧 Fixed — Phase 0: Baseline & Dependency Verification
+- Recorded exact target commit, Telethon version, Python version, package versions
+- Verified existing test suite baseline (36 tests pass)
+- Enumerated all Client construction/connect paths across codebase
+- Documented Telethon disconnect and WebSocket close contracts
+
+### 🔧 Fixed — Phase 1: Critical Reconnect & Lifecycle Corrections (F-01, F-03, F-10, F-11)
+- **Reconnect teardown** (`reconnector.py`): Explicit state machine (`IDLE` → `CONNECTING` → `CONNECTED` → `DEGRADED` → `DISCONNECTING` → `CLOSED`/`CLOSE_UNKNOWN`/`QUARANTINED`). No reconnect while old Client is `DISCONNECTING` or `CLOSE_UNKNOWN`. Old Client reference retained on timeout/error/cancellation.
+- **Controlled disconnect** (`_controlled_disconnect`): Supervised disconnect with `CLOSED` only after confirmed close; `CLOSE_UNKNOWN` on timeout/error/cancellation.
+- **No 2s sleep as closure proof**: Only SQLite handle release uses delay; network closure is explicit.
+- **Active health check** (`session_rotator.py`): Uses existing Active Client only; **no fallback probe**. Transient RPC failure → `DEGRADED`, not `FAILED`.
+- **Shutdown** (`composition_root.py`): Closes `ac.client` (current), not stale local variable. Stops reconnector first.
+- **Initial connect retries** (`composition_root.py`): Failed/timed-out `connect()` passes through lifecycle cleanup before retry.
+
+### 🔧 Fixed — Phase 2: Central SessionConnectionManager & Fingerprint Identity (F-04, F-05, F-07, F-08)
+- **New module** `Userbot/core/connection_manager.py`: Single lifecycle owner for all existing-session connections.
+- **Registry & state machine**: `ConnectionState` enum, `ClientRegistration`, per-fingerprint locks, provisional leases for new logins.
+- **Full SHA-256 fingerprint** (`compute_auth_key_fingerprint`, `fingerprint_from_string_session`): No truncated digests; computed from `session.auth_key.key`.
+- **Active API**: `connect_active()`, `disconnect_active()`, `reconnect_active()`, `run_active_health_check()` — never creates duplicate Client.
+- **Standby API**: `connect_standby()`, `probe_standby()` — fingerprint comparison **before** any connection.
+- **New login API**: `create_provisional_lease()`, `bind_lease_to_fingerprint()`, `release_lease()`.
+- **Lock separation** (F-07): Process lock → Storage lock (`SessionStore`) → Network lock (`ConnectionManager`). Fixed order, never hold storage across network ops.
+
+### 🔧 Fixed — Phase 3: Failure Classification & Retry Policy (F-02, F-11)
+- **`FailureClass` enum**: `RPC_REQUEST_FAILED`, `TRANSPORT_LOST`, `TRANSPORT_CLOSE_UNKNOWN`, `AUTH_KEY_DUPLICATED`, `AUTH_KEY_REVOKED_OR_UNREGISTERED`, `FLOOD_WAIT`, `UNKNOWN_FAILURE`.
+- **`classify_exception()`**: Precise mapping of Telegram/Telethon/asyncio exceptions to failure classes.
+- **Retry policy**: FloodWait honored; RPC timeouts retry on existing Client (max 5 → `DEGRADED`); `AUTH_KEY_DUPLICATED`/`REVOKED` → `QUARANTINED` (never auto-retry); Transport loss triggers controlled reconnect via manager.
+
+### 🔧 Fixed — Phase 4: CLI, Process Lock & Account Lifecycle Hardening (F-06, F-09)
+- **All CLI session operations use ConnectionManager**: Verify, Failover, Import, Re-login (Standard/Full).
+- **Provisional leases** for every new authorization (login, import, re-login).
+- **Full fingerprint binding** before commit; leases released in `finally` blocks.
+- **Shared process lock** (`data/teleweave.lock`): CLI and main app use same lock; fail-closed if main app owns it.
+- **Verify**: Active health via `run_active_health_check()` (no new Client); Standby via `probe_standby()` with fingerprint check.
+- **Failover**: Re-reads store, revalidates fingerprints/identity before `swap_roles()`.
+- **Import**: Exact StringSession parsed, duplicate check before network, provisional lease, fingerprint bound after verification.
+- **Re-login**: Standard/Full both use empty `StringSession()`, provisional lease, same replacement Client for `SendCodeRequest` + sign-in.
+- **Secret masking**: API hash, StringSession, login code, 2FA password all masked (never printed/logged).
+- **SessionStore corruption handling**: `_load_store_strict()` fails closed; never overwrites corrupt `sessions.json` with empty doc.
+- **Destructive prompts default to No**: Confirmations for re-login, failover, remove, 2FA changes.
+
+### ✅ Phase 5: Cloudflare Worker & WebSocket Relay (F-12, F-13, F-14)
+- **Worker v2.0.0** already compliant — no code changes needed.
+- **Egress IP**: No fixed-IP promise; explicit documentation that Worker cannot guarantee static outbound IP.
+- **Relay, not connection manager**: No per-key exclusivity claims; TeleWeave ConnectionManager enforces auth-key gate.
+- **Structured diagnostics**: All relay events logged with `connectionId` (upstream connect, handshake, open, close, errors, close propagation).
+- **Direction-aware send failures**: `clientToTelegram` vs `telegramToClient` logged separately.
+- **Correlation**: Worker generates `relay_connection_id`; app generates `client_instance_id`.
+
+### ✅ Phase 6: Structured Observability & Incident Diagnosis (F-15, F-16)
+- **New module** `Userbot/core/structured_logging.py`: Standard JSON lifecycle log schema.
+- **SessionSlot enum** (F-15): `active`, `standby`, `new_standby`, `new_login`, `imported`, `manual_verify` — Active probes never mislabeled as Standby.
+- **20+ LifecycleEvent types**: Connect, disconnect, health check, standby probe, failover, new auth, rotation, auth failures, state transitions.
+- **Secret redaction**: API hash, StringSession, phone, passwords, codes, tokens auto-redacted from all logs and exceptions.
+- **Full correlation**: `client_instance_id` + `operation_id` + `auth_key_fingerprint` link all events per Client lifecycle.
+- **ConnectionManager integration**: All lifecycle operations emit structured events with timing, state transitions, close codes.
+
+### 🔧 Fixed — Phase 7: Legacy Tools, Operational Controls, Documentation, Release (F-17, F-18)
+- **Legacy script archived**: `setup_rotation.py` → `Userbot/legacy/setup_rotation.py` with `LEGACY — DO NOT USE` header and migration guidance.
+- **Startup warnings** (main app + CLI): Session ownership rules, process lock, AUTH_KEY_DUPLICATED response, Worker egress limitation.
+- **README updates**: Account Management CLI section with process lock rules; Worker egress IP limitation documented.
+- **CHANGELOG.md**: Comprehensive phase-by-phase documentation.
+
+### 🗑️ Removed
+- Dashboard package: `Userbot/modules_extra/packages/dashboard/` (FastAPI, EventBus, SharedState, templates, routes)
+- Dashboard tests: `tests/test_dashboard.py`
+- Dashboard config files for all 11 modules
+- Deployment files: `Dockerfile`, `docker-compose.yml`, `nginx.conf`, `DEPLOYMENT.md`, `.dockerignore`
+- Dashboard docs: `DASHBOARD_IMPLEMENTATION_CHECKLIST.md`, `DASHBOARD_AI_PROMPT.md`, `DASHBOARD_PHASES.md`
+- Module config schema files (will be re-added properly in future)
+- All `__pycache__` directories from project root
+
+### ✨ Changed
+- **Test suite**: Core 36 tests (session rotation, breaker, reconnector, etc.) — all pass
+- **Clean baseline**: v3.2.16 is a stable, verified foundation for future features
+- **Test plan**: Comprehensive test plan (`.temp_docs/fixes-plan.md`) with execution reports for all 7 phases
+
+### 🚀 Cloudflare Worker v2.0.0 (cloudflare/tg-relay-worker.js)
+- **Structured JSON logging** with `connectionId` for production tracing (events: `upstream_connecting`, `relay_open`, `socket_error`, `relay_closing`, `relay_closed`)
+- **Promise queues per direction** to preserve message ordering under async Blob→ArrayBuffer conversion
+- **Per-direction pending-byte limits** (32 MiB) to prevent unbounded buffering / OOM
+- **BinaryType set on both sockets before `accept()`** — guarantees ArrayBuffer delivery regardless of compat date
+- **Health endpoint supports GET + HEAD** (RFC-compliant) with security headers
+- **Close-code validation** (RFC 6455 codes + 3000–4999) and UTF-8-safe truncation to 123 bytes
+- **Single relay lifecycle** replaces independent close flags with coordinated half-open handshake
+- **Removed unused headers** (`CF-Connecting-IP`, `X-Forwarded-For`) and dead constant `UPSTREAM_PING_INTERVAL`
+- **Zero breaking changes**: preserves `/health`, `/<dc-host>/apiws`, `binary` subprotocol, deploy model
+
+---
+
 ## [3.2.15] — 2026-12-03
 
 **Source:** AI + project owner — Mandatory dual-session rotation for ALL accounts, simplified 2FA storage, automated standby creation. Phase 0 fixes + Phase 1-4 session rotation implementation.

@@ -1,8 +1,8 @@
 [project]
 name = "teleweave"
-version = "3.2.15"
+version = "3.2.16"
 description = "Multi-Account Telegram Userbot — hot-reload plugin architecture, connection resilience, and per-account settings."
-requires-python = ">=3.11,<3.14"
+requires-python = ">=3.11,<3.15"
 readme = "README.md"
 
 [tool.setuptools.packages.find]

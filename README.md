@@ -27,7 +27,7 @@ teleweave
 You'll get an interactive menu:
 
 ```
-=== TeleWeave/Userbot — v3.2.15 ===
+=== TeleWeave/Userbot — v3.2.16 ===
 1) Run bot
 2) Manage accounts
 3) Connection settings
@@ -78,7 +78,7 @@ Termux/Debian/Ubuntu), see the [Quick Start](#quick-start) section below.
 A professional, async, hot-reload-capable Telegram account management system
 built with Python 3.11+ and [Telethon](https://docs.telethon.dev/).
 
-**Current version:** `3.2.15`
+**Current version:** `3.2.16`
 
 See [CHANGELOG.md](CHANGELOG.md) for the full history.
 
@@ -403,6 +403,18 @@ minutes, instead of retrying every few seconds. Re-login with
 `python add_account.py`; restart the bot to bring the account back at once,
 otherwise it is picked up at the next check.
 
+### Account Management CLI & Process Lock (v3.2.16)
+
+The `python add_account.py` CLI (Account Manager) enforces session safety:
+
+- **Shared process lock** (`data/teleweave.lock`): The CLI and main bot use the same lock. The CLI **will not start** if the main bot is running.
+- **Standalone verification**: CLI Verify/Failover/Re-login/Import require the main bot to be **stopped** (process lock acquired).
+- **No duplicate Active Client**: The CLI uses ConnectionManager for all session operations — never creates a second Active Client for an authorization key already owned.
+- **Non-destructive flows**: Re-login/Import create a new authorization first, verify it, **then** atomically commit. Old Active/Standby data is preserved until the replacement is confirmed.
+- **Full fingerprint comparison**: Active vs. Standby identity uses SHA-256 of authorization key bytes, not serialized StringSession strings.
+
+> ⚠️ The local process lock only coordinates **this installation**. It cannot detect another device, a copied installation, or an external Telegram client using a copied StringSession. You must confirm external ownership manually.
+
 ### Connection modes (v3.2.7)
 
 The bot's connection to Telegram is a **system-wide** setting — one mode for
@@ -513,7 +525,7 @@ A text message with URL entity → **`link`** (link beats txt)
 
 ---
 
-## Session Rotation (v3.2.15+)
+## Session Rotation (v3.2.16+)
 
 **Mandatory dual-session rotation for ALL accounts — no opt-out.**
 
@@ -565,7 +577,11 @@ System-wide setting — one mode for all accounts and login clients.
 ### Personal Relay Worker (Optional)
 Deploy `cloudflare/tg-relay-worker.js` to Cloudflare Workers, then configure hostname in settings. No API keys needed — free tier sufficient.
 
+### Important: Worker Egress IP Limitation
+The Cloudflare Worker is a **transport relay only** — it cannot identify Telegram authorization keys from opaque MTProto payloads, and it **does not provide a fixed outbound IP address**. Do not rely on the Worker for session stability guarantees; session ownership must be enforced by TeleWeave's ConnectionManager (which serializes same-key connections). IP changes alone do not invalidate sessions; the documented protocol condition is parallel use of the same authorization key in main/RPC DCs.
+
 ---
+
 
 ## Auto-Leave & Folder Management (join_left module)
 
@@ -647,7 +663,7 @@ A: Standby creation deferred with warning. Next attempt after 24h from first cre
 A: Yes — WebSocket transport is dependency-free (no external libs), works on bare Python install.
 
 **Q: How to migrate from old single-session setup?**
-A: Automatic on first v3.2.15 startup — active session promoted, standby created automatically. No manual migration needed.
+A: Automatic on first v3.2.16 startup — active session promoted, standby created automatically. No manual migration needed.
 
 **Q: What Python version is required?**
 A: Python 3.11+ (uses `slots=True` dataclasses, `match` statements, native union types).
@@ -665,7 +681,7 @@ A: No — connection mode is system-wide (one process, one mode). All accounts +
   - MAJOR: breaking changes (rare)
   - MINOR: new features, significant fixes
   - PATCH: bug fixes only
-- Current: **3.2.15** — all changes in this version
+- Current: **3.2.16** — all changes in this version
 
 ---
 

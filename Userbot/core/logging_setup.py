@@ -148,6 +148,7 @@ _TERMINAL_NOISE_PATTERNS: tuple[str, ...] = (
 # v3.2.10: Patterns to demote from INFO to DEBUG in terminal (still INFO in files)
 # These are Telethon's internal WebSocket connection logs that flood the terminal.
 # v3.2.12: Matching made case-insensitive; added "Disconnected from wss://" variant.
+# v3.2.16: Added SSL close-notify noise during controlled probe disconnects on Windows.
 _TERMINAL_DEMOTE_PATTERNS: tuple[str, ...] = (
     "connecting to wss://",
     "connection to wss://",
@@ -158,6 +159,7 @@ _TERMINAL_DEMOTE_PATTERNS: tuple[str, ...] = (
     "got difference for channel",
     "getting difference for account",
     "got difference for account",
+    "application data after close notify",
 )
 
 # v3.2.15+: Patterns to SUPPRESS entirely from file logs (Telethon protocol spam)

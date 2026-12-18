@@ -44,7 +44,6 @@ from Userbot.app.composition_root import CompositionRoot
 from Userbot.core.logging_setup import get_logger
 from Userbot.core.process_lock import acquire_process_lock, release_process_lock
 from Userbot.core.watcher import setup_watchers
-from Userbot.core.health_endpoint import create_health_endpoint
 
 # v3.1.9: module-level logger for the two call sites below
 # (_request_shutdown() and main()) that run outside any account's
@@ -77,55 +76,36 @@ class Application:
         self._watcher_observer = None
 
     async def run(self) -> None:
-        """Equivalent of the original main.py's `_main()`."""
+        """Bootstrap and run accounts with fail-closed resource ownership."""
         log = self.root.bootstrap()
 
-        # Acquire single-instance process lock before any client connections
-        acquire_process_lock(self.root.paths)
+        # Do not proceed if the process lock could not be acquired. Contention
+        # raises SystemExit in acquire_process_lock; filesystem failures return False.
+        if not acquire_process_lock(self.root.paths):
+            raise RuntimeError("Unable to acquire TeleWeave process lock; startup aborted")
 
-        # ── Optional HTTP health endpoint ──────────────────────────
-        self._health_endpoint = create_health_endpoint(self.root.paths.base)
-        if self._health_endpoint:
-            await self._health_endpoint.start()
-
-        # ── File watchers (independent of account startup order) ───
-        self._watcher_observer = setup_watchers(
-            accounts_dir=self.root.paths.accounts,
-            account_registry=self.root.account_registry,
-            start_account_cb=self.root.start_account,
-        )
-        log.info("File watchers active.")
-
-        # ── Signal handlers (Unix: SIGTERM; Windows: SIGBREAK, CTRL_C_EVENT) ──────
-        # asyncio handles SIGINT (Ctrl+C) natively by raising
-        # KeyboardInterrupt inside asyncio.run(). SIGTERM needs an
-        # explicit handler so supervisors / `kill` / Docker stop
-        # also trigger a clean shutdown rather than an abrupt exit.
-        loop = asyncio.get_running_loop()
-
-        def _schedule_shutdown():
-            _request_shutdown(loop)
-
-        if sys.platform != "win32":
-            # Unix: SIGTERM (supervisors, Docker, Termux)
-            loop.add_signal_handler(
-                signal.SIGTERM,
-                _schedule_shutdown,
+        tasks: list[asyncio.Task] = []
+        try:
+            self._watcher_observer = setup_watchers(
+                accounts_dir=self.root.paths.accounts,
+                account_registry=self.root.account_registry,
+                start_account_cb=self.root.start_account,
             )
-        else:
-            # Windows: SIGBREAK (Ctrl+Break) only.
-            # asyncio handles SIGINT (Ctrl+C / CTRL_C_EVENT) natively by raising
-            # KeyboardInterrupt inside asyncio.run(). Adding a win32api handler
-            # for CTRL_C_EVENT would cause duplicate shutdown triggering —
-            # both asyncio and win32api would fire. Only register for
-            # CTRL_BREAK_EVENT (Ctrl+Break) which asyncio does NOT handle.
-            if win32api is not None:
+            log.info("File watchers active.")
+
+            loop = asyncio.get_running_loop()
+
+            def _schedule_shutdown():
+                _request_shutdown(loop)
+
+            if sys.platform != "win32":
+                loop.add_signal_handler(signal.SIGTERM, _schedule_shutdown)
+            elif win32api is not None:
                 def _windows_ctrl_handler(ctrl_type):
                     if ctrl_type == win32con.CTRL_BREAK_EVENT:
                         _schedule_shutdown()
-                        return True  # Indicate we handled it
-                    return False  # Let system handle other events (incl. CTRL_C_EVENT)
-
+                        return True
+                    return False
                 try:
                     win32api.SetConsoleCtrlHandler(_windows_ctrl_handler, True)
                     log.info("Windows console control handler registered (Ctrl+Break)")
@@ -134,40 +114,39 @@ class Application:
             else:
                 log.info("pywin32 not available; Windows Ctrl+Break handling disabled")
 
-        # ── Start all accounts with staggered delays — all are equal ─────────
-        # v3.2.15 (Phase 0): Stagger account connections by >= 2s to avoid
-        # hitting Telegram rate limits (AuthKeyDuplicatedError / FloodWait)
-        # when multiple accounts on the same IP connect simultaneously.
-        accounts = list(self.root.account_registry.all())
-        tasks = []
-        for i, acc in enumerate(accounts):
-            task = asyncio.create_task(
-                self.root.start_account(acc),
-                name=f"account{acc.index}",
-            )
-            tasks.append(task)
-            # Stagger subsequent accounts by 2 seconds
-            if i < len(accounts) - 1:
-                await asyncio.sleep(2.0)
+            accounts = list(self.root.account_registry.all())
+            for index, account in enumerate(accounts):
+                task = asyncio.create_task(
+                    self.root.start_account(account),
+                    name=f"account{account.index}",
+                )
+                tasks.append(task)
+                if index < len(accounts) - 1:
+                    await asyncio.sleep(2.0)
 
-        try:
-            await asyncio.gather(*tasks)
+            if tasks:
+                await asyncio.gather(*tasks)
+
         except asyncio.CancelledError:
-            log.info("Shutdown — stopping all accounts…")
-            for t in tasks:
-                t.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            log.info("All accounts stopped.")
+            log.info("Shutdown requested — cancelling account tasks…")
+            raise
         finally:
+            # This block also covers cancellation/failure during account
+            # creation staggering, not only after gather() has started.
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+
             if self._watcher_observer is not None:
                 try:
                     self._watcher_observer.stop()
-                    self._watcher_observer.join(timeout=5.0)
-                except Exception:
-                    pass
-                self._watcher_observer = None
-            if self._health_endpoint:
-                await self._health_endpoint.stop()
+                    await asyncio.to_thread(self._watcher_observer.join, 5.0)
+                except Exception as exc:
+                    log.warning("Error stopping file watcher: %s", exc)
+                finally:
+                    self._watcher_observer = None
             release_process_lock()
 
 

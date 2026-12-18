@@ -20,8 +20,8 @@ Schema v1:
 
 Slots are symmetric (active/standby swap roles via single field flip).
 
-NOTE (v3.2.15+): 2FA password is stored in account.json (simple plaintext).
-This file only stores session strings and rotation metadata.
+2FA credentials are stored separately in account.json; encrypted values are
+preferred and legacy plaintext values remain readable for migration.
 """
 
 from __future__ import annotations
@@ -102,8 +102,14 @@ class SessionStore:
         async with self._read_lock:
             self._readers += 1
             if self._readers == 1:
-                # First reader blocks writers
-                await self._write_lock.acquire()
+                # First reader blocks writers. If cancellation arrives while
+                # waiting, roll the reader count back before releasing the
+                # bookkeeping lock; the writer's lock remains untouched.
+                try:
+                    await self._write_lock.acquire()
+                except BaseException:
+                    self._readers -= 1
+                    raise
 
     async def _release_read(self) -> None:
         """Release read access."""
@@ -134,18 +140,19 @@ class SessionStore:
                 stat = self._path.stat()
                 if stat.st_mtime == self._cached_mtime and self._cached_doc is not None:
                     return self._cached_doc
-            except OSError:
+            except FileNotFoundError:
                 self._cached_doc = None
                 self._cached_mtime = 0.0
                 return None
 
             try:
                 raw = json.loads(self._path.read_text(encoding="utf-8"))
-            except (json.JSONDecodeError, OSError) as exc:
-                log.warning("Failed to read %s: %s", self._path, exc)
+            except FileNotFoundError:
                 self._cached_doc = None
                 self._cached_mtime = 0.0
                 return None
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"sessions.json contains invalid JSON; original file preserved: {self._path}") from exc
 
             doc = self._parse_doc(raw)
             self._cached_doc = doc
@@ -155,7 +162,8 @@ class SessionStore:
                 self._cached_mtime = 0.0
             return doc
         finally:
-            await self._release_read()
+            # A second cancellation during cleanup must not leak the reader count.
+            await asyncio.shield(self._release_read())
 
     async def ensure_exists(self, active_string: str = "", coord_lock: asyncio.Lock = None) -> SessionsDoc:
         """
@@ -188,8 +196,10 @@ class SessionStore:
                 doc = self._parse_doc(raw)
                 self._cached_doc = doc
                 self._cached_mtime = stat.st_mtime
-        except (OSError, json.JSONDecodeError):
+        except FileNotFoundError:
             doc = None
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"sessions.json contains invalid JSON; original file preserved: {self._path}") from exc
 
         if doc is not None:
             # If we have an active_string and doc has no active session, update it
@@ -247,9 +257,10 @@ class SessionStore:
             # Read directly
             try:
                 raw = json.loads(self._path.read_text(encoding="utf-8"))
-            except (json.JSONDecodeError, OSError) as exc:
-                log.warning("Failed to read %s: %s", self._path, exc)
+            except FileNotFoundError:
                 return None
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"sessions.json contains invalid JSON; original file preserved: {self._path}") from exc
             doc = self._parse_doc(raw)
             self._cached_doc = doc
             try:
@@ -291,8 +302,10 @@ class SessionStore:
                 doc = self._parse_doc(raw)
                 self._cached_doc = doc
                 self._cached_mtime = stat.st_mtime
-        except (OSError, json.JSONDecodeError):
+        except FileNotFoundError:
             doc = None
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"sessions.json contains invalid JSON; original file preserved: {self._path}") from exc
 
         if doc is None or doc.active is None or doc.standby is None:
             raise RuntimeError("Cannot swap: both active and standby must exist")
@@ -363,8 +376,10 @@ class SessionStore:
                 doc = self._parse_doc(raw)
                 self._cached_doc = doc
                 self._cached_mtime = stat.st_mtime
-        except (OSError, json.JSONDecodeError):
+        except FileNotFoundError:
             doc = None
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"sessions.json contains invalid JSON; original file preserved: {self._path}") from exc
 
         now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
@@ -435,8 +450,10 @@ class SessionStore:
                 doc = self._parse_doc(raw)
                 self._cached_doc = doc
                 self._cached_mtime = stat.st_mtime
-        except (OSError, json.JSONDecodeError):
+        except FileNotFoundError:
             doc = None
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"sessions.json contains invalid JSON; original file preserved: {self._path}") from exc
 
         if doc is None:
             # First time - create active from the running session string?
@@ -498,8 +515,10 @@ class SessionStore:
                 doc = self._parse_doc(raw)
                 self._cached_doc = doc
                 self._cached_mtime = stat.st_mtime
-        except (OSError, json.JSONDecodeError):
+        except FileNotFoundError:
             doc = None
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"sessions.json contains invalid JSON; original file preserved: {self._path}") from exc
 
         if doc is None:
             raise RuntimeError("Cannot mark: no sessions.json exists")
@@ -588,8 +607,10 @@ class SessionStore:
                 doc = self._parse_doc(raw)
                 self._cached_doc = doc
                 self._cached_mtime = stat.st_mtime
-        except (OSError, json.JSONDecodeError):
+        except FileNotFoundError:
             doc = None
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"sessions.json contains invalid JSON; original file preserved: {self._path}") from exc
 
         if doc is None:
             raise RuntimeError("Cannot save breaker: no sessions.json exists")
@@ -613,45 +634,87 @@ class SessionStore:
     # ── Internal ──────────────────────────────────────────────────────────────
 
     def _parse_doc(self, raw: dict) -> SessionsDoc:
-        """Parse raw JSON into SessionsDoc."""
-        active = None
-        standby = None
+        """Validate and parse a sessions.json document without mutating it."""
+        def _timestamp(value, field_name: str, *, optional: bool = False):
+            if value is None and optional:
+                return None
+            if not isinstance(value, str) or not value:
+                raise ValueError(f"sessions.json: {field_name} must be a non-empty ISO timestamp")
+            try:
+                parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"sessions.json: invalid timestamp in {field_name}") from exc
+            if parsed.tzinfo is None:
+                raise ValueError(f"sessions.json: {field_name} must include a timezone")
+            return value
 
-        if raw.get("active"):
-            a = raw["active"]
-            active = SessionSlot(
-                slot=a["slot"],
-                string=a["string"],
-                created_at=a["created_at"],
-                status=a.get("status", "unprobed"),
-                last_probe_ok=a.get("last_probe_ok"),
+        def _slot(value, field_name: str):
+            if value is None:
+                return None
+            if not isinstance(value, dict):
+                raise ValueError(f"sessions.json: {field_name} must be an object or null")
+            slot = value.get("slot")
+            session_string = value.get("string")
+            status = value.get("status", "unprobed")
+            if slot not in ("A", "B"):
+                raise ValueError(f"sessions.json: {field_name}.slot must be 'A' or 'B'")
+            if not isinstance(session_string, str) or not session_string.strip():
+                raise ValueError(f"sessions.json: {field_name}.string must be a non-empty string")
+            if status not in ("healthy", "failed", "unprobed"):
+                raise ValueError(f"sessions.json: invalid {field_name}.status")
+            created_at = _timestamp(value.get("created_at"), f"{field_name}.created_at")
+            last_probe_ok = _timestamp(value.get("last_probe_ok"), f"{field_name}.last_probe_ok", optional=True)
+            return SessionSlot(
+                slot=slot,
+                string=session_string,
+                created_at=created_at,
+                status=status,
+                last_probe_ok=last_probe_ok,
             )
 
-        if raw.get("standby"):
-            s = raw["standby"]
-            standby = SessionSlot(
-                slot=s["slot"],
-                string=s["string"],
-                created_at=s["created_at"],
-                status=s.get("status", "unprobed"),
-                last_probe_ok=s.get("last_probe_ok"),
-            )
+        if not isinstance(raw, dict):
+            raise ValueError("sessions.json: root must be a JSON object")
+        schema = raw.get("schema", SCHEMA_VERSION)
+        if isinstance(schema, bool) or not isinstance(schema, int) or schema != SCHEMA_VERSION:
+            raise ValueError(f"sessions.json: unsupported schema version {schema!r}")
+
+        active = _slot(raw.get("active"), "active")
+        standby = _slot(raw.get("standby"), "standby")
+        if active and standby and active.slot == standby.slot:
+            raise ValueError("sessions.json: active and standby must use different slots")
 
         breaker_raw = raw.get("breaker", {})
-        breaker = BreakerState(
-            state=breaker_raw.get("state", "closed"),
-            open_until=breaker_raw.get("open_until"),
-            failures=breaker_raw.get("failures", 0),
-            creations_24h=breaker_raw.get("creations_24h", []),
-        )
+        if not isinstance(breaker_raw, dict):
+            raise ValueError("sessions.json: breaker must be an object")
+        breaker_state = breaker_raw.get("state", "closed")
+        if breaker_state not in ("closed", "open", "half_open"):
+            raise ValueError("sessions.json: invalid breaker.state")
+        open_until = _timestamp(breaker_raw.get("open_until"), "breaker.open_until", optional=True)
+        failures = breaker_raw.get("failures", 0)
+        if isinstance(failures, bool) or not isinstance(failures, int) or failures < 0:
+            raise ValueError("sessions.json: breaker.failures must be a non-negative integer")
+        creations = breaker_raw.get("creations_24h", [])
+        if not isinstance(creations, list):
+            raise ValueError("sessions.json: breaker.creations_24h must be an array")
+        creations = [_timestamp(item, f"breaker.creations_24h[{i}]") for i, item in enumerate(creations)]
+
+        rotation_count = raw.get("rotation_count", 0)
+        if isinstance(rotation_count, bool) or not isinstance(rotation_count, int) or rotation_count < 0:
+            raise ValueError("sessions.json: rotation_count must be a non-negative integer")
+        last_rotation = _timestamp(raw.get("last_rotation"), "last_rotation", optional=True)
 
         return SessionsDoc(
-            schema=raw.get("schema", SCHEMA_VERSION),
+            schema=schema,
             active=active,
             standby=standby,
-            rotation_count=raw.get("rotation_count", 0),
-            last_rotation=raw.get("last_rotation"),
-            breaker=breaker,
+            rotation_count=rotation_count,
+            last_rotation=last_rotation,
+            breaker=BreakerState(
+                state=breaker_state,
+                open_until=open_until,
+                failures=failures,
+                creations_24h=creations,
+            ),
         )
 
     async def _atomic_write(self, doc: SessionsDoc) -> None:

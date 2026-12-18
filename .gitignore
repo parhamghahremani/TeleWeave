@@ -76,6 +76,7 @@ backups/
 tests/
 docs/
 .tools/
+.temp_docs/
 
 # ===============================
 # Cloudflare Wrangler cache
