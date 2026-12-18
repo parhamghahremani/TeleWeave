@@ -630,6 +630,7 @@ class SessionRotator:
         except Exception as exc:
             log.error("[Account%d] Failed to create session: %s", self._cfg.index, exc)
             await self._breaker.record_failure()
+            await self._store.save_breaker(self._breaker.get_state(), coord_lock=_coordination_lock)
             raise
 
         # 4. Verify the new session via ConnectionManager (Phase 2 F-04, F-05)
@@ -655,6 +656,7 @@ class SessionRotator:
         if not healthy:
             log.error("[Account%d] New session probe failed", self._cfg.index)
             await self._breaker.record_failure()  # recorded exactly once
+            await self._store.save_breaker(self._breaker.get_state(), coord_lock=_coordination_lock)
             raise RuntimeError("New session probe failed")
 
         # 5. Store as standby (coord_lock passed explicitly)
