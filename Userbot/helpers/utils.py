@@ -38,17 +38,24 @@ it's a pure(-ish) utility library, same as the original.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
-import math
+import os
+import posixpath
 import re
+import sys
+import tempfile
+import time
 from pathlib import Path
-from typing import TYPE_CHECKING
 
 from telethon import errors
 from telethon.tl.functions.channels import GetChannelsRequest
 from telethon.tl.functions.messages import GetChatsRequest
 from telethon.tl.functions.users import GetUsersRequest
 from telethon.tl.types import (
+    ChannelForbidden,
+    ChatEmpty,
+    ChatForbidden,
     DocumentAttributeAudio,
     DocumentAttributeFilename,
     DocumentAttributeSticker,
@@ -61,6 +68,10 @@ from telethon.tl.types import (
     MessageMediaPhoto,
     MessageMediaWebPage,
     ReplyInlineMarkup,
+    UserEmpty,
+    UserStatusEmpty,
+    UserStatusLastMonth,
+    UserStatusLastWeek,
     UserStatusOffline,
     UserStatusOnline,
     UserStatusRecently,
@@ -97,9 +108,6 @@ except ImportError:  # Telethon <= 1.44 — does not exist yet
 KeyboardButtonUrl = _KeyboardButtonUrl
 KeyboardInlineButton = _KeyboardInlineButton
 InlineButtonTypeUrl = _InlineButtonTypeUrl
-
-if TYPE_CHECKING:
-    pass
 
 log = get_logger(__name__)
 
@@ -170,14 +178,15 @@ _URL_RE = re.compile(r"https?://[^\s<>\"{}|\\^`\[\]]+", re.IGNORECASE)
 # pattern: catch FLOOD_ERRORS (or errors.FloodError) and read the wait
 # through flood_seconds().
 
-#: Every Telethon exception that carries a flood wait. Prefer catching this
-#: tuple (or ``errors.FloodError``) over ``errors.FloodWaitError`` alone.
-FLOOD_ERRORS: tuple[type[Exception], ...] = (
-    errors.FloodWaitError,
-    errors.FloodPremiumWaitError,
-    errors.FloodTestPhoneWaitError,
-    errors.SlowModeWaitError,
-)
+#: Every Telethon exception that carries a flood wait. ``errors.FloodError`` is
+#: the common base of FloodWaitError, FloodPremiumWaitError,
+#: FloodTestPhoneWaitError and SlowModeWaitError (verified on Telethon 1.46), so
+#: catching the base also covers any sibling Telethon adds later. Prefer
+#: catching this tuple over ``errors.FloodWaitError`` alone.
+FLOOD_ERRORS: tuple[type[Exception], ...] = (errors.FloodError,)
+
+#: Retries of one delete batch after a flood wait before it is given up on.
+_MAX_BATCH_FW_RETRIES = 5
 
 
 def flood_seconds(exc: BaseException) -> int:
@@ -254,9 +263,14 @@ async def safe_delete(
         errors.ChatAdminRequiredError,
         errors.UserAdminInvalidError,
         errors.ChatWriteForbiddenError,
-        errors.RPCError,
     ) as exc:
         log.debug("safe_delete: permission denied — %s", exc)
+        return False
+    except errors.RPCError as exc:
+        # Any other Telegram rejection (MESSAGE_ID_INVALID, ...) — not a
+        # permission problem, so it must not be reported as one.
+        log.debug("safe_delete: Telegram rejected the delete (%s) — %s",
+                  type(exc).__name__, exc)
         return False
     except Exception as exc:
         log.error("safe_delete: unexpected error — %s", exc)
@@ -310,7 +324,12 @@ async def batch_delete(
     delete rights.
 
     Falls back to one-by-one deletion via ``safe_delete()`` if a batch
-    raises a non-FloodWait exception.
+    raises a non-flood, non-connection exception. If the connection itself
+    is lost (``ConnectionError`` / ``TimeoutError``) the whole operation
+    stops at once and returns what was deleted so far — retrying message by
+    message on a dead link only produces one failing call per message.
+    A batch that is still flood-limited after ``_MAX_BATCH_FW_RETRIES``
+    attempts is skipped (logged with its size).
 
     Args:
         client:     Active ``TelegramClient``.
@@ -328,7 +347,6 @@ async def batch_delete(
         Deleted 5 messages
     """
     deleted = 0
-    _MAX_BATCH_FW_RETRIES = 5
     for i in range(0, len(ids), batch_size):
         batch = ids[i : i + batch_size]
 
@@ -366,7 +384,8 @@ async def batch_delete(
                     # up to a cap, honoring each new wait.
                     log.error(
                         "batch_delete: FloodWait retry cap (%d) exceeded — "
-                        "skipping remaining batch.", _MAX_BATCH_FW_RETRIES,
+                        "skipping %d message(s) of this batch.",
+                        _MAX_BATCH_FW_RETRIES, len(batch),
                     )
                     break
                 wait = flood_seconds(exc)
@@ -375,6 +394,12 @@ async def batch_delete(
                     wait, attempt, _MAX_BATCH_FW_RETRIES,
                 )
                 await asyncio.sleep(wait)
+            except (ConnectionError, TimeoutError) as exc:
+                log.error(
+                    "batch_delete: connection lost (%s) — stopping after %d deleted.",
+                    exc, deleted,
+                )
+                return deleted
             except Exception as exc:
                 log.error("batch_delete: batch failed (%s) — one-by-one fallback.", exc)
                 for mid in batch:
@@ -417,8 +442,9 @@ async def leave_dialog(client, entity) -> None:
 
 # ── Media type predicates ─────────────────────────────────────────────────────
 #
-# Performance-critical: these are called thousands of times per clear/forward
-# operation. Using isinstance() is ~100x faster than try/except or getattr().
+# Called for every message of a clear/forward operation, so they stay plain
+# isinstance() checks (measured: classify_message() costs ~1-2 microseconds
+# per message, so nothing here needs further optimisation).
 
 def is_photo(media) -> bool:
     """
@@ -750,7 +776,9 @@ def get_file_extension(media) -> str | None:
     """
     Extract the lowercase file extension from a document attribute.
 
-    Returns a string like ``".pdf"`` or ``None`` if not available.
+    Returns a string like ``".pdf"`` or ``None`` if not available. A name
+    without a real extension (``"noext"``, ``"file."``, a dot-file such as
+    ``".bashrc"``) yields ``None``.
 
     Example:
         >>> get_file_extension(msg.media)
@@ -760,9 +788,9 @@ def get_file_extension(media) -> str | None:
         return None
     for attr in media.document.attributes:
         if isinstance(attr, DocumentAttributeFilename):
-            parts = attr.file_name.rsplit(".", 1)
-            if len(parts) == 2:
-                return f".{parts[1].lower()}"
+            ext = posixpath.splitext(attr.file_name)[1]
+            if len(ext) > 1:
+                return ext.lower()
     return None
 
 
@@ -770,7 +798,7 @@ def get_file_size(size_bytes: int | None) -> str:
     """
     Format *size_bytes* as a human-readable string (e.g. ``"1.23 MB"``).
 
-    Returns ``"Unknown"`` for ``None`` input.
+    Returns ``"Unknown"`` for ``None`` or a negative size.
 
     Example:
         >>> get_file_size(1048576)
@@ -780,21 +808,21 @@ def get_file_size(size_bytes: int | None) -> str:
         >>> get_file_size(None)
         'Unknown'
     """
-    if size_bytes is None:
+    if size_bytes is None or size_bytes < 0:
         return "Unknown"
     if size_bytes == 0:
         return "0 B"
     units = ["B", "KB", "MB", "GB", "TB"]
-    idx   = min(int(math.floor(math.log(size_bytes, 1024))), len(units) - 1)
-    val   = round(size_bytes / math.pow(1024, idx), 2)
-    # v3.0.11 fix: rounding can push val up to (or past) 1024 for a size
-    # right at a unit boundary — e.g. 1048575 bytes is 1023.999... KB,
-    # which rounds to 1024.0 and used to display as "1024.0 KB" instead
-    # of bumping to the next unit. Re-check and bump if needed so the
-    # displayed value always stays below 1024.
+    idx = 0
+    while idx < len(units) - 1 and size_bytes >= 1024 ** (idx + 1):
+        idx += 1
+    val = round(size_bytes / 1024 ** idx, 2)
+    # Rounding can push the value up to 1024.0 right at a unit boundary
+    # (1048575 bytes is 1023.999... KB): bump to the next unit so the
+    # displayed number always stays below 1024.
     if val >= 1024 and idx < len(units) - 1:
         idx += 1
-        val = round(size_bytes / math.pow(1024, idx), 2)
+        val = round(size_bytes / 1024 ** idx, 2)
     return f"{val} {units[idx]}"
 
 
@@ -830,7 +858,8 @@ def read_json_file(path: Path) -> tuple[dict | None, Exception | None]:
                          indicates real corruption rather than an
                          expected missing-file state.
 
-    Never raises.
+    Never raises — including for a file that is not valid UTF-8 text.
+    A UTF-8 BOM is accepted.
 
     v3.2.2 (B-04): a file whose contents are valid JSON but NOT an object
     (``[]``, ``"text"``, ``42``, ``true``, ``null``) used to be returned as
@@ -854,8 +883,11 @@ def read_json_file(path: Path) -> tuple[dict | None, Exception | None]:
     if not path.exists():
         return None, None
     try:
-        raw = path.read_text(encoding="utf-8")
-    except OSError as exc:
+        # utf-8-sig: also accepts a file saved WITH a BOM (older Notepad).
+        # UnicodeDecodeError is a ValueError, so a UTF-16/ANSI file is
+        # reported as corruption instead of raising.
+        raw = path.read_text(encoding="utf-8-sig")
+    except (OSError, ValueError) as exc:
         return None, exc
     try:
         data = json.loads(raw)
@@ -870,21 +902,36 @@ def read_json_file(path: Path) -> tuple[dict | None, Exception | None]:
     return data, None
 
 
+def _replace_with_retry(src: str, dst: Path) -> None:
+    """``os.replace`` with a few short retries on Windows, where an antivirus
+    scanner or another reader briefly holding *dst* raises PermissionError."""
+    attempts = 5 if sys.platform == "win32" else 1
+    for attempt in range(attempts):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt == attempts - 1:
+                raise
+            time.sleep(0.05 * (attempt + 1))
+
+
 def write_json_file_atomic(
     path: Path,
     data: dict,
     *,
     indent: int = 4,
     tmp_suffix: str = ".tmp",
+    mode: int = 0o600,
 ) -> Exception | None:
     """
     Atomically write *data* as JSON to *path*.
 
-    Writes to a sibling temp file first (``path.with_suffix(tmp_suffix)``),
-    then renames it over *path*. This prevents a crash mid-write from ever
-    leaving a truncated/corrupted settings file — a partial write only ever
-    touches the temp file; the real file is replaced in one atomic
-    filesystem operation.
+    The payload is written to a UNIQUE temp file in the same directory
+    (``.<name>.<random><tmp_suffix>``), flushed and ``fsync``-ed, then renamed
+    over *path* in one atomic filesystem operation — a crash or power loss can
+    never leave a truncated or empty settings file, and concurrent writers
+    never share a temp file. The temp file is removed on any failure.
 
     Creates *path*'s parent directory if it doesn't exist yet.
 
@@ -894,31 +941,48 @@ def write_json_file_atomic(
         indent:     `json.dumps` indent (default matches most callers; pass
                     `indent=2` for the more compact style a couple of
                     modules use for smaller cache-style files).
-        tmp_suffix: Suffix for the temp file, applied via `Path.with_suffix`.
-                    Override this if *path* already has meaningful dots in
-                    its name that plain `.with_suffix(".tmp")` would clobber,
-                    or to keep an existing distinct temp-file naming
-                    convention (e.g. join_left.py's invite cache uses
-                    ``.cache.tmp`` to keep it visually distinct from its
-                    main settings file's own temp file).
+        tmp_suffix: Suffix of the temp file's name (kept for compatibility;
+                    the name is unique either way, so two files that share a
+                    stem can no longer collide).
+        mode:       POSIX permission bits of the written file. Default
+                    ``0o600`` (owner only): these files hold account settings
+                    and sometimes credentials. Ignored on Windows.
 
     Returns:
         ``None`` on success, or the exception on failure. Never raises.
-        (v3.2.0: this used to catch only ``OSError`` while promising "never
-        raises" — a non-serializable value made ``json.dumps`` raise ``TypeError``
-        / ``ValueError`` straight through to the caller. Those are now returned
-        like any other failure; the serialization happens BEFORE the temp file
-        is touched, so a bad value can never damage the existing file.)
+        Serialization happens BEFORE any file is touched, so a
+        non-serializable value can never damage the existing file.
     """
+    tmp_name: str | None = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         payload = json.dumps(data, ensure_ascii=False, indent=indent)
-        tmp_path = path.with_suffix(tmp_suffix)
-        tmp_path.write_text(payload, encoding="utf-8")
-        tmp_path.replace(path)
+        fd, tmp_name = tempfile.mkstemp(
+            dir=path.parent, prefix=f".{path.name}.", suffix=tmp_suffix,
+        )
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if sys.platform != "win32":
+            os.chmod(tmp_name, mode)
+        _replace_with_retry(tmp_name, path)
+        tmp_name = None  # now owned by *path*
+        if sys.platform != "win32":
+            # Best effort: persist the rename itself across a power loss.
+            with contextlib.suppress(OSError):
+                dir_fd = os.open(path.parent, os.O_RDONLY)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
         return None
     except (OSError, TypeError, ValueError) as exc:
         return exc
+    finally:
+        if tmp_name is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name)
 
 
 # ── Entity/user formatting (v3.0.10) ─────────────────────────────────────────
@@ -931,18 +995,23 @@ def write_json_file_atomic(
 
 def truncate(text: str, n: int) -> str:
     """
-    Truncate *text* to at most *n* characters, appending an ellipsis (…) if
-    it was actually cut. Safe for ``None``/empty input.
+    Truncate *text* so the result is at most *n* characters long — the
+    ellipsis (…) counts toward the limit — appending it only if the text was
+    actually cut. Safe for ``None``/empty input; ``n <= 0`` gives ``""``.
 
     Example:
         >>> truncate("hello world", 5)
-        'hello…'
+        'hell…'
         >>> truncate("hi", 5)
         'hi'
     """
     if not text:
         return text or ""
-    return text[:n] + ("…" if len(text) > n else "")
+    if n <= 0:
+        return ""
+    if len(text) <= n:
+        return text
+    return text[: n - 1] + "…"
 
 
 def format_user_flags(user, *, include_self: bool = False) -> list[str]:
@@ -992,7 +1061,8 @@ def format_user_status(status) -> list[str]:
 
     Handles ``UserStatusOnline`` (with expiry, if present),
     ``UserStatusOffline`` (with last-seen time, if the target's privacy
-    settings expose it), ``UserStatusRecently``, and falls back to a generic
+    settings expose it), ``UserStatusRecently`` / ``LastWeek`` /
+    ``LastMonth`` / ``Empty``, and falls back to a generic
     label for any other/unknown status type. Returns an empty list for
     ``None`` — this is the normal "status hidden by privacy settings" case
     and is not treated as an error anywhere that calls this helper.
@@ -1029,6 +1099,12 @@ def format_user_status(status) -> list[str]:
             lines.append("• **آخرین بازدید:** نامشخص")
     elif isinstance(status, UserStatusRecently):
         lines.append("• **آخرین بازدید:** اخیراً")
+    elif isinstance(status, UserStatusLastWeek):
+        lines.append("• **آخرین بازدید:** طی هفتهٔ گذشته")
+    elif isinstance(status, UserStatusLastMonth):
+        lines.append("• **آخرین بازدید:** طی ماه گذشته")
+    elif isinstance(status, UserStatusEmpty):
+        lines.append("• **آخرین بازدید:** نامشخص")
     else:
         status_name = type(status).__name__.replace("UserStatus", "")
         lines.append(f"• **وضعیت:** {status_name}")
@@ -1115,6 +1191,22 @@ class EntityResolutionError(Exception):
         self.detail = detail or user_message
 
 
+#: Placeholders Telegram returns for an ID it will not (or cannot) describe.
+_UNUSABLE_ENTITY_TYPES = (UserEmpty, ChatEmpty, ChannelForbidden, ChatForbidden)
+
+
+def _is_usable_entity(entity) -> bool:
+    return entity is not None and not isinstance(entity, _UNUSABLE_ENTITY_TYPES)
+
+
+def _first_usable(candidates):
+    """First real entity in *candidates* (a list or None), else None."""
+    for candidate in candidates or ():
+        if _is_usable_entity(candidate):
+            return candidate
+    return None
+
+
 async def resolve_entity_by_id(client, raw_id: int):
     """
     Resolve a bare numeric ID (as typed by a human — user ID, basic-group
@@ -1152,6 +1244,15 @@ async def resolve_entity_by_id(client, raw_id: int):
         clear, actionable Persian message instead of letting a raw
         Telethon ``ValueError``/RPC error reach the end user.
 
+    Order of attempts (cheapest and most reliable first): Telethon's own
+    entity cache (``get_entity``), then — only when that misses — explicit
+    ``Get*Request`` calls matching the ID's shape: a ``-100``-prefixed ID is
+    a channel/supergroup only; any other negative ID is tried as an
+    internal channel ID and as a basic group; a positive ID as a user. A
+    result that is an "empty"/"forbidden" placeholder (``UserEmpty``,
+    ``ChatEmpty``, ``ChannelForbidden``, ``ChatForbidden``) is not a
+    resolution and is skipped; ``0`` is rejected without any request.
+
     What it still cannot do: conjure an ``access_hash`` for a private
     entity this account has never legitimately encountered. That case
     still fails — deliberately — with a helpful message rather than a
@@ -1173,46 +1274,67 @@ async def resolve_entity_by_id(client, raw_id: int):
     """
     attempts_detail: list[str] = []
 
-    # ── Strategy 1: channel/supergroup, public "-100…" form or raw form ──
-    #
-    # Public channel IDs are conventionally shown/typed as -100XXXXXXXXXX.
-    # Telethon's *internal* channel ID is the positive XXXXXXXXXX part.
-    # We try both interpretations if the ID is negative and long enough to
-    # plausibly be a -100-prefixed channel ID.
+    if raw_id == 0:
+        raise EntityResolutionError(
+            user_message="⚠️ شناسهٔ `0` معتبر نیست. یک شناسهٔ عددی یا `@username` وارد کنید.",
+            detail="raw_id is 0",
+        )
+
+    # ── Strategy 0: Telethon's own cache — costs nothing when it misses
+    # (no network is touched for an unknown bare int) and, on a hit, uses the
+    # real access_hash that the explicit requests below cannot have. ──
+    try:
+        cached = await client.get_entity(raw_id)
+        if _is_usable_entity(cached):
+            return cached
+        attempts_detail.append(f"get_entity({raw_id}): empty/forbidden placeholder")
+    except FLOOD_ERRORS:
+        raise
+    except Exception as exc:
+        attempts_detail.append(f"get_entity({raw_id}): {exc}")
+
     if raw_id < 0:
         str_id = str(raw_id)
-        candidates: list[int] = []
-        if str_id.startswith("-100"):
-            stripped = str_id[4:]
-            if stripped:
-                candidates.append(int(stripped))
-        # Also try the raw magnitude in case it's already the internal
-        # (non-prefixed) channel ID form.
         magnitude = -raw_id
-        if magnitude not in candidates:
-            candidates.append(magnitude)
+        channel_ids: list[int] = []
+        try_basic_group = False
+        if str_id.startswith("-100"):
+            # Public channel/supergroup form: the internal ID is what follows.
+            if str_id[4:]:
+                channel_ids.append(int(str_id[4:]))
+        else:
+            # Plain negative: an internal channel ID typed with a minus sign,
+            # or a legacy basic group.
+            channel_ids.append(magnitude)
+            try_basic_group = True
 
-        for channel_id in candidates:
+        # ── Strategy 1: channel/supergroup ──
+        for channel_id in channel_ids:
             try:
                 result = await client(GetChannelsRequest(
                     id=[InputChannel(channel_id=channel_id, access_hash=0)]
                 ))
-                if result and getattr(result, "chats", None):
-                    return result.chats[0]
+                found = _first_usable(getattr(result, "chats", None))
+                if found is not None:
+                    return found
+                attempts_detail.append(f"channel({channel_id}): no usable result")
             except FLOOD_ERRORS:
                 raise
             except Exception as exc:
                 attempts_detail.append(f"channel({channel_id}): {exc}")
 
-        # ── Strategy 2: basic (non-super) group — plain negative ID ──
-        try:
-            result = await client(GetChatsRequest(id=[magnitude]))
-            if result and getattr(result, "chats", None):
-                return result.chats[0]
-        except FLOOD_ERRORS:
-            raise
-        except Exception as exc:
-            attempts_detail.append(f"chat({magnitude}): {exc}")
+        # ── Strategy 2: basic (non-super) group ──
+        if try_basic_group:
+            try:
+                result = await client(GetChatsRequest(id=[magnitude]))
+                found = _first_usable(getattr(result, "chats", None))
+                if found is not None:
+                    return found
+                attempts_detail.append(f"chat({magnitude}): no usable result")
+            except FLOOD_ERRORS:
+                raise
+            except Exception as exc:
+                attempts_detail.append(f"chat({magnitude}): {exc}")
 
     else:
         # ── Strategy 3: user — positive ID ──
@@ -1220,23 +1342,14 @@ async def resolve_entity_by_id(client, raw_id: int):
             result = await client(GetUsersRequest(
                 id=[InputUser(user_id=raw_id, access_hash=0)]
             ))
-            if result:
-                return result[0]
+            found = _first_usable(result)
+            if found is not None:
+                return found
+            attempts_detail.append(f"user({raw_id}): no usable result")
         except FLOOD_ERRORS:
             raise
         except Exception as exc:
             attempts_detail.append(f"user({raw_id}): {exc}")
-
-    # ── Last resort: give Telethon's own cache-based resolver a try too —
-    # covers the case where this ID *is* already cached (e.g. the account
-    # recently interacted with it), which the explicit attempts above
-    # don't specifically special-case. ──
-    try:
-        return await client.get_entity(raw_id)
-    except FLOOD_ERRORS:
-        raise
-    except Exception as exc:
-        attempts_detail.append(f"get_entity({raw_id}): {exc}")
 
     log.debug(
         "resolve_entity_by_id(%s) failed after %d attempt(s): %s",

@@ -1,7 +1,7 @@
 # Changelog
 
 All notable changes to this project are documented here.
-Format follows [Semantic Versioning](https://semver.org): **MAJOR.MINOR.PATCH**
+Format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html): **MAJOR.MINOR.PATCH**
 
 ---
 
@@ -72,6 +72,55 @@ Format follows [Semantic Versioning](https://semver.org): **MAJOR.MINOR.PATCH**
 - **README updates**: Account Management CLI section with process lock rules; Worker egress IP limitation documented.
 - **CHANGELOG.md**: Comprehensive phase-by-phase documentation.
 
+### 🔧 Fixed — Launcher Scripts (install.sh, update.sh, run.bat)
+- **install.sh** (~1635 → ~710 lines): Complete rewrite with single linear migration (no 8-phase state machine), verified `cp -a` + `diff -r`, auto lock cleanup via EXIT trap, `.env` copied to repo root, prompts read `/dev/tty` (works under `curl | bash`), bot detection by cwd comparison.
+- **update.sh**: No `git reset --hard` anywhere (uses `git stash` for local edits, backup branch for local-only commits, `reset --keep` for branch move); real `--force` / `--yes` flags; auto rollback on pip/syntax failure; venv rebuilt on Python upgrade (Termux); re-executes after pull so new logic applies immediately; ~20 `git` spawns → 3; pip/syntax only when `requirements.txt` changed.
+- **run.bat** (Windows): New `update [--check]` (fast-forward, data backup via tar, rollback, syntax check); fixed `reinstall` (rebuilds `.venv` + force-reinstalls, was broken `iex` of bash script); Python detection: `.venv\Scripts\python.exe` → `python` → `py -3` (enforces ≥3.11); no 8-arg limit; returns exit code in CLI mode; ASCII-only output.
+- **Generated `teleweave` launcher** (Termux/Linux): `run` with wake-lock + crash auto-restart (backoff 3→60s); `start|stop|restart|status|logs [-f]` background mode; `doctor` health check; `backup`; `update --check|--force|--rollback|--reinstall-deps|--recreate-venv|--upgrade-deps`; permissions hardening (accounts/ 700, data/ 700, .env 600); update lock.
+
+### 🔧 Fixed — Python Root Launchers (`add_account.py`, `settings.py`)
+- **Help works without dependencies**: Arguments checked before any project import; `python add_account.py help` / `python settings.py --help` are instant and never fail with `ModuleNotFoundError`.
+- **Python version guard**: Both launchers exit immediately with a clear message if Python < 3.11 (previously failed with obscure syntax errors deep in the package).
+- **Clean ImportError handling**: Short message with Python path and fix command (`teleweave update --reinstall-deps` / `run.bat reinstall`); full traceback only with `TELEWEAVE_DEBUG=1`.
+- **Ctrl+C during import**: Exits quietly with code 130 (no traceback).
+- **Unknown arguments rejected**: `add_account.py --foo` prints usage and exits 2 (previously silently opened menu).
+- **Help text synchronized**: Matches real CLI menus (number + Enter input, 2FA configuration, trash on remove, Active/Standby verification).
+- **Code restructured**: Single `_run()` function, one `sys.exit()`, lazy import only when actually executing.
+
+### 🔧 Fixed — Connection Settings Manager (`Userbot/settings_menu/cli.py`)
+- **SOCKS5 test actually tests the proxy**: Previously only did a raw TCP connect to Telegram's DC (bypassing the proxy). Now reaches the proxy server, then performs a real SOCKS5 handshake through it with saved credentials to the Telegram DC — distinguishing server unreachable / authentication failed / proxy blocks Telegram.
+- **SOCKS5 password no longer printed**: The `Password (optional)` prompt now shows `[saved]` instead of the actual value.
+- **`data/connection.json` owner-only permissions**: Written with `0o600` on POSIX (was world-readable); best-effort chmod via `_restrict_permissions`.
+- **Saved values can be cleared**: Typing `-` in Username/Password prompts now clears them (was: Enter kept old value, contradicting "leave both empty").
+- **`set-socks5 <host>` uses the provided host**: Previously ignored command-line host and re-prompted; now uses given values and only asks for missing ones.
+- **Honest exit codes**: `0` = ok, `1` = save/test failed or input cancelled, `2` = bad arguments, `130` = interrupted. Previously `test` failure and save failure both exited `0`.
+- **Closed stdin handled cleanly**: `set-socks5 </dev/null`, cron, piped input now show a clean message and exit `1` instead of crashing.
+- **Menu actions isolated**: One failing action no longer closes the whole menu with a traceback; errors are reported and the menu continues.
+- **Ctrl+C at text prompt cancels immediately**: Previously swallowed until Enter (asyncio SIGINT handler can't interrupt blocking `input()`).
+- **Worker domain prompt text matches behavior**: Enter keeps saved domain, `q` cancels; with no domain saved, Enter cancels (was: "empty input cancels" while Enter re-applied saved domain).
+- **Arrow/function keys no longer break input**: Swallowed cleanly on Windows/Linux instead of leaking garbage into next prompt.
+- **Corrupt `connection.json` warning**: Visible warning when `data/connection.json` is invalid JSON or has unknown mode (was: silently fell back to Direct, looking like settings reset).
+- **Colors only on real TTY**: Respects `NO_COLOR`, piped output free of ANSI codes; Windows ANSI via console API instead of spawning `os.system("")`.
+- **Command-line password warning**: Warns that a SOCKS5 password on CLI is visible in process lists/shell history; interactive prompt is the private way.
+
+### 🔧 Fixed — Helpers (`Userbot/helpers/utils.py`)
+- **`read_json_file` never raises**: Non-UTF-8 files (e.g. UTF-16 / ANSI saved by Notepad) now return `(None, exc)` instead of raising `UnicodeDecodeError`; UTF-8 BOM files are read normally.
+- **`truncate(text, n)` counts the ellipsis**: Result is at most `n` characters (was `n+1`); `n <= 0` returns `""`.
+- **`write_json_file_atomic` hardened**: Unique temp file per target (`.<name>.<random><tmp_suffix>`), `fsync` before atomic rename, temp file removed on every failure, Windows rename retry on `PermissionError`, default permissions `0o600` (owner-only) on POSIX; pass `mode=0o644` to keep old permissions.
+- **`resolve_entity_by_id`**: Telethon's own cache is tried first; `-100…` IDs cost one request instead of three; `0` is rejected without any request; `UserEmpty` / `ChatEmpty` / `ChannelForbidden` / `ChatForbidden` placeholders are skipped instead of returned as resolved entities.
+- **`batch_delete`**: Connection loss (`ConnectionError` / `TimeoutError`) stops immediately and returns the partial count instead of retrying every message one-by-one; flood-retry cap logs the skipped batch size.
+- **`safe_delete`**: Real permission errors keep the "permission denied" label; other `RPCError`s are reported by their actual type.
+- **`format_user_status`**: `LastWeek` / `LastMonth` / `Empty` statuses are now localized in Persian instead of raw English class names.
+- **`get_file_size`**: Negative size returns `"Unknown"` instead of raising `ValueError`; output for all valid sizes unchanged.
+- **`get_file_extension`**: Names like `file.` or dot-files like `.bashrc` now return `None` instead of `"."` / `".bashrc"`.
+
+### ⚠️ Behaviour changes — `utils.py`
+- `truncate` output is one character shorter than before; the 4096 limit is now truly respected.
+- JSON files written through `write_json_file_atomic` are **owner-only (600)** on POSIX by default.
+- Each write performs an `fsync` (a few milliseconds on phone storage).
+- Temp-file naming changed to `.<name>.<random><tmp_suffix>`.
+- `FLOOD_ERRORS` is now `(errors.FloodError,)` — covers any future flood subclass Telethon adds.
+
 ### 🗑️ Removed
 - Dashboard package: `Userbot/modules_extra/packages/dashboard/` (FastAPI, EventBus, SharedState, templates, routes)
 - Dashboard tests: `tests/test_dashboard.py`
@@ -140,30 +189,15 @@ Format follows [Semantic Versioning](https://semver.org): **MAJOR.MINOR.PATCH**
 
 ## [3.2.14] — 2026-12-01
 
-**Source:** AI + project owner — Phase 0: Root-cause mitigation & noise reduction for session rotation system.
+**Source:** AI + project owner — Phase 0: Root-cause mitigation & noise reduction for session rotation system + File format filtering for `clearer` module.
 
-### 🔧 Fixed
+### 🔧 Fixed — Session Rotation Phase 0
 - **Process lock** (`core/process_lock.py`): Exclusive flock/msvcrt lock on `data/teleweave.lock` at startup prevents duplicate instances — likely root cause of simultaneous `AuthKeyDuplicatedError` across accounts.
 - **Auth-loss log spam** (`core/reconnector.py`): Log `AuthKeyDuplicatedError` / `UnauthorizedError` at ERROR **once per outage**, then demote to DEBUG; skip dead-key dial attempts while auth state is LOST.
 - **CLI field preservation** (`account_management/cli.py`): Edit flow now reads-modifies-writes and preserves unknown keys (`backup_session_string`, `two_fa_password`, `session_state`, `rotation`).
 - **Staggered account start** (`app/composition_root.py`): ≥2 s delay between account startups to avoid thundering herd on Telegram.
 
-### 📦 Added
-- `core/process_lock.py` — Single-instance lock (POSIX flock / Windows msvcrt), auto-released on process death.
-- `RotationSettings` dataclass in `config/models.py` (additive, default disabled = v1 behavior).
-- Optional `rotation` dict in `account.json` — ignored by v3.2.14, forward-compatible.
-
-### 🎯 Phase 0 Goal
-Measure `AuthKeyDuplicatedError` rate for one week **before** building rotation machinery. If rate drops to ~0, the lock alone solved the root cause (overlapping processes).
-
----
-
-## [3.2.14] — 2026-12-01
-
-**Source:** AI + project owner — File format filtering for `clearer` module.
-
 ### ✨ Added — File Format Filtering for `clear file`
-
 New syntax to filter `file` type by extension:
 
 - **Include mode** (square brackets): `clear file[zip]`, `clear file[zip,pdf]`
@@ -178,13 +212,21 @@ New syntax to filter `file` type by extension:
 - Combines with other types and scopes: `clear file[zip] txt self`
 - Backward compatible: `clear file` (no args) still deletes all files
 
+### 📦 Added
+- `core/process_lock.py` — Single-instance lock (POSIX flock / Windows msvcrt), auto-released on process death.
+- `RotationSettings` dataclass in `config/models.py` (additive, default disabled = v1 behavior).
+- Optional `rotation` dict in `account.json` — ignored by v3.2.14, forward-compatible.
+- `FileFormatFilter` dataclass in `filters.py`
+- Extended command parser in `handlers.py` with two-phase validation
+
 ### 📝 Updated
 - `clearer` module help texts (`help_text`, `help_extra`) with new syntax examples
 
 ### 🔧 Technical
-- Added `FileFormatFilter` dataclass in `filters.py`
-- Extended command parser in `handlers.py` with two-phase validation
 - Applied extension check in scan loop using existing `get_file_extension()`
+
+### 🎯 Phase 0 Goal
+Measure `AuthKeyDuplicatedError` rate for one week **before** building rotation machinery. If rate drops to ~0, the lock alone solved the root cause (overlapping processes).
 
 ---
 

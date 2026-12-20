@@ -1,1635 +1,709 @@
 #!/usr/bin/env bash
 #
-# install.sh — Safe installer / updater for TeleWeave/Userbot.
+# install.sh — installer for TeleWeave/Userbot (Termux first; Debian/Ubuntu supported).
 #
-# Usage:
 #   curl -fsSL https://raw.githubusercontent.com/parhamghahremani/TeleWeave/main/install.sh | bash
+#   bash install.sh [options]
 #
-# Existing installations are updated with a fast-forward-only Git merge.
-# Local commits are never discarded, and protected user-data paths are checked
-# before and after syncing.
+# What it does (only the missing parts are done, so re-running is cheap and safe):
+#   1. Installs git / Python (Termux: pkg, Debian/Ubuntu: apt) if they are missing.
+#   2. One-time migration of an old ~/userbot_own install (accounts, data, .env).
+#   3. Clones the repository to ~/TeleWeave.
+#   4. Hands over to update.sh, which builds .venv, installs dependencies,
+#      checks syntax and (re)creates the `teleweave` launcher.
+#
+# Options:
+#   --dir PATH         Install location (default: ~/TeleWeave, env TELEWEAVE_DIR).
+#   --repo-url URL     Repository to clone (env TELEWEAVE_REPO_URL).
+#   --branch NAME      Branch to clone (env TELEWEAVE_BRANCH; default: remote default).
+#   --no-pkg           Do not touch system packages (env TELEWEAVE_SKIP_PKG=1).
+#   --launcher-only    Only (re)write the `teleweave` launcher (used by update.sh).
+#   --force, -y        Passed to update.sh (no confirmation prompts).
+#   --quiet            Less output (with --launcher-only).
+#   -h, --help         Show this help.
+#
+# The script body lives in main(); nothing runs until the whole file has been
+# downloaded, so a truncated `curl | bash` can never execute half a script.
 
 set -Eeuo pipefail
+export GIT_TERMINAL_PROMPT=0
 
-# -----------------------------------------------------------------------------
-# Configuration
-# -----------------------------------------------------------------------------
-# REPO_URL can be overridden via environment variable or --repo-url argument
-REPO_URL="${REPO_URL:-https://github.com/parhamghahremani/TeleWeave.git}"
-REPO_NAME="TeleWeave"
-INSTALL_DIR="${HOME}/${REPO_NAME}"
+REPO_URL="${TELEWEAVE_REPO_URL:-https://github.com/parhamghahremani/TeleWeave.git}"
+BRANCH_OPT="${TELEWEAVE_BRANCH:-}"
+INSTALL_DIR="${TELEWEAVE_DIR:-}"
+STATE_DIR="${TELEWEAVE_STATE:-${HOME}/.teleweave}"
+LEGACY_DIR="${HOME}/userbot_own"
 LAUNCHER_NAME="teleweave"
+LAUNCHER_ALIAS="userbot"
 
-# Detect Termux (multiple indicators for reliability)
-if [[ -n "${PREFIX:-}" && "$PREFIX" == *"com.termux"* ]] && command -v pkg >/dev/null 2>&1; then
-  IS_TERMUX=true
-  PLATFORM="termux"
-  BIN_DIR="${PREFIX}/bin"
-elif [[ -n "${TERMUX_VERSION:-}" ]] && command -v pkg >/dev/null 2>&1; then
-  IS_TERMUX=true
-  PLATFORM="termux"
-  BIN_DIR="${PREFIX}/bin"
-elif [[ "$OSTYPE" == "msys" || "$OSTYPE" == "cygwin" || -n "${WINDIR:-}" ]]; then
-  IS_TERMUX=false
-  PLATFORM="windows"
-  BIN_DIR="${HOME}/.local/bin"
-else
-  IS_TERMUX=false
-  PLATFORM="linux"
-  BIN_DIR="${HOME}/.local/bin"
-fi
+SKIP_PKG="${TELEWEAVE_SKIP_PKG:-0}"
+LAUNCHER_ONLY=0
+QUIET=0
+UPDATE_ARGS=()
+PLATFORM="linux"
+BIN_DIR=""
+LOCK_HELD=""
+STAGING=""
 
-# -----------------------------------------------------------------------------
-# Output helpers
-# -----------------------------------------------------------------------------
-if [[ -t 1 ]]; then
+# ───────────────────────────────── output ────────────────────────────────────
+if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
   R=$'\033[0m'; B=$'\033[1m'; G=$'\033[32m'; Y=$'\033[33m'; E=$'\033[31m'; C=$'\033[36m'
 else
   R=""; B=""; G=""; Y=""; E=""; C=""
 fi
+log()  { [[ "$QUIET" == "1" ]] || printf '%b[install]%b %s\n' "$C" "$R" "$*"; }
+ok()   { [[ "$QUIET" == "1" ]] || printf '%b[  OK   ]%b %s\n' "$G" "$R" "$*"; }
+warn() { printf '%b[ WARN  ]%b %s\n' "$Y" "$R" "$*" >&2; }
+die()  { printf '%b[ FAIL  ]%b %s\n' "$E" "$R" "$*" >&2; exit 1; }
 
-log()  { printf '%b[install]%b %s\n' "$C" "$R" "$1"; }
-ok()   { printf '%b[ OK ]%b %s\n' "$G" "$R" "$1"; }
-warn() { printf '%b[WARN]%b %s\n' "$Y" "$R" "$1"; }
-die()  { printf '%b[FAIL]%b %s\n' "$E" "$R" "$1" >&2; exit 1; }
+on_error() {
+  local rc=$? line="${BASH_LINENO[0]:-?}"
+  printf '%b[ FAIL  ]%b install.sh stopped at line %s (exit %s).\n' "$E" "$R" "$line" "$rc" >&2
+}
+on_exit() {
+  local rc=$?
+  trap - EXIT ERR
+  [[ -n "$STAGING" ]] && rm -rf "$STAGING"
+  [[ -n "$LOCK_HELD" ]] && rm -rf "$LOCK_HELD"
+  exit "$rc"
+}
+trap on_error ERR
+trap on_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
-# -----------------------------------------------------------------------------
-# Portable utilities
-# -----------------------------------------------------------------------------
+usage() { sed -n '3,29p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 
-# Detect stat implementation (GNU vs BSD)
-_STAT_IMPL="unknown"
-if stat --version 2>&1 | head -1 | grep -q GNU; then
-  _STAT_IMPL="gnu"
-else
-  _STAT_IMPL="bsd"
-fi
-
-get_stat() {
-  local file="$1" format="$2"
-  if [[ "$_STAT_IMPL" == "gnu" ]]; then
-    case "$format" in
-      size) stat -c%s "$file" ;;
-      mtime) stat -c%Y "$file" ;;
-      perms) stat -c%a "$file" ;;
-    esac
-  else
-    case "$format" in
-      size) stat -f%z "$file" ;;
-      mtime) stat -f%m "$file" ;;
-      perms) stat -f%Lp "$file" ;;
-    esac
+# ───────────────────────────── platform & locking ────────────────────────────
+resolve_install_dir() {
+  local self=""
+  [[ -n "$INSTALL_DIR" ]] && return 0
+  if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
+    self="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+    if [[ -d "${self}/.git" && -f "${self}/update.sh" ]]; then INSTALL_DIR="$self"; return 0; fi
   fi
+  INSTALL_DIR="${HOME}/TeleWeave"
 }
 
-# Portable SHA256
-get_sha256() {
-  local file="$1"
-  if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum "$file" | cut -d' ' -f1
-  elif command -v shasum >/dev/null 2>&1; then
-    shasum -a 256 "$file" | cut -d' ' -f1
-  else
-    die "No SHA256 tool available (need sha256sum or shasum)"
-  fi
-}
-
-# Portable realpath
-get_realpath() {
-  local path="$1"
-  if command -v realpath >/dev/null 2>&1; then
-    realpath "$path"
-  elif command -v readlink >/dev/null 2>&1 && readlink -f "$path" 2>/dev/null; then
-    readlink -f "$path"
-  else
-    (cd "$(dirname "$path")" && printf '%s/%s\n' "$(pwd -P)" "$(basename "$path")")
-  fi
-}
-
-# Check required tools
-check_required_tools() {
-  local missing=()
-  for tool in git find cp mkdir rm mv date; do
-    command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
-  done
-  command -v sha256sum >/dev/null 2>&1 || command -v shasum >/dev/null 2>&1 || missing+=("sha256sum/shasum")
-  # pgrep/pidof are optional - we have fallbacks
-  [[ ${#missing[@]} -eq 0 ]] || die "Missing required tools: ${missing[*]}"
-}
-
-# -----------------------------------------------------------------------------
-# Migration Lock (concurrency protection)
-# -----------------------------------------------------------------------------
-MIGRATION_LOCK_DIR="${HOME}/.teleweave_migration.lock"
-MIGRATION_LOCK_PID=""
-
-acquire_migration_lock() {
-  local lock_dir="$1"
-  local max_wait=30
-  local waited=0
-
-  while true; do
-    if mkdir "$lock_dir" 2>/dev/null; then
-      # We got the lock
-      echo $$ > "${lock_dir}/pid"
-      echo "$(date -Iseconds)" > "${lock_dir}/started"
-      MIGRATION_LOCK_DIR="$lock_dir"
-      MIGRATION_LOCK_PID=$$
-      return 0
-    fi
-
-    # Lock exists, check if stale
-    local lock_pid=""
-    [[ -f "${lock_dir}/pid" ]] && lock_pid=$(cat "${lock_dir}/pid" 2>/dev/null || echo "")
-
-    if [[ -n "$lock_pid" ]] && kill -0 "$lock_pid" 2>/dev/null; then
-      # Process still alive
-      if [[ $waited -ge $max_wait ]]; then
-        die "Migration lock held by PID $lock_pid for ${max_wait}s. Another migration may be in progress. Wait or investigate manually."
-      fi
-      sleep 1
-      waited=$((waited + 1))
-      continue
-    else
-      # Stale lock - but don't auto-delete unknown locks
-      warn "Stale migration lock detected (PID: ${lock_pid:-unknown}). Not removing automatically."
-      die "Remove ${lock_dir} manually after verifying no migration is running, then retry."
-    fi
-  done
-}
-
-release_migration_lock() {
-  local lock_dir="$1"
-  local current_pid=$$
-  [[ -d "$lock_dir" ]] || return 0
-  local lock_pid=""
-  [[ -f "${lock_dir}/pid" ]] && lock_pid=$(cat "${lock_dir}/pid" 2>/dev/null || echo "")
-  if [[ "$lock_pid" == "$current_pid" ]]; then
-    rm -rf "$lock_dir"
-  else
-    warn "Not releasing lock owned by PID ${lock_pid:-unknown} (current: $current_pid)"
-  fi
-}
-
-# -----------------------------------------------------------------------------
-# Migration Marker (recovery support)
-# -----------------------------------------------------------------------------
-write_marker() {
-  local staging_dir="$1" stage="$2"
-  local marker="${staging_dir}/.migration_state"
-  {
-    echo "stage=${stage}"
-    echo "pid=${$}"
-    echo "timestamp=$(date -Iseconds)"
-    echo "legacy_path=${LEGACY_DIR:-}"
-    echo "backup_path=${BACKUP_DIR:-}"
-    echo "new_path=${INSTALL_DIR}"
-    echo "staging_path=${staging_dir}"
-  } > "$marker"
-}
-
-read_marker() {
-  local marker="$1"
-  [[ -f "$marker" ]] || return 1
-  local key value
-  while IFS='=' read -r key value; do
-    case "$key" in
-      stage) MARKER_STAGE="$value" ;;
-      pid) MARKER_PID="$value" ;;
-      timestamp) MARKER_TIMESTAMP="$value" ;;
-      legacy_path) MARKER_LEGACY_PATH="$value" ;;
-      backup_path) MARKER_BACKUP_PATH="$value" ;;
-      new_path) MARKER_NEW_PATH="$value" ;;
-      staging_path) MARKER_STAGING_PATH="$value" ;;
-    esac
-  done < "$marker"
-}
-
-# -----------------------------------------------------------------------------
-# Protected paths (user-owned data)
-# -----------------------------------------------------------------------------
-PROTECTED_PATHS=(
-  "Userbot/accounts" "Userbot/.env" "Userbot/data"
-)
-
-path_exists() {
-  [[ -e "$1" || -L "$1" ]]
-}
-
-protected_path_is_ignored() {
-  local rel="$1"
-  local unignored
-  unignored="$(git -C "$INSTALL_DIR" status --porcelain --untracked-files=all -- "$rel" 2>/dev/null || true)"
-  [[ -z "$unignored" ]]
-}
-
-assert_protected_paths_safe() {
-  local rel tracked
-  for rel in "${PROTECTED_PATHS[@]}"; do
-    tracked="$(git -C "$INSTALL_DIR" ls-files -- "$rel" "${rel%/}/" 2>/dev/null || true)"
-    if [[ -n "$tracked" ]]; then
-      printf '%s\n' "$tracked" | sed 's/^/       /' >&2
-      die "Protected user-data path '${rel}' is tracked by Git. Refusing to update because Git could modify or remove it."
-    fi
-    if path_exists "${INSTALL_DIR}/${rel}"; then
-      if ! protected_path_is_ignored "$rel"; then
-        die "Existing user data '${INSTALL_DIR}/${rel}' is not ignored by Git. Add a matching rule to .gitignore before updating; no files were changed."
-      fi
-    fi
-  done
-}
-
-assert_remote_does_not_track_protected_paths() {
-  local remote_ref="$1" rel remote_tracked
-  for rel in "${PROTECTED_PATHS[@]}"; do
-    remote_tracked="$(git -C "$INSTALL_DIR" ls-tree -r --name-only "$remote_ref" -- "$rel" "${rel%/}/" 2>/dev/null || true)"
-    if [[ -n "$remote_tracked" ]]; then
-      printf '%s\n' "$remote_tracked" | sed 's/^/       /' >&2
-      die "The remote branch contains files inside protected user-data path '${rel}'. Refusing to merge it."
-    fi
-  done
-}
-
-# -----------------------------------------------------------------------------
-# Platform packages
-# -----------------------------------------------------------------------------
-install_python_and_git() {
-  if $IS_TERMUX; then
-    log "Updating Termux package index..."
-    pkg update -y || warn "Termux package index update failed; continuing with installed package metadata."
-    log "Ensuring Python and Git are installed..."
-    # In Termux: python includes venv, pip is in python-pip
-    pkg install -y python git python-pip || die "Could not install Python and Git with pkg."
-  elif command -v apt-get >/dev/null 2>&1; then
-    local -a SUDO=()
-    if [[ "$EUID" -ne 0 ]]; then
-      command -v sudo >/dev/null 2>&1 || die "Package installation requires root or sudo."
-      SUDO=(sudo)
-    fi
-    log "Ensuring Python, venv support, pip, and Git are installed..."
-    "${SUDO[@]}" apt-get update || warn "apt-get update had issues; trying package installation anyway."
-    "${SUDO[@]}" apt-get install -y git python3 python3-venv python3-pip \
-      || die "Failed to install required packages via apt-get."
-  else
-    warn "Non-Debian Linux detected; assuming Python 3.11+, pip, and Git are installed."
-  fi
-
-  command -v git >/dev/null 2>&1 || die "git is not available on PATH. Install Git and re-run."
-  if command -v python3 >/dev/null 2>&1; then
-    PYTHON_BIN="python3"
-  elif command -v python >/dev/null 2>&1; then
-    PYTHON_BIN="python"
-  else
-    die "No Python interpreter found on PATH. Python 3.11+ is required."
-  fi
-}
-
-install_build_toolchain() {
-  if $IS_TERMUX; then
-    log "Installing native build tools for Termux..."
-    # Termux: python includes headers, libffi-dev -> libffi, libssl-dev -> openssl
-    pkg install -y clang make libffi openssl python \
-      || { warn "Could not install the Termux native build tools."; return 1; }
-  elif command -v apt-get >/dev/null 2>&1; then
-    local -a SUDO=()
-    if [[ "$EUID" -ne 0 ]]; then
-      command -v sudo >/dev/null 2>&1 || { warn "sudo is required to install build tools."; return 1; }
-      SUDO=(sudo)
-    fi
-    log "Installing native build tools for Debian/Ubuntu..."
-    "${SUDO[@]}" apt-get install -y build-essential libffi-dev libssl-dev python3-dev \
-      || { warn "Could not install build-essential and Python headers."; return 1; }
-  else
-    warn "No supported package manager found for native build tools."
-    return 1
-  fi
-}
-
-# -----------------------------------------------------------------------------
-# Existing repository sync — fast-forward only; never reset --hard.
-# -----------------------------------------------------------------------------
-read_version() {
-  local version_value="unknown"
-  if [[ -r "${INSTALL_DIR}/VERSION" ]]; then
-    version_value="$(<"${INSTALL_DIR}/VERSION")"
-  fi
-  printf '%s\n' "${version_value:-unknown}"
-}
-
-sync_existing_repository() {
-  local old_sha branch remote_ref ahead_count rel dirty_files
-  local -a EXISTING_PROTECTED_PATHS=()
-
-  old_sha="$(git -C "$INSTALL_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)"
-  log "Existing Git installation found at ${INSTALL_DIR}. Checking local changes..."
-
-  dirty_files="$(git -C "$INSTALL_DIR" status --porcelain --untracked-files=no 2>/dev/null || true)"
-  if [[ -n "$dirty_files" ]]; then
-    warn "Tracked local modifications were found:"
-    printf '%s\n' "$dirty_files" | sed 's/^/       /'
-
-    # Check for --force / -y flag (non-interactive mode)
-    if [[ "${UPDATE_FORCE:-0}" == "1" || "${FORCE:-0}" == "1" ]]; then
-      log "Forced mode enabled — discarding local changes and resetting to HEAD..."
-      git -C "$INSTALL_DIR" reset --hard HEAD \
-        || die "Failed to discard local changes."
-      ok "Local changes discarded."
-    else
-      # Interactive prompt (only if stdin is a TTY)
-      if [[ -t 0 ]]; then
-        printf '%b[PROMPT]%b Discard these local changes and reset to HEAD? [y/N]: ' "$Y" "$R" >&2
-        read -r REPLY
-        if [[ "$REPLY" =~ ^[Yy]$ ]]; then
-          log "Discarding local changes and resetting to HEAD..."
-          git -C "$INSTALL_DIR" reset --hard HEAD \
-            || die "Failed to discard local changes."
-          ok "Local changes discarded."
-        else
-          die "Update aborted. Local changes preserved. Commit or stash them, then re-run."
-        fi
-      else
-        # Non-TTY (CI, cron, pipe) — refuse by default
-        die "Tracked local modifications found. Non-interactive mode: refusing to discard. Use UPDATE_FORCE=1 or run interactively to force reset."
-      fi
-    fi
-  fi
-
-  assert_protected_paths_safe
-  for rel in "${PROTECTED_PATHS[@]}"; do
-    if path_exists "${INSTALL_DIR}/${rel}"; then
-      EXISTING_PROTECTED_PATHS+=("$rel")
-    fi
-  done
-
-  log "Fetching origin..."
-  git -C "$INSTALL_DIR" fetch --prune origin \
-    || die "git fetch failed. Check the network and the configured origin remote."
-
-  branch="$(git -C "$INSTALL_DIR" symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
-  [[ -n "$branch" ]] || die "The local repository is in detached-HEAD state. Check out its deployment branch before updating."
-  remote_ref="refs/remotes/origin/${branch}"
-  git -C "$INSTALL_DIR" show-ref --verify --quiet "$remote_ref" \
-    || die "Remote branch origin/${branch} does not exist. Refusing to guess another branch."
-
-  ahead_count="$(git -C "$INSTALL_DIR" rev-list --count "${remote_ref}..HEAD")"
-  if [[ "$ahead_count" != "0" ]]; then
-    die "Local branch '${branch}' has ${ahead_count} commit(s) not present on origin/${branch}. Push or intentionally reconcile them first; no local commits were discarded."
-  fi
-
-  assert_remote_does_not_track_protected_paths "$remote_ref"
-
-  log "Fast-forwarding to origin/${branch}..."
-  git -C "$INSTALL_DIR" merge --ff-only --no-edit "$remote_ref" \
-    || die "Fast-forward update failed. Git left the local branch intact; inspect the error and resolve it before retrying."
-
-  # Re-check after the merge: a remote .gitignore change must not silently
-  # remove protection for data that already existed on this device.
-  for rel in "${EXISTING_PROTECTED_PATHS[@]}"; do
-    if ! path_exists "${INSTALL_DIR}/${rel}"; then
-      die "Previously existing user data disappeared: ${INSTALL_DIR}/${rel}"
-    fi
-    if ! protected_path_is_ignored "$rel"; then
-      die "The updated .gitignore no longer protects '${rel}'. The data path still exists; fix .gitignore before proceeding."
-    fi
-  done
-
-  local new_sha
-  new_sha="$(git -C "$INSTALL_DIR" rev-parse --short HEAD)"
-  if [[ "$old_sha" == "$new_sha" ]]; then
-    ok "Repository is already up to date (${new_sha})."
-  else
-    ok "Repository fast-forwarded: ${old_sha} -> ${new_sha}."
-  fi
-}
-
-# -----------------------------------------------------------------------------
-# Special filesystem entry detection (symlinks, FIFOs, sockets, devices)
-# -----------------------------------------------------------------------------
-detect_special_entries() {
-  local src_path="$1" src_key="$2"
-  local special_found=false
-
-  # Symlinks
-  while IFS= read -r -d '' link; do
-    local target
-    target=$(readlink "$link" 2>/dev/null || echo "BROKEN")
-    local rel="${link#$src_path/}"
-    warn "SYMLINK detected in ${src_key}: ${rel} -> ${target}"
-    special_found=true
-  done < <(find "$src_path" -type l -print0 2>/dev/null)
-
-  # FIFOs, sockets, block devices, character devices
-  while IFS= read -r -d '' special; do
-    local ftype
-    ftype=$(stat -c%F "$special" 2>/dev/null || stat -f%HT "$special" 2>/dev/null || echo "unknown")
-    local rel="${special#$src_path/}"
-    warn "SPECIAL FILE in ${src_key}: ${rel} (${ftype})"
-    special_found=true
-  done < <(find "$src_path" \( -type p -o -type s -o -type b -o -type c \) -print0 2>/dev/null)
-
-  [[ "$special_found" == false ]] || die "Special filesystem entries detected in legacy data. Migration aborted for safety. Please resolve manually."
-}
-
-# -----------------------------------------------------------------------------
-# Active application detection
-# -----------------------------------------------------------------------------
-check_active_application() {
-  local pids=()
-
-  # Try pgrep first, then pidof, then ps fallback
-  if command -v pgrep >/dev/null 2>&1; then
-    # Look for teleweave launcher processes
-    mapfile -t pids < <(pgrep -f "teleweave.*run" 2>/dev/null || true)
-
-    # Look for python Userbot application processes
-    mapfile -t -O "${#pids[@]}" pids < <(pgrep -f "Userbot\.app\.application\|Userbot.*main\.py\|python.*main\.py" 2>/dev/null || true)
-
-    # Look for legacy userbot launcher
-    mapfile -t -O "${#pids[@]}" pids < <(pgrep -f "userbot.*run" 2>/dev/null || true)
-  elif command -v pidof >/dev/null 2>&1; then
-    # pidof matches exact command names, less flexible but works for teleweave
-    mapfile -t pids < <(pidof teleweave 2>/dev/null || true)
-    mapfile -t -O "${#pids[@]}" pids < <(pidof python 2>/dev/null || true)
-  else
-    # Fallback: use ps to find matching processes
-    mapfile -t pids < <(ps aux | grep -E "teleweave.*run|Userbot\.app\.application|Userbot.*main\.py|python.*main\.py|userbot.*run" | grep -v grep | awk '{print $2}' || true)
-  fi
-
-  if [[ ${#pids[@]} -gt 0 ]]; then
-    warn "Active TeleWeave/Userbot processes detected:"
-    for pid in "${pids[@]}"; do
-      local cmd
-      cmd=$(ps -p "$pid" -o pid= -o comm= -o args= 2>/dev/null | sed 's/^/  /' || echo "  PID $pid (details unavailable)")
-      # Sanitize: only show pid and command name, not full args
-      local pid_only comm_only
-      pid_only=$(echo "$cmd" | awk '{print $1}')
-      comm_only=$(echo "$cmd" | awk '{print $2}')
-      printf '  PID %s: %s\n' "$pid_only" "$comm_only"
-    done
-
-    if [[ -t 0 ]]; then
-      printf '\n%sActive application detected. Please stop the bot before migration.%s\n' "$Y" "$R"
-      printf 'Press Enter after stopping the application, or Ctrl+C to abort: '
-      IFS= read -r _ || exit 1
-
-      # Recheck after user confirmation
-      sleep 2
-      local pids2=()
-      if command -v pgrep >/dev/null 2>&1; then
-        mapfile -t pids2 < <(pgrep -f "teleweave.*run|Userbot\.app\.application|Userbot.*main\.py|python.*main\.py|userbot.*run" 2>/dev/null || true)
-      elif command -v pidof >/dev/null 2>&1; then
-        mapfile -t pids2 < <(pidof teleweave python 2>/dev/null || true)
-      else
-        mapfile -t pids2 < <(ps aux | grep -E "teleweave.*run|Userbot\.app\.application|Userbot.*main\.py|python.*main\.py|userbot.*run" | grep -v grep | awk '{print $2}' || true)
-      fi
-      if [[ ${#pids2[@]} -gt 0 ]]; then
-        die "Application still running. Please stop completely before migration."
-      fi
-
-      ok "Application stopped. Proceeding with migration."
-    else
-      die "Active application detected but running non-interactively. Stop the bot and re-run."
-    fi
-  fi
-}
-
-# -----------------------------------------------------------------------------
-# Safe file copy with zero-byte preservation
-# -----------------------------------------------------------------------------
-safe_copy_file() {
-  local src="$1" dst="$2"
-  local dst_dir
-  dst_dir=$(dirname "$dst")
-
-  mkdir -p "$dst_dir" || return 1
-
-  # cp -p preserves permissions, timestamps, ownership where supported
-  cp -p "$src" "$dst" 2>/dev/null || return 1
-
-  # Verify: destination exists as regular file
-  [[ -f "$dst" ]] || return 1
-
-  # Verify size matches (including zero)
-  local src_size dst_size
-  src_size=$(get_stat "$src" size)
-  dst_size=$(get_stat "$dst" size)
-  [[ "$src_size" -eq "$dst_size" ]] || return 1
-
-  # Verify checksum matches
-  local src_sum dst_sum
-  src_sum=$(get_sha256 "$src")
-  dst_sum=$(get_sha256 "$dst")
-  [[ "$src_sum" == "$dst_sum" ]] || return 1
-
-  return 0
-}
-
-safe_copy_dir() {
-  local src="$1" dst="$2"
-  local failed=false
-
-  mkdir -p "$dst" || return 1
-
-  # Copy all regular files (including hidden files) using find -print0
-  while IFS= read -r -d '' file; do
-    local rel="${file#$src/}"
-    local dst_file="${dst}/${rel}"
-
-    safe_copy_file "$file" "$dst_file" || {
-      warn "Copy failed: ${file} -> ${dst_file}"
-      failed=true
-    }
-  done < <(find "$src" -type f -print0 2>/dev/null)
-
-  [[ "$failed" == false ]] || return 1
-  return 0
-}
-
-# -----------------------------------------------------------------------------
-# Legacy detection and inspection with manifest
-# -----------------------------------------------------------------------------
-LEGACY_DIR="${HOME}/userbot_own"
-BACKUP_DIR="${INSTALL_DIR}.legacy_backup_$(date -u +%Y%m%d_%H%M%S)_$$"
-
-do_staged_migration() {
-  log "Starting staged migration from ${LEGACY_DIR} to ${INSTALL_DIR}"
-
-  # Acquire migration lock
-  acquire_migration_lock "${MIGRATION_LOCK_DIR}"
-
-  # Check for active application
-  check_active_application
-
-  # STAGING DIRECTORY
-  local STAGING_DIR="${HOME}/.teleweave_migration_staging_$$"
-  mkdir -p "${STAGING_DIR}"
-  write_marker "${STAGING_DIR}" "inspect"
-
-  # ---------------------------------------------------------------------------
-  # Phase 1: INSPECT - enumerate all legacy data sources
-  # ---------------------------------------------------------------------------
-  log "Inspecting legacy installation..."
-
-  declare -A LEGACY_SOURCES=()   # key -> absolute path
-  declare -a SOURCE_KEYS=()      # ordered keys for deterministic processing
-
-  # Package-internal layout (v3.2.9+)
-  if [[ -d "${LEGACY_DIR}/userbot_own/accounts" ]]; then
-    LEGACY_SOURCES["pkg:accounts"]="${LEGACY_DIR}/userbot_own/accounts"
-    SOURCE_KEYS+=("pkg:accounts")
-  fi
-  if [[ -d "${LEGACY_DIR}/userbot_own/data" ]]; then
-    LEGACY_SOURCES["pkg:data"]="${LEGACY_DIR}/userbot_own/data"
-    SOURCE_KEYS+=("pkg:data")
-  fi
-  if [[ -f "${LEGACY_DIR}/userbot_own/.env" ]]; then
-    LEGACY_SOURCES["pkg:env"]="${LEGACY_DIR}/userbot_own/.env"
-    SOURCE_KEYS+=("pkg:env")
-  fi
-
-  # Root-level layout (v3.2.7-3.2.8)
-  if [[ -d "${LEGACY_DIR}/accounts" ]]; then
-    LEGACY_SOURCES["root:accounts"]="${LEGACY_DIR}/accounts"
-    SOURCE_KEYS+=("root:accounts")
-  fi
-  if [[ -d "${LEGACY_DIR}/data" ]]; then
-    LEGACY_SOURCES["root:data"]="${LEGACY_DIR}/data"
-    SOURCE_KEYS+=("root:data")
-  fi
-  if [[ -f "${LEGACY_DIR}/.env" ]]; then
-    LEGACY_SOURCES["root:env"]="${LEGACY_DIR}/.env"
-    SOURCE_KEYS+=("root:env")
-  fi
-
-  # Check if legacy has .git (for backup purposes)
-  local legacy_has_git=false
-  [[ -d "${LEGACY_DIR}/.git" ]] && legacy_has_git=true
-
-  # Check for special entries in all sources
-  for src_key in "${SOURCE_KEYS[@]}"; do
-    local src_path="${LEGACY_SOURCES[$src_key]}"
-    [[ -d "$src_path" ]] && detect_special_entries "$src_path" "$src_key"
-  done
-
-  # ---------------------------------------------------------------------------
-  # Phase 2: BUILD MANIFEST - enumerate all files with checksums
-  # ---------------------------------------------------------------------------
-  log "Building migration manifest..."
-  write_marker "${STAGING_DIR}" "build_manifest"
-
-  declare -A FILE_MANIFEST=()  # dest_rel -> "src_key|size|mtime|checksum"
-  declare -A CONFLICTS=()      # dest_rel -> "src_key1|src_key2|type"
-
-  for src_key in "${SOURCE_KEYS[@]}"; do
-    local src_path="${LEGACY_SOURCES[$src_key]}"
-
-    if [[ -d "$src_path" ]]; then
-      # Directory: enumerate all regular files
-      while IFS= read -r -d '' file; do
-        local rel="${file#$src_path/}"
-        local dest_rel
-
-        case "$src_key" in
-          *:accounts) dest_rel="Userbot/accounts/${rel}" ;;
-          *:data)     dest_rel="Userbot/data/${rel}" ;;
-          *) continue ;;
-        esac
-
-        local size mtime checksum
-        size=$(get_stat "$file" size)
-        mtime=$(get_stat "$file" mtime)
-        checksum=$(get_sha256 "$file")
-
-        # Use parameter expansion to avoid 'unbound variable' with set -u
-        local existing_entry="${FILE_MANIFEST[$dest_rel]-}"
-        if [[ -n "$existing_entry" ]]; then
-          # Conflict detected
-          local existing_key="${existing_entry%%|*}"
-          local existing_checksum="${existing_entry##*|}"
-          if [[ "$checksum" != "$existing_checksum" ]]; then
-            CONFLICTS[$dest_rel]="${existing_key}|${src_key}|content_mismatch"
-          else
-            CONFLICTS[$dest_rel]="${existing_key}|${src_key}|identical_duplicate"
-          fi
-        else
-          FILE_MANIFEST[$dest_rel]="${src_key}|${size}|${mtime}|${checksum}"
-        fi
-      done < <(find "$src_path" -type f -print0 2>/dev/null)
-
-    elif [[ -f "$src_path" ]]; then
-      # Single file (.env)
-      local dest_rel
-      case "$src_key" in
-        *:env) dest_rel="Userbot/.env" ;;
-        *) continue ;;
-      esac
-
-      local size mtime checksum
-      size=$(get_stat "$src_path" size)
-      mtime=$(get_stat "$src_path" mtime)
-      checksum=$(get_sha256 "$src_path")
-
-      local existing_entry="${FILE_MANIFEST[$dest_rel]-}"
-      if [[ -n "$existing_entry" ]]; then
-        local existing_key="${existing_entry%%|*}"
-        local existing_checksum="${existing_entry##*|}"
-        if [[ "$checksum" != "$existing_checksum" ]]; then
-          CONFLICTS[$dest_rel]="${existing_key}|${src_key}|content_mismatch"
-        else
-          CONFLICTS[$dest_rel]="${existing_key}|${src_key}|identical_duplicate"
-        fi
-      else
-        FILE_MANIFEST[$dest_rel]="${src_key}|${size}|${mtime}|${checksum}"
-      fi
-    fi
-  done
-
-  # Report conflicts
-  if [[ ${#CONFLICTS[@]} -gt 0 ]]; then
-    warn "Data conflicts detected between legacy sources:"
-    local real_conflicts=0
-    for dest_rel in "${!CONFLICTS[@]}"; do
-      local conflict="${CONFLICTS[$dest_rel]}"
-      IFS='|' read -r key1 key2 ctype <<< "$conflict"
-      case "$ctype" in
-        content_mismatch)
-          warn "  CONFLICT: ${dest_rel} <- ${key1} vs ${key2} (different content)"
-          real_conflicts=$((real_conflicts + 1))
-          ;;
-        identical_duplicate)
-          log "  DUPLICATE: ${dest_rel} <- ${key1} == ${key2} (identical, using first source: ${key1})"
-          ;;
-      esac
-    done
-    if [[ $real_conflicts -gt 0 ]]; then
-      die "Unresolvable content conflicts detected. Manual intervention required."
-    fi
-  fi
-
-  # ---------------------------------------------------------------------------
-  # Phase 3: CHECK DESTINATION CONFLICTS
-  # ---------------------------------------------------------------------------
-  log "Checking destination for conflicts..."
-  write_marker "${STAGING_DIR}" "check_destination"
-
-  if [[ -d "${INSTALL_DIR}" ]]; then
-    local dest_conflicts=()
-    for dest_rel in "${!FILE_MANIFEST[@]}"; do
-      [[ -e "${INSTALL_DIR}/${dest_rel}" ]] && dest_conflicts+=("$dest_rel")
-    done
-    if [[ ${#dest_conflicts[@]} -gt 0 ]]; then
-      die "Destination ${INSTALL_DIR} already has data: ${dest_conflicts[*]}. Manual intervention required."
-    fi
-  fi
-
-  # Check backup destination
-  if [[ -e "${BACKUP_DIR}" ]]; then
-    die "Backup destination ${BACKUP_DIR} already exists. Remove or rename it first."
-  fi
-
-  # ---------------------------------------------------------------------------
-  # Phase 4: STAGE - clone repository
-  # ---------------------------------------------------------------------------
-  log "Cloning repository into staging area..."
-  write_marker "${STAGING_DIR}" "clone"
-
-  git clone "$REPO_URL" "${STAGING_DIR}/TeleWeave" || {
-    write_marker "${STAGING_DIR}" "failed_clone"
-    release_migration_lock "${MIGRATION_LOCK_DIR}"
-    die "Git clone failed. Check the URL and network connection."
-  }
-
-  # Verify clone structure
-  write_marker "${STAGING_DIR}" "verify_structure"
-  for req in \
-    main.py \
-    add_account.py \
-    settings.py \
-    Userbot/__init__.py \
-    Userbot/app/application.py \
-    Userbot/config/models.py
-  do
-    [[ -f "${STAGING_DIR}/TeleWeave/${req}" ]] || {
-      write_marker "${STAGING_DIR}" "failed_verify_structure"
-      release_migration_lock "${MIGRATION_LOCK_DIR}"
-      die "Clone verification failed: missing ${req}"
-    }
-  done
-
-  # ---------------------------------------------------------------------------
-  # Phase 5: COPY DATA
-  # ---------------------------------------------------------------------------
-  log "Copying legacy data to staging..."
-  write_marker "${STAGING_DIR}" "copy_data"
-
-  for dest_rel in "${!FILE_MANIFEST[@]}"; do
-    local manifest_entry="${FILE_MANIFEST[$dest_rel]}"
-    local src_key="${manifest_entry%%|*}"
-    local src_base="${LEGACY_SOURCES[$src_key]}"
-
-    local src_path
-    case "$src_key" in
-      *:accounts) src_path="${src_base}/${dest_rel#Userbot/accounts/}" ;;
-      *:data)     src_path="${src_base}/${dest_rel#Userbot/data/}" ;;
-      *:env)      src_path="${src_base}" ;;
-      *) continue ;;
-    esac
-
-    local dst_path="${STAGING_DIR}/TeleWeave/${dest_rel}"
-
-    if [[ "$src_key" == *:env ]]; then
-      safe_copy_file "$src_path" "$dst_path" || {
-        write_marker "${STAGING_DIR}" "failed_copy_env"
-        release_migration_lock "${MIGRATION_LOCK_DIR}"
-        die "Failed to copy .env from ${src_path}"
-      }
-    elif [[ -d "$src_path" ]]; then
-      safe_copy_dir "$src_path" "$dst_path" || {
-        write_marker "${STAGING_DIR}" "failed_copy_data"
-        release_migration_lock "${MIGRATION_LOCK_DIR}"
-        die "Failed to copy directory ${src_path}"
-      }
-    elif [[ -f "$src_path" ]]; then
-      safe_copy_file "$src_path" "$dst_path" || {
-        write_marker "${STAGING_DIR}" "failed_copy_file"
-        release_migration_lock "${MIGRATION_LOCK_DIR}"
-        die "Failed to copy file ${src_path}"
-      }
-    else
-      write_marker "${STAGING_DIR}" "failed_copy_missing"
-      release_migration_lock "${MIGRATION_LOCK_DIR}"
-      die "Source not found: ${src_path} (key: ${src_key})"
-    fi
-  done
-
-  # ---------------------------------------------------------------------------
-  # Phase 6: VERIFY INTEGRITY
-  # ---------------------------------------------------------------------------
-  log "Verifying copied data integrity..."
-  write_marker "${STAGING_DIR}" "verify"
-
-  local verify_failed=false
-  for dest_rel in "${!FILE_MANIFEST[@]}"; do
-    local manifest_entry="${FILE_MANIFEST[$dest_rel]}"
-    IFS='|' read -r src_key expected_size expected_mtime expected_checksum <<< "$manifest_entry"
-
-    local dst_path="${STAGING_DIR}/TeleWeave/${dest_rel}"
-
-    [[ -f "$dst_path" ]] || {
-      warn "VERIFY FAIL: Missing ${dest_rel}"
-      verify_failed=true
-      continue
-    }
-
-    local actual_size actual_checksum
-    actual_size=$(get_stat "$dst_path" size)
-    actual_checksum=$(get_sha256 "$dst_path")
-
-    if [[ "$actual_size" -ne "$expected_size" ]]; then
-      warn "VERIFY FAIL: Size mismatch for ${dest_rel} (expected ${expected_size}, got ${actual_size})"
-      verify_failed=true
-    elif [[ "$actual_checksum" != "$expected_checksum" ]]; then
-      warn "VERIFY FAIL: Checksum mismatch for ${dest_rel}"
-      verify_failed=true
-    fi
-  done
-
-  # Verify session files specifically
-  local session_count=0 journal_count=0
-  while IFS= read -r -d '' session; do
-    session_count=$((session_count + 1))
-    # Verify session file is not empty
-    local size
-    size=$(get_stat "$session" size)
-    [[ "$size" -gt 0 ]] || warn "Session file is empty: ${session#${STAGING_DIR}/TeleWeave/}"
-  done < <(find "${STAGING_DIR}/TeleWeave/Userbot/accounts" -name "*.session" -type f -print0 2>/dev/null)
-
-  while IFS= read -r -d '' journal; do
-    journal_count=$((journal_count + 1))
-  done < <(find "${STAGING_DIR}/TeleWeave/Userbot/accounts" -name "*.session-journal" -type f -print0 2>/dev/null)
-
-  log "Session files verified: ${session_count} sessions, ${journal_count} journals"
-
-  [[ "$verify_failed" == false ]] || {
-    write_marker "${STAGING_DIR}" "failed_verify"
-    release_migration_lock "${MIGRATION_LOCK_DIR}"
-    die "Integrity verification failed."
-  }
-
-  write_marker "${STAGING_DIR}" "verified"
-
-  # ---------------------------------------------------------------------------
-  # Phase 7: BACKUP LEGACY
-  # ---------------------------------------------------------------------------
-  log "Backing up legacy installation..."
-  write_marker "${STAGING_DIR}" "backup_legacy"
-
-  mv "${LEGACY_DIR}" "${BACKUP_DIR}" || {
-    write_marker "${STAGING_DIR}" "failed_backup"
-    release_migration_lock "${MIGRATION_LOCK_DIR}"
-    die "Failed to backup legacy installation. Staging preserved at ${STAGING_DIR}."
-  }
-
-  # ---------------------------------------------------------------------------
-  # Phase 8: ACTIVATE
-  # ---------------------------------------------------------------------------
-  log "Activating new installation..."
-  write_marker "${STAGING_DIR}" "activate"
-
-  mv "${STAGING_DIR}/TeleWeave" "${INSTALL_DIR}" || {
-    write_marker "${STAGING_DIR}" "failed_activate"
-    # Attempt rollback
-    if [[ -d "${BACKUP_DIR}" && ! -d "${LEGACY_DIR}" ]]; then
-      mv "${BACKUP_DIR}" "${LEGACY_DIR}" 2>/dev/null || warn "CRITICAL: Failed to restore legacy! Manual: mv ${BACKUP_DIR} ${LEGACY_DIR}"
-    fi
-    release_migration_lock "${MIGRATION_LOCK_DIR}"
-    die "Failed to activate new installation. Staging at ${STAGING_DIR}. Legacy backup at ${BACKUP_DIR}."
-  }
-
-  # ---------------------------------------------------------------------------
-  # Phase 9: CLEANUP
-  # ---------------------------------------------------------------------------
-  write_marker "${STAGING_DIR}" "complete"
-  rm -rf "${STAGING_DIR}" 2>/dev/null || true
-  release_migration_lock "${MIGRATION_LOCK_DIR}"
-
-  ok "Legacy migration completed successfully. Backup at ${BACKUP_DIR}"
-}
-
-# -----------------------------------------------------------------------------
-# Recovery inspection for incomplete migrations
-# -----------------------------------------------------------------------------
-recovery_inspection() {
-  local staging_dir="$1"
-  local marker="${staging_dir}/.migration_state"
-
-  [[ -f "$marker" ]] || {
-    warn "Staging directory without marker: ${staging_dir}"
-    return 1
-  }
-
-  # Parse marker
-  local stage="" legacy_path="" backup_path="" new_path="" timestamp="" pid="" staging_path=""
-  local key value
-  while IFS='=' read -r key value; do
-    case "$key" in
-      stage) stage="$value" ;;
-      pid) pid="$value" ;;
-      timestamp) timestamp="$value" ;;
-      legacy_path) legacy_path="$value" ;;
-      backup_path) backup_path="$value" ;;
-      new_path) new_path="$value" ;;
-      staging_path) staging_path="$value" ;;
-    esac
-  done < "$marker"
-
-  log "Recovery inspection: stage=${stage}, pid=${pid}, time=${timestamp}"
-  log "  Legacy: ${legacy_path:-none}"
-  log "  Backup: ${backup_path:-none}"
-  log "  New: ${new_path:-none}"
-  log "  Staging: ${staging_path:-none}"
-
-  # Check directory existence
-  local legacy_exists=false backup_exists=false new_exists=false staging_exists=true
-  [[ -d "$legacy_path" ]] && legacy_exists=true
-  [[ -d "$backup_path" ]] && backup_exists=true
-  [[ -d "$new_path" ]] && new_exists=true
-
-  case "$stage" in
-    clone|verify_structure|copy_data|verify|build_manifest|check_destination|inspect)
-      # Before legacy backup - staging incomplete, legacy in place
-      log "Migration failed before legacy backup. Cleaning up staging."
-      rm -rf "$staging_dir"
-      ok "Cleanup complete. Legacy installation intact at ${legacy_path}."
-      return 0
-      ;;
-
-    backup_legacy)
-      # Legacy moved to backup, staging complete
-      if [[ "$backup_exists" == true && "$legacy_exists" == false ]]; then
-        log "Legacy was backed up but activation not completed."
-        if verify_staging_complete "$staging_dir"; then
-          log "Staging verified complete. Completing activation..."
-          complete_activation "$staging_dir" "$new_path" "$backup_path"
-        else
-          warn "Staging incomplete. Restoring legacy from backup."
-          mv "$backup_path" "$legacy_path"
-          rm -rf "$staging_dir"
-        fi
-      elif [[ "$legacy_exists" == true && "$backup_exists" == false ]]; then
-        warn "Backup missing but legacy exists. Migration may not have started backup."
-        rm -rf "$staging_dir"
-      else
-        warn "Ambiguous state. Manual recovery required."
-        print_manual_recovery_instructions "$legacy_path" "$backup_path" "$new_path" "$staging_dir"
-      fi
-      ;;
-
-    activate)
-      # During activation
-      if [[ "$new_exists" == true ]]; then
-        if verify_new_installation "$new_path"; then
-          log "New installation verified at ${new_path}."
-          [[ "$backup_exists" == true ]] && log "Legacy backup at ${backup_path} (preserved)."
-          rm -rf "$staging_dir" 2>/dev/null
-          return 0
-        fi
-      fi
-
-      warn "Activation incomplete. Attempting recovery..."
-      if [[ "$backup_exists" == true && "$legacy_exists" == false ]]; then
-        if [[ -d "$staging_dir/TeleWeave" ]]; then
-          log "Retrying activation from staging..."
-          complete_activation "$staging_dir" "$new_path" "$backup_path"
-        else
-          warn "Staging corrupted. Restoring legacy from backup."
-          mv "$backup_path" "$legacy_path"
-          rm -rf "$staging_dir"
-        fi
-      else
-        warn "Ambiguous state during activate. Manual recovery required."
-        print_manual_recovery_instructions "$legacy_path" "$backup_path" "$new_path" "$staging_dir"
-      fi
-      ;;
-
-    complete)
-      if [[ "$new_exists" == true && "$backup_exists" == true ]]; then
-        log "Migration already complete. Legacy backup at ${backup_path}."
-        rm -rf "$staging_dir" 2>/dev/null
-        return 0
-      else
-        warn "Marker says complete but directories mismatch."
-        print_manual_recovery_instructions "$legacy_path" "$backup_path" "$new_path" "$staging_dir"
-      fi
-      ;;
-
-    failed_*)
-      log "Previous migration failed at stage: ${stage}"
-      if [[ "$backup_exists" == true && "$legacy_exists" == false ]]; then
-        log "Restoring legacy from backup."
-        mv "$backup_path" "$legacy_path"
-      fi
-      rm -rf "$staging_dir"
-      return 0
-      ;;
-
+detect_platform() {
+  case "$(uname -s 2>/dev/null || echo unknown)" in
+    MINGW*|MSYS*|CYGWIN*) PLATFORM="gitbash" ;;
     *)
-      warn "Unknown stage: ${stage}. Manual inspection required."
-      print_manual_recovery_instructions "$legacy_path" "$backup_path" "$new_path" "$staging_dir"
-      return 1
-      ;;
+      if [[ -n "${TERMUX_VERSION:-}" || "${PREFIX:-}" == *com.termux* ]] && command -v pkg >/dev/null 2>&1; then
+        PLATFORM="termux"
+      elif command -v apt-get >/dev/null 2>&1; then
+        PLATFORM="debian"
+      else
+        PLATFORM="linux"
+      fi ;;
   esac
+  if [[ "$PLATFORM" == "termux" ]]; then
+    BIN_DIR="${PREFIX:-/data/data/com.termux/files/usr}/bin"
+  else
+    BIN_DIR="${HOME}/.local/bin"
+  fi
 }
 
-verify_staging_complete() {
-  local staging_dir="$1"
-  # Verify TeleWeave structure exists
-  [[ -d "${staging_dir}/TeleWeave" ]] || return 1
-  [[ -f "${staging_dir}/TeleWeave/main.py" ]] || return 1
-  [[ -f "${staging_dir}/TeleWeave/Userbot/__init__.py" ]] || return 1
-  return 0
+acquire_lock() {
+  local dir="${STATE_DIR}/install.lock" pid=""
+  mkdir -p "$STATE_DIR"; chmod 700 "$STATE_DIR" 2>/dev/null || true
+  if ! mkdir "$dir" 2>/dev/null; then
+    pid="$(cat "${dir}/pid" 2>/dev/null || true)"
+    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+      die "Another install is running (PID ${pid})."
+    fi
+    warn "Removing a stale install lock (PID ${pid:-unknown} is gone)."
+    rm -rf "$dir"; mkdir "$dir" || die "Could not create ${dir}."
+  fi
+  printf '%s\n' "$$" >"${dir}/pid"; LOCK_HELD="$dir"
 }
+release_lock() { [[ -n "$LOCK_HELD" ]] && rm -rf "$LOCK_HELD"; LOCK_HELD=""; return 0; }
 
-verify_new_installation() {
-  local new_path="$1"
-  [[ -f "${new_path}/main.py" ]] || return 1
-  [[ -f "${new_path}/Userbot/__init__.py" ]] || return 1
-  return 0
-}
-
-complete_activation() {
-  local staging_dir="$1" new_path="$2" backup_path="$3"
-  mv "${staging_dir}/TeleWeave" "${new_path}" || {
-    warn "Failed to activate. Restoring legacy from backup."
-    mv "$backup_path" "$legacy_path" 2>/dev/null || true
-    return 1
-  }
-  rm -rf "$staging_dir" 2>/dev/null
-  ok "Activation completed from recovery. Legacy backup at ${backup_path}."
-  return 0
-}
-
-print_manual_recovery_instructions() {
-  local legacy="$1" backup="$2" new="$3" staging="$4"
-  cat <<EOF
-═══════════════════════════════════════════
-MANUAL RECOVERY REQUIRED
-═══════════════════════════════════════════
-State is ambiguous. Please inspect and choose:
-
-Directories found:
-  Legacy (original):     ${legacy:-NOT FOUND}
-  Legacy Backup:         ${backup:-NOT FOUND}
-  New Installation:      ${new:-NOT FOUND}
-  Staging:               ${staging:-NOT FOUND}
-
-Recommended actions:
-1. If ${new:-NEW} exists and works: Keep it, delete backup after verification
-2. If ${backup:-BACKUP} exists and ${new:-NEW} missing: mv ${backup} ${legacy}
-3. If ${staging:-STAGING} has TeleWeave/: mv ${staging}/TeleWeave ${new}
-4. When in doubt: Backup all four locations, then decide
-
-NEVER delete ${backup:-BACKUP} or ${legacy:-LEGACY} without verification.
-EOF
+find_python() {
+  local c
+  for c in python3 python; do
+    if command -v "$c" >/dev/null 2>&1 \
+       && "$c" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then
+      printf '%s\n' "$c"; return 0
+    fi
+  done
   return 1
 }
 
-# -----------------------------------------------------------------------------
-# Installation state decision tree
-# -----------------------------------------------------------------------------
-determine_installation_state() {
-  INST_HAS_LEGACY=false
-  INST_HAS_NEW=false
-  INST_HAS_STAGING=false
-  INST_HAS_BACKUP=false
-  INST_LEGACY_HAS_GIT=false
-  STAGING_DIR=""
-  BACKUP_DIRS=()
+# ──────────────────────────────── system packages ────────────────────────────
+ensure_system_packages() {
+  local -a missing=() sudo=()
+  if [[ "$SKIP_PKG" == "1" ]]; then log "Skipping system packages (--no-pkg)."; return 0; fi
 
-  [[ -d "${HOME}/userbot_own" ]] && INST_HAS_LEGACY=true
-  [[ -d "${HOME}/userbot_own/.git" ]] && INST_LEGACY_HAS_GIT=true
-  [[ -d "${HOME}/TeleWeave" ]] && INST_HAS_NEW=true
+  case "$PLATFORM" in
+    termux)
+      command -v git    >/dev/null 2>&1 || missing+=(git)
+      command -v python >/dev/null 2>&1 || missing+=(python)
+      python -m pip --version >/dev/null 2>&1 || missing+=(python-pip)
+      if ((${#missing[@]})); then
+        log "Installing: ${missing[*]}"
+        pkg update -y </dev/null >/dev/null 2>&1 || warn "'pkg update' failed (mirror problem? try: termux-change-repo). Continuing."
+        DEBIAN_FRONTEND=noninteractive pkg install -y "${missing[@]}" </dev/null \
+          || die "Package installation failed. Try 'termux-change-repo', then re-run the installer."
+      fi ;;
+    debian)
+      command -v git     >/dev/null 2>&1 || missing+=(git)
+      command -v python3 >/dev/null 2>&1 || missing+=(python3)
+      python3 -c 'import venv, ensurepip' >/dev/null 2>&1 || missing+=(python3-venv python3-pip)
+      if ((${#missing[@]})); then
+        if [[ "$(id -u)" -ne 0 ]]; then
+          command -v sudo >/dev/null 2>&1 || die "Need root to install: ${missing[*]}. Install them and re-run."
+          sudo=(sudo)
+        fi
+        log "Installing: ${missing[*]}"
+        "${sudo[@]}" apt-get update -qq </dev/null || warn "apt-get update failed; continuing."
+        DEBIAN_FRONTEND=noninteractive "${sudo[@]}" apt-get install -y "${missing[@]}" </dev/null \
+          || die "apt-get install failed."
+      fi ;;
+    *)
+      command -v git >/dev/null 2>&1 || die "git is required. Install it and re-run."
+      ;;
+  esac
 
-  # Check for staging directories
-  for d in "${HOME}"/.teleweave_migration_staging_*; do
-    [[ -d "$d" ]] && INST_HAS_STAGING=true && STAGING_DIR="$d" && break
-  done
+  command -v git >/dev/null 2>&1 || die "git is still missing after installation."
+  find_python >/dev/null \
+    || die "Python 3.11 or newer is required (found: $(python3 --version 2>&1 || python --version 2>&1 || echo none))."
+}
 
-  # Check for backup directories
-  for d in "${HOME}/TeleWeave.legacy_backup_"*; do
-    [[ -d "$d" ]] && INST_HAS_BACKUP=true && BACKUP_DIRS+=("$d")
+# ───────────────────────────── legacy migration (one-time) ───────────────────
+legacy_running_pids() {
+  local pid cwd
+  command -v pgrep >/dev/null 2>&1 || return 0
+  for pid in $(pgrep -f 'main\.py' 2>/dev/null || true); do
+    cwd="$(readlink "/proc/${pid}/cwd" 2>/dev/null || true)"
+    if [[ "$cwd" == "$LEGACY_DIR" || "$cwd" == "${LEGACY_DIR}"/* ]]; then printf '%s ' "$pid"; fi
   done
   return 0
 }
 
-# -----------------------------------------------------------------------------
-# Main installation flow
-# -----------------------------------------------------------------------------
-main() {
-  log "Detected platform: ${PLATFORM}"
-  check_required_tools
+migrate_legacy() {
+  [[ -d "$LEGACY_DIR" ]] || return 0
+  [[ "$INSTALL_DIR" == "${HOME}/TeleWeave" ]] || return 0
+  if [[ -e "$INSTALL_DIR" ]]; then
+    warn "Old folder ${LEGACY_DIR} still exists next to ${INSTALL_DIR}; leaving it untouched."
+    return 0
+  fi
 
-  # Parse --repo-url argument (must be before any git operations)
-  while [[ $# -gt 0 ]]; do
-    case "$1" in
-      --repo-url)
-        shift
-        [[ $# -gt 0 ]] || die "--repo-url requires a URL argument"
-        REPO_URL="$1"
-        log "Using custom REPO_URL: ${REPO_URL}"
-        ;;
-      --help|-h)
-        cat <<EOF
-Usage: install.sh [options]
+  log "Old installation found at ${LEGACY_DIR} — migrating accounts, data and .env."
+  local running; running="$(legacy_running_pids)"
+  [[ -z "$running" ]] || die "The old bot is still running (PID ${running}). Stop it, then re-run."
+  command -v pgrep >/dev/null 2>&1 || warn "pgrep not found: make sure the old bot is stopped."
 
-Options:
-  --repo-url <url>   Custom Git repository URL (default: https://github.com/parhamghahremani/TeleWeave.git)
-  --help, -h         Show this help
+  if ! command -v diff >/dev/null 2>&1; then
+    [[ "$PLATFORM" == "termux" ]] && pkg install -y diffutils </dev/null >/dev/null 2>&1
+    command -v diff >/dev/null 2>&1 || die "'diff' is required for the migration (Termux: pkg install diffutils)."
+  fi
+  local -A SRC=()
+  pick_source() {   # <dest> <candidate>...  (candidates may both exist only if identical)
+    local dest="$1" c found=""; shift
+    for c in "$@"; do
+      [[ -e "${LEGACY_DIR}/${c}" ]] || continue
+      if [[ -z "$found" ]]; then
+        found="$c"
+      elif ! diff -rq -- "${LEGACY_DIR}/${found}" "${LEGACY_DIR}/${c}" >/dev/null 2>&1; then
+        die "Conflict: '${found}' and '${c}' both exist in ${LEGACY_DIR} and differ. Merge them by hand, then re-run."
+      fi
+    done
+    [[ -z "$found" ]] || SRC["$dest"]="$found"
+    return 0
+  }
+  pick_source Userbot/accounts Userbot/accounts accounts
+  pick_source Userbot/data     Userbot/data     data
+  pick_source .env             .env             Userbot/.env
 
-Environment variables:
-  REPO_URL           Same as --repo-url (argument takes precedence)
-  SKIP_VENV=true     Skip Python/venv setup (for testing)
-
-Examples:
-  curl -fsSL .../install.sh | bash
-  REPO_URL=https://github.com/yourfork/TeleWeave ./install.sh
-  ./install.sh --repo-url https://github.com/yourfork/TeleWeave
-EOF
-        exit 0
-        ;;
-      *)
-        die "Unknown argument: $1. Use --help for usage."
-        ;;
-    esac
-    shift
+  local dest src special
+  for dest in "${!SRC[@]}"; do
+    special="$(find "${LEGACY_DIR}/${SRC[$dest]}" \( -type l -o -type p -o -type s -o -type b -o -type c \) -print -quit 2>/dev/null || true)"
+    [[ -z "$special" ]] || die "Unsupported entry (symlink/socket/device) in legacy data: ${special}. Remove it and re-run."
   done
 
-  # Skip Python/git installation if SKIP_VENV is set (used for testing)
-  if [[ "${SKIP_VENV:-false}" == "true" ]]; then
-    log "SKIP_VENV=true: skipping Python/git installation"
-    if command -v python3 >/dev/null 2>&1; then
-      PYTHON_BIN="python3"
-    elif command -v python >/dev/null 2>&1; then
-      PYTHON_BIN="python"
-    else
-      die "No Python interpreter found on PATH. Python 3.11+ is required."
-    fi
+  acquire_lock
+  STAGING="${INSTALL_DIR}.staging"
+  rm -rf "$STAGING"
+  log "Cloning the repository into a staging folder..."
+  git clone --quiet --single-branch ${BRANCH_OPT:+--branch "$BRANCH_OPT"} "$REPO_URL" "$STAGING" </dev/null \
+    || die "git clone failed. Check your network."
+  [[ -f "${STAGING}/main.py" ]] || die "The cloned repository does not look like TeleWeave (main.py missing)."
+
+  for dest in "${!SRC[@]}"; do
+    src="${LEGACY_DIR}/${SRC[$dest]}"
+    mkdir -p "$(dirname "${STAGING}/${dest}")"
+    rm -rf "${STAGING:?}/${dest}"
+    cp -a -- "$src" "${STAGING}/${dest}" || die "Copying ${SRC[$dest]} failed."
+    diff -rq -- "$src" "${STAGING}/${dest}" >/dev/null 2>&1 || die "Verification failed for ${dest}; nothing was changed."
+    ok "Copied and verified ${SRC[$dest]} -> ${dest}"
+  done
+  ((${#SRC[@]})) || warn "No accounts/data/.env found in the old folder."
+
+  mv -- "$STAGING" "$INSTALL_DIR"; STAGING=""
+  local keep
+  keep="${LEGACY_DIR}.migrated-$(date +%Y%m%d-%H%M%S)"
+  if mv -- "$LEGACY_DIR" "$keep"; then
+    ok "Migration complete. The old folder was kept as ${keep} (delete it once everything works)."
   else
-    install_python_and_git
-
-    PY_VERSION="$("$PYTHON_BIN" -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null || echo unknown)"
-    log "Using ${PYTHON_BIN} (Python ${PY_VERSION})"
-    if [[ ! "$PY_VERSION" =~ ^[0-9]+\.[0-9]+$ ]]; then
-      die "Could not determine the Python version. Python 3.11+ is required."
-    fi
-    PY_MAJOR="${PY_VERSION%%.*}"
-    PY_MINOR="${PY_VERSION##*.}"
-    if [[ "$PY_MAJOR" -lt 3 || ( "$PY_MAJOR" -eq 3 && "$PY_MINOR" -lt 11 ) ]]; then
-      die "Python ${PY_VERSION} is too old. Python 3.11 or newer is required."
-    fi
-    ok "Python version requirement satisfied."
+    warn "Migration complete, but ${LEGACY_DIR} could not be renamed. You can delete it manually."
   fi
+  release_lock
+}
 
-  # Determine installation state FIRST (before any migration logic)
-  determine_installation_state
-  log "DEBUG: INST_HAS_LEGACY=$INST_HAS_LEGACY INST_HAS_NEW=$INST_HAS_NEW INST_HAS_STAGING=$INST_HAS_STAGING INST_HAS_BACKUP=$INST_HAS_BACKUP"
-
-  # Case E: Previous incomplete migration or backup detected - HIGHEST PRIORITY
-  log "DEBUG: Checking Case E..."
-  if [[ "$INST_HAS_STAGING" == true || "$INST_HAS_BACKUP" == true ]]; then
-    log "Previous migration artifacts detected. Running recovery inspection."
-    if [[ "$INST_HAS_STAGING" == true ]]; then
-      recovery_inspection "$STAGING_DIR"
-    else
-      # Only backups exist - check if new installation is valid
-      if [[ "$INST_HAS_NEW" == true ]] && verify_new_installation "${HOME}/TeleWeave"; then
-        log "New installation verified. Legacy backups preserved at: ${BACKUP_DIRS[*]}"
-      else
-        warn "Backup(s) exist but new installation not verified. Manual recovery may be needed."
-        for b in "${BACKUP_DIRS[@]}"; do
-          log "  Backup: $b"
-        done
-      fi
-    fi
-    # Recovery inspection handles everything. Exit after completion.
-    exit 0
-  fi
-
-  # Case D: Both legacy and new installations exist
-  if [[ "$INST_HAS_LEGACY" == true && "$INST_HAS_NEW" == true ]]; then
-    warn "Both legacy (${HOME}/userbot_own) and new (${HOME}/TeleWeave) installations exist!"
-    die "Manual intervention required. Cannot auto-resolve dual installation."
-  fi
-
-  # Case C: Legacy-only migration
-  if [[ "$INST_HAS_LEGACY" == true && "$INST_HAS_NEW" == false ]]; then
-    log "Legacy installation detected at ${HOME}/userbot_own. Starting staged migration."
-    do_staged_migration
-  fi
-
-  # Case B: Existing TeleWeave installation - safe update
-  if [[ "$INST_HAS_LEGACY" == false && "$INST_HAS_NEW" == true ]]; then
-    log "Existing TeleWeave installation detected. Running safe update."
-    # Continue to existing repository sync below
-  fi
-
-  # Case A: Fresh installation (no legacy, no new, no staging, no backup)
-  if [[ "$INST_HAS_LEGACY" == false && "$INST_HAS_NEW" == false && "$INST_HAS_STAGING" == false && "$INST_HAS_BACKUP" == false ]]; then
-    log "Fresh installation detected."
-    # Continue to fresh clone below
-  fi
-
-  # ---------------------------------------------------------------------------
-  # Existing repository sync or fresh clone
-  # ---------------------------------------------------------------------------
-  OLD_VERSION="unknown"
-  OLD_SHA="none (fresh install)"
-
-  if [[ -d "${INSTALL_DIR}/.git" ]]; then
-    OLD_VERSION="$(read_version)"
-    OLD_SHA="$(git -C "$INSTALL_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)"
-    sync_existing_repository
-  elif [[ -e "$INSTALL_DIR" ]]; then
-    die "${INSTALL_DIR} exists but is not a Git repository. Move it aside manually; the installer will not overwrite it."
-  else
-    log "Cloning repository into ${INSTALL_DIR}..."
-    git clone "$REPO_URL" "$INSTALL_DIR" || die "git clone failed. Check the URL and network connection."
-  fi
-
-  # Apply the same data-safety checks to a fresh clone as to an existing install.
-  assert_protected_paths_safe
-  assert_remote_does_not_track_protected_paths "HEAD"
-
-  NEW_VERSION="$(read_version)"
-  NEW_SHA="$(git -C "$INSTALL_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)"
-  ok "Repository ready at ${INSTALL_DIR}."
-
-  # ---------------------------------------------------------------------------
-  # Clear project bytecode only. Never traverse .git or the virtual environment.
-  # ---------------------------------------------------------------------------
-  log "Clearing stale project bytecode caches..."
-  find "$INSTALL_DIR" \
-    \( -type d \( -name .git -o -name .venv -o -name venv \) -prune \) -o \
-    \( -type d -name '__pycache__' -prune -exec rm -rf {} + \) 2>/dev/null || true
-  find "$INSTALL_DIR" \
-    \( -type d \( -name .git -o -name .venv -o -name venv \) -prune \) -o \
-    \( -type f -name '*.pyc' -delete \) 2>/dev/null || true
-  ok "Project bytecode caches cleared."
-
-  # ---------------------------------------------------------------------------
-  # Virtual environment and dependencies
-  # ---------------------------------------------------------------------------
-  if [[ "${SKIP_VENV:-false}" == "true" ]]; then
-    warn "SKIP_VENV=true: skipping virtual environment and dependency installation"
-    VENV_DIR="${INSTALL_DIR}/.venv"
-    if [[ "$PLATFORM" == "windows" || "$OSTYPE" == "msys" || "$OSTYPE" == "cygwin" ]]; then
-      VENV_PY="${VENV_DIR}/Scripts/python.exe"
-    else
-      VENV_PY="${VENV_DIR}/bin/python"
-    fi
-    # Use system python for syntax check
-    VENV_PY="$PYTHON_BIN"
-  else
-    VENV_DIR="${INSTALL_DIR}/.venv"
-    if [[ "$PLATFORM" == "windows" || "$OSTYPE" == "msys" || "$OSTYPE" == "cygwin" ]]; then
-      VENV_PY="${VENV_DIR}/Scripts/python.exe"
-    else
-      VENV_PY="${VENV_DIR}/bin/python"
-    fi
-    if [[ ! -x "$VENV_PY" ]]; then
-      log "Creating virtual environment at ${VENV_DIR}..."
-      "$PYTHON_BIN" -m venv "$VENV_DIR" \
-        || die "Could not create the virtual environment. On Debian/Ubuntu install python3-venv, then re-run."
-    else
-      log "Reusing existing virtual environment."
-    fi
-
-    "$VENV_PY" -m pip install --disable-pip-version-check --retries 1 --timeout 15 --upgrade pip >/dev/null 2>&1 \
-      || warn "Could not upgrade pip; continuing with the installed version."
-
-    REQUIREMENTS_FILE="${INSTALL_DIR}/requirements.txt"
-    if [[ -f "$REQUIREMENTS_FILE" ]]; then
-      log "Installing project dependencies..."
-      if "$VENV_PY" -m pip install --disable-pip-version-check --retries 2 --timeout 20 -r "$REQUIREMENTS_FILE"; then
-        if "$VENV_PY" -m pip check; then
-          ok "Dependencies installed and dependency metadata is consistent."
-        else
-          die "pip check found incompatible or missing dependencies."
-        fi
-      else
-        warn "Dependency installation failed; installing native build tools and retrying once..."
-        install_build_toolchain || die "Could not prepare the native build toolchain. Dependency installation remains incomplete."
-        "$VENV_PY" -m pip install --disable-pip-version-check --retries 2 --timeout 20 -r "$REQUIREMENTS_FILE" \
-          || die "Dependency installation failed again. See pip output above."
-        if "$VENV_PY" -m pip check; then
-          ok "Dependencies installed after the build-toolchain retry."
-        else
-          die "pip check found incompatible or missing dependencies after the retry."
-        fi
-      fi
-    else
-      warn "No requirements.txt found; dependency installation was skipped."
-    fi
-  fi
-
-  # ---------------------------------------------------------------------------
-  # Resolve supported project layouts and run a syntax check.
-  # ---------------------------------------------------------------------------
-  if [[ -f "${INSTALL_DIR}/main.py" ]]; then
-    MAIN_PY="${INSTALL_DIR}/main.py"
-    ADD_ACCOUNT_PY="${INSTALL_DIR}/add_account.py"
-    SETTINGS_PY="${INSTALL_DIR}/settings.py"
-    RUN_DIR="$INSTALL_DIR"
-  elif [[ -f "${INSTALL_DIR}/Userbot/main.py" ]]; then
-    MAIN_PY="${INSTALL_DIR}/Userbot/main.py"
-    ADD_ACCOUNT_PY="${INSTALL_DIR}/Userbot/add_account.py"
-    SETTINGS_PY="${INSTALL_DIR}/Userbot/settings.py"
-    RUN_DIR="${INSTALL_DIR}/Userbot"
-  else
-    die "Could not find main.py in the repository root or Userbot/ directory."
-  fi
-
-  CODE_ROOT="$RUN_DIR"
-  log "Checking Python syntax (excluding .git and virtual environments)..."
-  if "$VENV_PY" -m compileall -q -x '(^|/)(\.git|\.venv|venv|accounts|data)(/|$)' "$CODE_ROOT"; then
-    ok "Python syntax check passed."
-  else
-    die "Python syntax check failed. Review the errors above before running the bot."
-  fi
-
-  UPDATE_SH="${INSTALL_DIR}/update.sh"
-  [[ -f "$UPDATE_SH" ]] || warn "update.sh was not found. The Launcher will report this if Update is selected."
-
-  # ---------------------------------------------------------------------------
-  # Generate a launcher. Constants are shell-escaped separately; the body is a
-  # single-quoted heredoc so its variables expand at launcher runtime, not here.
-  # ---------------------------------------------------------------------------
-  mkdir -p "$BIN_DIR"
-  LAUNCHER_DEST="${BIN_DIR}/${LAUNCHER_NAME}"
+# ───────────────────────────── launcher generation ───────────────────────────
+write_launcher() {
+  local dest="${BIN_DIR}/${LAUNCHER_NAME}" tmp alias_path="${BIN_DIR}/${LAUNCHER_ALIAS}"
+  mkdir -p "$BIN_DIR" || die "Cannot create ${BIN_DIR}."
+  tmp="$(mktemp "${dest}.XXXXXX")" || die "Cannot write to ${BIN_DIR}."
   {
-    printf '%s\n' '#!/usr/bin/env bash'
+    printf '#!/usr/bin/env bash\n'
+    printf '# Generated by install.sh. Do not edit: it is rewritten on every `teleweave update`.\n'
     printf 'INSTALL_DIR=%q\n' "$INSTALL_DIR"
-    printf 'VENV_PY=%q\n' "$VENV_PY"
-    printf 'MAIN_PY=%q\n' "$MAIN_PY"
-    printf 'ADD_ACCOUNT_PY=%q\n' "$ADD_ACCOUNT_PY"
-    printf 'SETTINGS_PY=%q\n' "$SETTINGS_PY"
-    printf 'RUN_DIR=%q\n' "$RUN_DIR"
-    printf 'UPDATE_SH=%q\n' "$UPDATE_SH"
-    printf 'VERSION_FILE=%q\n' "${INSTALL_DIR}/VERSION"
-    cat <<'LAUNCHER_BODY'
-
+    printf 'STATE_DIR=%q\n' "$STATE_DIR"
+    printf 'IS_TERMUX=%q\n' "$([[ "$PLATFORM" == "termux" ]] && echo 1 || echo 0)"
+    cat <<'LAUNCHER_EOF'
 set -u
+UPDATE_SH="${INSTALL_DIR}/update.sh"
+PID_FILE="${STATE_DIR}/bot.pid"
+LOG_DIR="${STATE_DIR}/logs"
+LOG_FILE="${LOG_DIR}/bot.log"
+SELF="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"
 
-if [[ -t 1 ]]; then
+if [[ -x "${INSTALL_DIR}/.venv/bin/python" ]]; then VENV_PY="${INSTALL_DIR}/.venv/bin/python"
+elif [[ -x "${INSTALL_DIR}/.venv/Scripts/python.exe" ]]; then VENV_PY="${INSTALL_DIR}/.venv/Scripts/python.exe"
+else VENV_PY="${INSTALL_DIR}/.venv/bin/python"; fi
+
+if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
   R=$'\033[0m'; B=$'\033[1m'; G=$'\033[32m'; Y=$'\033[33m'; E=$'\033[31m'; C=$'\033[36m'
-else
-  R=""; B=""; G=""; Y=""; E=""; C=""
-fi
+else R=""; B=""; G=""; Y=""; E=""; C=""; fi
+info() { printf '%b[teleweave]%b %s\n' "$C" "$R" "$*"; }
+good() { printf '%b[  OK  ]%b %s\n' "$G" "$R" "$*"; }
+warn() { printf '%b[ WARN ]%b %s\n' "$Y" "$R" "$*" >&2; }
+bad()  { printf '%b[ FAIL ]%b %s\n' "$E" "$R" "$*" >&2; }
 
-log()  { printf '%b[teleweave]%b %s\n' "$C" "$R" "$1"; }
-ok()   { printf '%b[ OK ]%b %s\n' "$G" "$R" "$1"; }
-warn() { printf '%b[WARN]%b %s\n' "$Y" "$R" "$1" >&2; }
-die()  { printf '%b[FAIL]%b %s\n' "$E" "$R" "$1" >&2; return 1; }
+version() { local v=unknown; [[ -f "${INSTALL_DIR}/VERSION" ]] && IFS= read -r v <"${INSTALL_DIR}/VERSION"; printf '%s\n' "${v:-unknown}"; }
 
-current_version() {
-  local value="unknown"
-  if [[ -r "$VERSION_FILE" ]]; then
-    value="$(<"$VERSION_FILE")"
-  fi
-  printf '%s' "${value:-unknown}"
+[[ -d "${INSTALL_DIR}" ]] || { bad "Installation not found at ${INSTALL_DIR}. Re-run install.sh."; exit 1; }
+cd "${INSTALL_DIR}" || exit 1
+export PYTHONDONTWRITEBYTECODE=1
+
+need_env() {
+  [[ -x "$VENV_PY" ]] || { bad "Python environment is missing or broken. Run: teleweave update"; return 1; }
 }
 
-pause() {
-  [[ -t 0 ]] || return 0
-  printf '\n%bPress Enter to continue...%b' "$Y" "$R"
-  IFS= read -r _ || true
-}
+pause() { [[ -t 0 ]] && { printf '\n  Press Enter to continue... '; read -r _ || true; }; return 0; }
+clear_screen() { [[ -t 1 ]] && { clear 2>/dev/null || printf '\033[2J\033[H'; }; return 0; }
+read_key() { local k=""; IFS= read -rsn1 k || k=q; printf '%s' "$k"; }
+need_tty() { [[ -t 0 && -t 1 ]] || { bad "The menu needs an interactive terminal. Use: teleweave help"; exit 1; }; }
 
-print_help() {
-  printf '%bTeleWeave/Userbot v%s — Command Reference%b\n\n' "$B" "$(current_version)" "$R"
-  cat <<'HELP_TEXT'
-Usage:
-  teleweave [command] [args...]
+# ── Termux wake lock (keeps the bot alive with the screen off) ───────────────
+WAKE=0
+wake_lock()   { if [[ "$IS_TERMUX" == 1 ]] && command -v termux-wake-lock >/dev/null 2>&1; then termux-wake-lock >/dev/null 2>&1 && WAKE=1; fi; return 0; }
+wake_unlock() { if [[ "$WAKE" == 1 ]]; then termux-wake-unlock >/dev/null 2>&1; WAKE=0; fi; return 0; }
 
-Commands:
-  run                         Start the userbot
-  add                         Open account management
-  settings [command] [args]   Open connection settings or run a subcommand
-  update                      Safely update code and dependencies
-  reinstall                   Re-run the installer
-  version                     Show installed version
-  help                        Show this help
-
-Connection settings subcommands:
-  show
-  set-direct
-  set-socks5 [host port [user] [pass]]
-  set-cf-no-worker
-  set-cf-worker [domain]
-  test
-
-Interactive menus:
-  teleweave                   Main menu
-  teleweave settings          Connection settings menu
-  teleweave add               Account management menu
-
-Notes:
-  - Update uses update.sh; Git sync is fast-forward-only.
-  - Tracked local changes and unpushed commits block updates.
-  - Existing accounts/, .env, and data/ paths are checked before updating.
-HELP_TEXT
-}
-
-run_python_file() {
-  local script="$1"
-  shift || true
-  if [[ ! -x "$VENV_PY" ]]; then
-    die "Virtual environment not found: $VENV_PY"
-    return 1
-  fi
-  if [[ ! -f "$script" ]]; then
-    die "Required project script not found: $script"
-    return 1
-  fi
-  ( cd "$RUN_DIR" && "$VENV_PY" "$script" "$@" )
-}
-
-run_update() {
-  if [[ ! -f "$UPDATE_SH" ]]; then
-    die "Updater not found: $UPDATE_SH. Re-run the installer."
-    return 1
-  fi
-  bash "$UPDATE_SH" "$@"
-}
-
-run_and_pause() {
-  local status=0
-  "$@" || status=$?
-  if [[ "$status" -ne 0 ]]; then
-    warn "Command finished with exit code ${status}."
-  fi
-  pause
+# ── bot process helpers ──────────────────────────────────────────────────────
+daemon_pid() {
+  local pid; pid="$(cat "$PID_FILE" 2>/dev/null || true)"
+  [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null && printf '%s' "$pid"
   return 0
 }
+bot_pids() {
+  local pid cwd
+  command -v pgrep >/dev/null 2>&1 || return 0
+  for pid in $(pgrep -f 'main\.py' 2>/dev/null || true); do
+    [[ "$pid" == "$$" ]] && continue
+    cwd="$(readlink "/proc/${pid}/cwd" 2>/dev/null || true)"
+    [[ "$cwd" == "$INSTALL_DIR" ]] && printf '%s\n' "$pid"
+  done
+  return 0
+}
+bot_pid_list() { bot_pids | xargs; }
+
+# ── run the bot (foreground or background) with crash-restart ────────────────
+BG_MODE=0; STOP=0; CHILD=""
+run_child() {
+  if [[ "$BG_MODE" == 1 ]]; then
+    "$VENV_PY" main.py "$@" </dev/null &
+    CHILD=$!
+    while :; do wait "$CHILD"; RC=$?; kill -0 "$CHILD" 2>/dev/null || break; done
+    CHILD=""
+  else
+    # Foreground (no '&'): keeps Ctrl+C and the terminal working normally.
+    "$VENV_PY" main.py "$@"; RC=$?
+  fi
+}
+
+cleanup_run() { wake_unlock; [[ "$BG_MODE" == 1 ]] && rm -f "$PID_FILE"; return 0; }
+
+run_loop() {
+  local restart=1 fails=0 delay=3 started dur
+  while [[ "${1:-}" == --* ]]; do
+    case "$1" in
+      --no-restart) restart=0 ;;
+      --) shift; break ;;
+      *) bad "Unknown run option: $1"; return 2 ;;
+    esac; shift
+  done
+  need_env || return 1
+  wake_lock; trap cleanup_run EXIT
+  trap 'STOP=1' INT
+  trap 'STOP=1; [[ -n "$CHILD" ]] && kill -TERM "$CHILD" 2>/dev/null' TERM
+  STOP=0; RC=0
+  while :; do
+    started=$SECONDS
+    run_child "$@"
+    dur=$((SECONDS - started))
+    [[ "$STOP" == 1 ]] && break
+    case "$RC" in 0|130|143) break ;; esac
+    [[ "$restart" == 1 ]] || break
+    if (( dur < 30 )); then fails=$((fails + 1)); else fails=0; delay=3; fi
+    if (( fails >= 5 )); then bad "The bot crashed ${fails} times in a row within 30 s each. Giving up (exit ${RC})."; break; fi
+    warn "Bot exited with code ${RC} after ${dur}s. Restarting in ${delay}s (Ctrl+C to cancel)..."
+    sleep "$delay" || break
+    [[ "$STOP" == 1 ]] && break
+    delay=$((delay * 2)); (( delay > 60 )) && delay=60
+  done
+  return "$RC"
+}
+
+cmd_run() { run_loop "$@"; }
+
+cmd_start() {
+  local pid; pid="$(daemon_pid)"
+  [[ -z "$pid" ]] || { warn "Already running in background (PID ${pid})."; return 0; }
+  [[ -z "$(bot_pids)" ]] || { bad "A bot process is already running here (PID $(bot_pid_list)). Stop it first."; return 1; }
+  need_env || return 1
+  mkdir -p "$LOG_DIR"; chmod 700 "$STATE_DIR" 2>/dev/null || true
+  if [[ -f "$LOG_FILE" && "$(wc -c <"$LOG_FILE")" -gt 5242880 ]]; then mv -f "$LOG_FILE" "${LOG_FILE}.1"; fi
+  nohup bash "$SELF" __daemon "$@" >>"$LOG_FILE" 2>&1 </dev/null &
+  printf '%s\n' "$!" >"$PID_FILE"
+  sleep 2
+  if kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
+    good "Started in background (PID $(cat "$PID_FILE")). Log: teleweave logs -f"
+  else
+    bad "The bot stopped right after starting. Last log lines:"; tail -n 15 "$LOG_FILE" >&2; rm -f "$PID_FILE"; return 1
+  fi
+}
+
+cmd_stop() {
+  local pid; pid="$(daemon_pid)"
+  if [[ -z "$pid" ]]; then
+    rm -f "$PID_FILE"
+    [[ -z "$(bot_pids)" ]] && { info "The bot is not running in the background."; return 0; }
+    warn "A bot is running in a terminal (PID $(bot_pid_list)); stop it there with Ctrl+C."; return 0
+  fi
+  info "Stopping PID ${pid} (waiting for a clean shutdown)..."
+  kill -TERM "$pid" 2>/dev/null || true
+  for _ in $(seq 1 30); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+  if kill -0 "$pid" 2>/dev/null; then
+    warn "Still running after 30 s; forcing."
+    command -v pkill >/dev/null 2>&1 && pkill -KILL -P "$pid" 2>/dev/null
+    kill -KILL "$pid" 2>/dev/null || true
+  fi
+  rm -f "$PID_FILE"; good "Stopped."
+}
+
+cmd_status() {
+  local pid up; pid="$(daemon_pid)"
+  printf 'Version : %s\n' "$(version)"
+  if [[ -n "$pid" ]]; then
+    up="$(ps -o etime= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
+    printf 'Status  : running in background (PID %s%s)\n' "$pid" "${up:+, up ${up}}"
+  elif [[ -n "$(bot_pids)" ]]; then
+    printf 'Status  : running in a terminal (PID %s)\n' "$(bot_pid_list)"
+  else
+    printf 'Status  : stopped\n'
+  fi
+  [[ -f "$LOG_FILE" ]] && printf 'Log     : %s\n' "$LOG_FILE"
+  return 0
+}
+
+cmd_logs() {
+  [[ -f "$LOG_FILE" ]] || { info "No background log yet (${LOG_FILE})."; return 0; }
+  if [[ "${1:-}" == "-f" ]]; then tail -n 50 -f "$LOG_FILE"; else tail -n "${1:-100}" "$LOG_FILE"; fi
+}
+
+cmd_add() {
+  need_env || return 1
+  if [[ -f add_account.py ]]; then "$VENV_PY" add_account.py "$@"
+  else "$VENV_PY" -m Userbot.account_management.cli "$@"; fi
+}
+cmd_settings() { need_env || return 1; "$VENV_PY" settings.py "$@"; }
+cmd_update()   { bash "$UPDATE_SH" "$@"; }
+cmd_backup()   { bash "$UPDATE_SH" --backup-only; }
+cmd_reinstall(){ bash "$UPDATE_SH" --recreate-venv "$@"; }
+
+cmd_doctor() {
+  local fails=0 warns=0 out n
+  chk_ok()   { good "$*"; }
+  chk_warn() { warn "$*"; warns=$((warns + 1)); }
+  chk_fail() { bad "$*"; fails=$((fails + 1)); }
+
+  printf '%bTeleWeave doctor%b  (v%s)\n' "$B" "$R" "$(version)"
+  [[ -d .git ]] && chk_ok "Git repository present" || chk_fail "Not a Git repository"
+  if [[ -x "$VENV_PY" ]] && "$VENV_PY" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then
+    chk_ok "Python $("$VENV_PY" -c 'import sys; print("%d.%d.%d" % sys.version_info[:3])') in .venv"
+    if out="$("$VENV_PY" -m pip check 2>&1)"; then chk_ok "pip check: dependencies consistent"
+    else chk_fail "pip check failed: ${out%%$'\n'*}  -> teleweave update --reinstall-deps"; fi
+    if out="$("$VENV_PY" - <<'PY' 2>/dev/null
+import re, sys, importlib.metadata as md
+missing = []
+for line in open("requirements.txt", encoding="utf-8"):
+    line = line.split("#")[0].strip()
+    if not line:
+        continue
+    name = re.split(r"[<>=!~\[; ]", line, 1)[0]
+    try:
+        md.version(name)
+    except md.PackageNotFoundError:
+        missing.append(name)
+print(", ".join(missing))
+sys.exit(1 if missing else 0)
+PY
+)"; then chk_ok "All packages from requirements.txt are installed"
+    else chk_fail "Missing packages: ${out:-unknown}  -> teleweave update --reinstall-deps"; fi
+  else
+    chk_fail "Virtual environment missing or broken  -> teleweave update"
+  fi
+  [[ -f .env ]] && chk_ok ".env present" || chk_warn ".env not found (copy .env.example to .env and fill it in)"
+  if [[ -f .env ]] && [[ -n "$(find .env -perm /077 2>/dev/null)" ]]; then chk_warn ".env is readable by other users (chmod 600 .env)"; fi
+  n=0
+  if [[ -d Userbot/accounts ]]; then n="$(find Userbot/accounts -mindepth 1 -maxdepth 1 -type d 2>/dev/null | wc -l | tr -d ' ')"; fi
+  (( n > 0 )) && chk_ok "${n} account folder(s) found" || chk_warn "No accounts yet  -> teleweave add"
+  out="$(git status --porcelain --untracked-files=no 2>/dev/null | wc -l | tr -d ' ')"
+  (( out == 0 )) && chk_ok "No local code modifications" || chk_warn "${out} locally modified tracked file(s); 'teleweave update' will ask to stash them"
+  n="$(df -Pk . 2>/dev/null | awk 'NR==2 {print $4}')"
+  if [[ -n "$n" ]] && (( n < 204800 )); then chk_warn "Low disk space: $((n / 1024)) MB free"; else chk_ok "Disk space OK"; fi
+  if [[ "$IS_TERMUX" == 1 ]]; then
+    command -v termux-wake-lock >/dev/null 2>&1 && chk_ok "termux-wake-lock available" || chk_warn "termux-wake-lock missing (pkg install termux-tools)"
+    chk_ok "Tip: exclude Termux from battery optimisation so Android does not kill the bot"
+  fi
+  if command -v curl >/dev/null 2>&1; then
+    if curl -fsS -m 8 -o /dev/null https://core.telegram.org 2>/dev/null; then chk_ok "Direct internet/Telegram web reachable"
+    else chk_warn "Direct access to telegram.org failed (normal if you use a proxy/Cloudflare mode; check with: teleweave settings test)"; fi
+  fi
+  if [[ -n "$(daemon_pid)" || -n "$(bot_pids)" ]]; then chk_ok "Bot is running"; else chk_ok "Bot is stopped"; fi
+  printf '\n%d problem(s), %d warning(s).\n' "$fails" "$warns"
+  (( fails == 0 ))
+}
+
+# ── menus ────────────────────────────────────────────────────────────────────
+run_and_pause() { "$@"; local rc=$?; pause; return "$rc"; }
 
 settings_menu() {
-  local subchoice modechoice
-  while true; do
-    printf '\n%b=== Connection Settings ===%b\n' "$B" "$R"
-    printf '1) Show current settings\n'
-    printf '2) Change connection mode\n'
-    printf '3) Test connection\n'
-    printf '4) Back to main menu\n'
-    printf 'Your choice [1-4]: '
-    subchoice=""
-    IFS= read -r -n 1 subchoice || break
-    printf '\n'
-    case "$subchoice" in
-      1)
-        run_and_pause run_python_file "$SETTINGS_PY" show
-        ;;
-      2)
-        while true; do
-          printf '\n%b=== Change Connection Mode ===%b\n' "$B" "$R"
-          printf '1) Direct connection\n'
-          printf '2) SOCKS5 proxy\n'
-          printf '3) Cloudflare - without Worker\n'
-          printf '4) Cloudflare - with Worker\n'
-          printf '5) Back to Connection Settings\n'
-          printf 'Your choice [1-5]: '
-          modechoice=""
-          IFS= read -r -n 1 modechoice || return 0
-          printf '\n'
-          case "$modechoice" in
-            1) run_and_pause run_python_file "$SETTINGS_PY" set-direct ;;
-            2) run_and_pause run_python_file "$SETTINGS_PY" set-socks5 ;;
-            3) run_and_pause run_python_file "$SETTINGS_PY" set-cf-no-worker ;;
-            4) run_and_pause run_python_file "$SETTINGS_PY" set-cf-worker ;;
-            5) break ;;
-            *) warn "Invalid option. Choose 1-5." ;;
-          esac
-        done
-        ;;
-      3)
-        run_and_pause run_python_file "$SETTINGS_PY" test
-        ;;
-      4)
-        break
-        ;;
-      *)
-        warn "Invalid option. Choose 1-4."
-        ;;
+  local k
+  while :; do
+    clear_screen
+    printf '  ==============================================================\n'
+    printf '                     CONNECTION SETTINGS\n'
+    printf '  ==============================================================\n\n'
+    printf '    [1] Show current settings\n    [2] Change connection mode\n    [3] Test connection\n    [4] Back\n\n'
+    printf '  Your choice [1-4]: '; k="$(read_key)"; printf '\n'
+    case "$k" in
+      1) run_and_pause cmd_settings show ;;
+      2) settings_mode_menu ;;
+      3) run_and_pause cmd_settings test ;;
+      4|q) return 0 ;;
+    esac
+  done
+}
+
+settings_mode_menu() {
+  local k
+  while :; do
+    clear_screen
+    printf '  ==============================================================\n'
+    printf '                   CHANGE CONNECTION MODE\n'
+    printf '  ==============================================================\n\n'
+    printf '    [1] Direct connection\n    [2] SOCKS5 proxy\n'
+    printf '    [3] Cloudflare - without Worker (official endpoints)\n'
+    printf '    [4] Cloudflare - with Worker\n    [5] Back\n\n'
+    printf '  Your choice [1-5]: '; k="$(read_key)"; printf '\n'
+    case "$k" in
+      1) run_and_pause cmd_settings set-direct ;;
+      2) run_and_pause cmd_settings set-socks5 ;;
+      3) run_and_pause cmd_settings set-cf-no-worker ;;
+      4) run_and_pause cmd_settings set-cf-worker ;;
+      5|q) return 0 ;;
+    esac
+  done
+}
+
+tools_menu() {
+  local k
+  while :; do
+    clear_screen
+    printf '  ==============================================================\n'
+    printf '                    BACKGROUND && TOOLS\n'
+    printf '  ==============================================================\n\n'
+    printf '    [1] Start in background     [4] Show log (last 100 lines)\n'
+    printf '    [2] Stop background bot     [5] Doctor (health check)\n'
+    printf '    [3] Status                  [6] Back up accounts/data/.env\n'
+    printf '                                [7] Back\n\n'
+    printf '  Your choice [1-7]: '; k="$(read_key)"; printf '\n'
+    case "$k" in
+      1) run_and_pause cmd_start ;;
+      2) run_and_pause cmd_stop ;;
+      3) run_and_pause cmd_status ;;
+      4) run_and_pause cmd_logs 100 ;;
+      5) run_and_pause cmd_doctor ;;
+      6) run_and_pause cmd_backup ;;
+      7|q) return 0 ;;
     esac
   done
 }
 
 main_menu() {
-  local choice
-  if [[ ! -t 0 ]]; then
-    die "The interactive menu requires a terminal. Use: teleweave help"
-    return 1
-  fi
-
-  while true; do
-    printf '\n%b=== TeleWeave/Userbot — v%s ===%b\n' "$B" "$(current_version)" "$R"
-    printf '1) Run bot\n'
-    printf '2) Manage accounts\n'
-    printf '3) Connection settings\n'
-    printf '4) Update\n'
-    printf '5) Quit\n'
-    printf 'Your choice [1-5]: '
-    choice=""
-    IFS= read -r -n 1 choice || break
-    printf '\n'
-    case "$choice" in
-      1) run_and_pause run_python_file "$MAIN_PY" ;;
-      2) run_and_pause run_python_file "$ADD_ACCOUNT_PY" ;;
+  local k
+  need_tty
+  while :; do
+    clear_screen
+    printf '  ==============================================================\n'
+    printf '          TELEWEAVE/USERBOT  -  CONTROL  MENU  (v%s)\n' "$(version)"
+    printf '  ==============================================================\n\n'
+    printf '    [1] Run the bot\n    [2] Manage accounts\n    [3] Connection settings\n'
+    printf '    [4] Update\n    [5] Background & tools\n    [6] Quit\n\n'
+    printf '  --------------------------------------------------------------\n'
+    printf '   Tip: press Ctrl+C while the bot runs to stop it and return here.\n'
+    printf '  --------------------------------------------------------------\n\n'
+    printf '  Your choice [1-6]: '; k="$(read_key)"; printf '\n'
+    case "$k" in
+      1) ( cmd_run ); pause ;;
+      2) ( cmd_add ); pause ;;
       3) settings_menu ;;
-      4) run_and_pause run_update ;;
-      5) break ;;
-      *) warn "Invalid option. Choose 1-5." ;;
+      4) run_and_pause cmd_update ;;
+      5) tools_menu ;;
+      6|q) return 0 ;;
     esac
   done
 }
 
-case "${1:-}" in
-  run)
-    shift
-    run_python_file "$MAIN_PY" "$@"
-    ;;
-  add)
-    shift
-    run_python_file "$ADD_ACCOUNT_PY" "$@"
-    ;;
-  settings)
-    shift
-    if [[ "$#" -eq 0 ]]; then
-      run_python_file "$SETTINGS_PY"
-    else
-      run_python_file "$SETTINGS_PY" "$@"
-    fi
-    ;;
-  update)
-    shift
-    run_update "$@"
-    ;;
-  reinstall)
-    exec bash -o pipefail -c 'curl -fsSL https://raw.githubusercontent.com/parhamghahremani/TeleWeave/main/install.sh | bash'
-    ;;
-  version|--version)
-    printf 'TeleWeave/Userbot version %s\n' "$(current_version)"
-    ;;
-  help|--help|-h)
-    print_help
-    ;;
-  "")
-    main_menu
-    ;;
-  *)
-    printf 'Usage: teleweave [run|add|settings [command]|update|reinstall|version|help]\n' >&2
-    exit 2
-    ;;
-esac
-LAUNCHER_BODY
-  } > "$LAUNCHER_DEST"
-  chmod 0755 "$LAUNCHER_DEST"
-  ok "Launcher generated at ${LAUNCHER_DEST}."
+print_help() {
+  cat <<HELP
+TeleWeave/Userbot control  (v$(version))
 
-  # ---------------------------------------------------------------------------
-  # Compatibility alias: userbot -> teleweave (for existing users)
-  # ---------------------------------------------------------------------------
-  USERBOT_ALIAS="${BIN_DIR}/userbot"
-  if [[ ! -e "$USERBOT_ALIAS" ]]; then
-    ln -s "$LAUNCHER_DEST" "$USERBOT_ALIAS"
-    ok "Created compatibility alias: userbot -> teleweave"
+Usage: teleweave [command] [args...]      (alias: userbot)
+
+  (none)                 Interactive menu
+  run [--no-restart]     Run the bot in this terminal; restarts it after a crash
+                         (backoff, gives up after 5 quick crashes); Termux wake-lock
+  start | stop | restart Run the bot in the background (log: ${LOG_FILE})
+  status                 Show whether the bot is running
+  logs [-f | N]          Show the background log (-f follows it)
+  add                    Manage accounts
+  settings [cmd]         Connection settings menu, or one of:
+                           show | set-direct | set-socks5 [host port [user] [pass]]
+                           set-cf-no-worker | set-cf-worker [domain] | test
+  update [options]       Update code and dependencies (--check, --force, --rollback, ...)
+  reinstall              Rebuild the Python environment from scratch
+  backup                 Back up accounts/data/.env to ${STATE_DIR}/backups
+  doctor                 Health check
+  version                Show the version
+  help                   This text
+
+Your accounts/, data/ and .env are never touched by updates.
+HELP
+}
+
+# ── dispatch ─────────────────────────────────────────────────────────────────
+cmd="${1:-menu}"; [[ $# -gt 0 ]] && shift
+case "$cmd" in
+  menu)                 main_menu ;;
+  run)                  cmd_run "$@" ;;
+  __daemon)             BG_MODE=1; echo $$ >"$PID_FILE"; run_loop "$@" ;;
+  start)                cmd_start "$@" ;;
+  stop)                 cmd_stop ;;
+  restart)              cmd_stop; cmd_start "$@" ;;
+  status)               cmd_status ;;
+  logs)                 cmd_logs "$@" ;;
+  add)                  cmd_add "$@" ;;
+  settings)             if [[ $# -eq 0 && -t 0 ]]; then settings_menu; else cmd_settings "$@"; fi ;;
+  update)               cmd_update "$@" ;;
+  reinstall)            cmd_reinstall "$@" ;;
+  backup)               cmd_backup ;;
+  doctor)               cmd_doctor ;;
+  version|-v|--version) printf 'TeleWeave/Userbot version %s\n' "$(version)" ;;
+  help|-h|--help)       print_help ;;
+  *) bad "Unknown command: ${cmd}"; print_help; exit 1 ;;
+esac
+LAUNCHER_EOF
+  } >"$tmp"
+  chmod 755 "$tmp"
+  if [[ -f "$dest" ]] && cmp -s "$tmp" "$dest"; then
+    rm -f "$tmp"; ok "Launcher already up to date: ${dest}"
   else
-    log "Compatibility alias 'userbot' already exists; leaving as-is."
+    mv -f "$tmp" "$dest"; ok "Launcher written: ${dest}"
+  fi
+  if [[ -L "$alias_path" || ! -e "$alias_path" ]]; then ln -sfn "$LAUNCHER_NAME" "$alias_path" 2>/dev/null || true; fi
+}
+
+# ─────────────────────────────────── main ────────────────────────────────────
+parse_args() {
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --dir)           INSTALL_DIR="${2:?--dir needs a path}"; shift ;;
+      --repo-url)      REPO_URL="${2:?--repo-url needs a URL}"; shift ;;
+      --branch)        BRANCH_OPT="${2:?--branch needs a name}"; shift ;;
+      --no-pkg)        SKIP_PKG=1 ;;
+      --launcher-only) LAUNCHER_ONLY=1 ;;
+      --quiet)         QUIET=1 ;;
+      --force|-y|--yes) UPDATE_ARGS+=("$1") ;;
+      -h|--help)       usage; exit 0 ;;
+      *) printf 'Unknown option: %s\n\n' "$1" >&2; usage >&2; exit 2 ;;
+    esac
+    shift
+  done
+}
+
+main() {
+  parse_args "$@"
+  resolve_install_dir
+  detect_platform
+
+  if [[ "$LAUNCHER_ONLY" == "1" ]]; then write_launcher; return 0; fi
+
+  printf '%b%s%b\n' "$B" "TeleWeave/Userbot installer  (${PLATFORM})" "$R"
+  ensure_system_packages
+  migrate_legacy
+
+  local fresh=0 sha
+  if [[ -d "${INSTALL_DIR}/.git" ]]; then
+    log "Existing installation found at ${INSTALL_DIR}."
+  elif [[ -e "$INSTALL_DIR" ]]; then
+    die "${INSTALL_DIR} exists but is not a TeleWeave Git checkout. Move it away and re-run."
+  else
+    acquire_lock
+    log "Cloning ${REPO_URL} ..."
+    STAGING="${INSTALL_DIR}.partial"
+    rm -rf "$STAGING"
+    git clone --quiet --single-branch ${BRANCH_OPT:+--branch "$BRANCH_OPT"} "$REPO_URL" "$STAGING" </dev/null \
+      || die "git clone failed. Check your network and the repository URL."
+    mv -- "$STAGING" "$INSTALL_DIR"; STAGING=""
+    release_lock
+    fresh=1
+    ok "Repository cloned to ${INSTALL_DIR}"
   fi
 
-  # ---------------------------------------------------------------------------
-  # Completion summary and PATH check
-  # ---------------------------------------------------------------------------
-  printf '\n%b%s%b\n' "$B" '──────────────────────────────────────────' "$R"
-  printf '  Version: %s (%s) -> %s (%s)\n' "$OLD_VERSION" "$OLD_SHA" "$NEW_VERSION" "$NEW_SHA"
-  printf '%b%s%b\n\n' "$B" '──────────────────────────────────────────' "$R"
+  [[ -f "${INSTALL_DIR}/update.sh" ]] || die "update.sh is missing from ${INSTALL_DIR}; the repository looks incomplete."
 
+  if [[ "$fresh" == "1" ]]; then
+    # Brand-new clone: skip the (pointless) fetch and go straight to environment setup.
+    sha="$(git -C "$INSTALL_DIR" rev-parse HEAD)"
+    TELEWEAVE_PHASE=post TELEWEAVE_OLD_SHA="$sha" TELEWEAVE_ROLLBACK="" TELEWEAVE_OLD_VERSION="new" \
+      bash "${INSTALL_DIR}/update.sh" "${UPDATE_ARGS[@]}" </dev/null
+  else
+    bash "${INSTALL_DIR}/update.sh" "${UPDATE_ARGS[@]}" </dev/null
+  fi
+
+  printf '\n%bInstallation finished.%b\n' "$B" "$R"
+  printf '  Start the menu :  %s\n  Run the bot    :  %s run\n  Add an account :  %s add\n' \
+    "$LAUNCHER_NAME" "$LAUNCHER_NAME" "$LAUNCHER_NAME"
   case ":${PATH}:" in
-    *":${BIN_DIR}:"*)
-      ok "Installation complete. Run: ${LAUNCHER_NAME}"
-      ;;
-    *)
-      # In Termux, PREFIX/bin is always on PATH, so this shouldn't happen
-      if $IS_TERMUX; then
-        ok "Installation complete. Run: ${LAUNCHER_NAME}"
-      else
-        warn "Installation complete, but ${BIN_DIR} is not currently on PATH."
-        printf 'Add this line to ~/.bashrc or ~/.zshrc:\n  export PATH=%q:"$PATH"\n' "$BIN_DIR"
-        printf 'Then open a new terminal and run: %s\n' "$LAUNCHER_NAME"
-      fi
-      ;;
+    *":${BIN_DIR}:"*) ;;
+    *) warn "${BIN_DIR} is not in your PATH. Add it:  echo 'export PATH=\"${BIN_DIR}:\$PATH\"' >> ~/.bashrc && source ~/.bashrc" ;;
   esac
 }
 
-# -----------------------------------------------------------------------------
-# Signal handlers
-# -----------------------------------------------------------------------------
-handle_int_term() {
-  log "Interrupted (SIGINT/SIGTERM). Running cleanup..."
-  # The EXIT trap will handle cleanup based on marker state
-  exit 130
-}
-trap handle_int_term INT TERM
-
-handle_exit() {
-  local exit_code=$?
-  if [[ $exit_code -ne 0 && $exit_code -ne 130 ]]; then
-    # Recovery is handled at startup via determine_installation_state
-    true
-  fi
-}
-trap handle_exit EXIT
-
-# -----------------------------------------------------------------------------
-# Entry point
-# -----------------------------------------------------------------------------
 main "$@"
+exit 0
