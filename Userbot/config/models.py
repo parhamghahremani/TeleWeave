@@ -2,14 +2,15 @@
 Userbot/config/models.py
 ════════════════════════════════════════════════════════════════
 Configuration *models* — plain, immutable data. No file I/O, no
-environment reads, no `sys.exit()`, nothing that runs at import
-time. That is deliberate: models.py can be imported anywhere
-(including in tests) without side effects. Everything that actually
-touches disk or the environment lives in config/loader.py instead.
+environment reads, no `sys.exit()`, nothing that runs at import time.
+Everything that touches disk or the environment lives in
+config/loader.py.
 
-This mirrors the original config.py exactly in terms of *content*
-(same fields, same defaults, same directory layout) — only the
-loading side effects have been moved out.
+Notes on this revision:
+- Secrets (api_hash, session strings, 2FA password, proxy password) are
+  excluded from `repr()` so an accidental `log.debug(account)` or a
+  traceback can never leak them.
+- Requires Python 3.10+ (`slots=True`).
 ════════════════════════════════════════════════════════════════
 """
 from __future__ import annotations
@@ -22,27 +23,19 @@ from pathlib import Path
 @dataclass(frozen=True, slots=True)
 class Paths:
     """
-    Directory layout for the running bot, all derived from a single base
-    directory (the `userbot/` package directory, same as the original
-    `BASE_DIR = Path(__file__).parent`).
+    Directory layout for the running bot, derived from one base directory
+    (the `userbot/` package directory).
 
     Attributes:
-        base:      `userbot/` — the package root.
-        accounts:  `userbot/accounts/` — one numbered sub-folder per account.
-        data:      `userbot/data/` — runtime data root.
-        settings:  `userbot/data/settings/` — per-account module settings.
-        logs:      `userbot/data/logs/` — rotating log files.
-        modules:   `userbot/modules/` — hot-reloadable core plugin files
-                   (always loaded, every account, no opt-out).
-        modules_extra: `userbot/modules_extra/` — hot-reloadable *optional*
-                   plugin files (v3.1.0). Ships with the repo and is
-                   git-tracked exactly like `modules/` — unlike
-                   `data/settings/`, nothing here is runtime-generated,
-                   so it is intentionally not part of `ensure()` below.
-                   Which files are actually active is a *per-account*
-                   decision recorded in each account's own
-                   `data/settings/account{N}/enabled_modules.json` (see
-                   `core/loader.py`), not a property of this path itself.
+        base:          package root.
+        accounts:      `accounts/` — one numbered sub-folder per account.
+        data:          `data/` — runtime data root.
+        settings:      `data/settings/` — per-account module settings.
+        logs:          `data/logs/` — rotating log files.
+        modules:       `modules/` — core plugins (always loaded).
+        modules_extra: `modules_extra/` — optional plugins (git-tracked, not
+                       runtime-generated, hence not part of `ensure()`;
+                       which ones are active is a per-account decision).
     """
     base:          Path
     accounts:      Path
@@ -70,159 +63,138 @@ class Paths:
         """Create all required runtime directories, including any extra_dirs."""
         for d in (self.data, self.settings, self.logs, self.accounts):
             d.mkdir(parents=True, exist_ok=True)
-        if extra_dirs:
-            for d in extra_dirs:
-                d.mkdir(parents=True, exist_ok=True)
+        for d in extra_dirs or ():
+            d.mkdir(parents=True, exist_ok=True)
 
 
 # ── Global runtime settings ───────────────────────────────────────────────────
 
+#: Accepted values for `Settings.terminal_log_level` (loguru + stdlib names).
+VALID_LOG_LEVELS: frozenset[str] = frozenset(
+    {"TRACE", "DEBUG", "INFO", "SUCCESS", "WARNING", "ERROR", "CRITICAL"}
+)
+
+
 @dataclass(frozen=True, slots=True)
 class Settings:
     """
-    Global runtime settings, overridable via environment variables or a
-    `.env` file. Same variables/defaults as the original config.py:
+    Global runtime settings. Every field except `log_level` is overridable
+    through an environment variable of the SAME NAME IN UPPER CASE
+    (e.g. `ws_keepalive_interval` ← `WS_KEEPALIVE_INTERVAL`); the loader
+    derives the variable list from the fields, so this class is the single
+    inventory and a new field needs no loader change.
 
-    | Variable                                 | Default | Description                                     |
-    |------------------------------------------|---------|--------------------------------------------------|
-    | HISTORY_LIMIT                            | 2000    | Max messages scanned by clearer modules          |
-    | LOG_LEVEL                                | DEBUG   | Root logging level (file sinks only) — HARDCODED, not configurable via .env |
-    | FAST_RECONNECT_ENABLED                   | true    | Master switch for v3.1.1 fast reconnect          |
-    | FAST_RECONNECT_HEALTHY_INTERVAL          | 30      | Healthy-connection check interval (seconds)      |
-    | FAST_RECONNECT_PROBE_INTERVAL            | 3       | Backoff-probe interval during outages (seconds)  |
-    | FAST_RECONNECT_MIN_DEGRADED_INTERVAL     | 5       | Min degraded interval direct/socks5 (seconds)    |
-    | FAST_RECONNECT_CF_HEALTHY_INTERVAL       | 10      | CF mode healthy interval (seconds)               |
-    | FAST_RECONNECT_CF_MIN_DEGRADED_INTERVAL  | 3       | CF mode min degraded interval (seconds)          |
-    | AUTH_FAILURE_BACKOFF_START               | 600     | Auth failure backoff start (seconds)             |
-    | AUTH_FAILURE_BACKOFF_MAX                 | 1800    | Auth failure backoff max (seconds)               |
-    | WS_KEEPALIVE_INTERVAL                    | 15      | WS keepalive direct/socks5 (seconds)            |
-    | WS_KEEPALIVE_INTERVAL_CF                 | 10      | WS keepalive CF mode (seconds)                  |
-    | SESSION_MAX_CREATIONS_24H                | 2       | Circuit breaker: max creations per 24h          |
-    | SESSION_CODE_TIMEOUT                     | 90      | Automated code retrieval timeout (seconds)      |
-    | LOGIN_CONNECT_TIMEOUT                    | 30      | CLI connect timeout (seconds)                   |
-    | LOGIN_CODE_TIMEOUT                       | 30      | CLI code request timeout (seconds)              |
-    | LOGIN_SIGNIN_TIMEOUT                     | 30      | CLI sign-in timeout (seconds)                   |
-    | LOGIN_GET_ME_TIMEOUT                     | 10      | CLI get_me timeout (seconds)                    |
-    | LOGIN_MAX_RETRIES                        | 5       | CLI max input retries                           |
-    | TELEGRAM_FLOOD_SLEEP_THRESHOLD           | 0.5     | Flood sleep threshold (seconds)                 |
-    | TELEGRAM_REQUEST_RETRIES                 | 3       | Telegram request retries                        |
-    | TELEGRAM_RETRY_DELAY                     | 1.0     | Telegram retry delay (seconds)                  |
-    | TELEGRAM_REQUEST_TIMEOUT                 | 15      | Telegram request timeout (seconds)              |
-    | TELEGRAM_DEVICE_MODEL                    | Userbot | Custom device model                             |
-| TERMINAL_LOG_LEVEL                       | INFO    | Terminal/console log level (independent of file) |
+    Defaults (seconds unless noted):
 
-    Note: BACKOFF_START and BACKOFF_MAX were removed in v3.2.12 as they
-    were never consumed by core/reconnector.py (its backoff formulas are
-    hardcoded). The fast-reconnect settings are read directly from the
-    environment by core/reconnector.py; they are listed here for
-    discoverability as the single inventory of all configurable values.
+    | Field                                    | Default | Notes                                     |
+    |------------------------------------------|---------|-------------------------------------------|
+    | history_limit                            | 2000    | max messages scanned by clearer modules   |
+    | log_level                                | DEBUG   | file sinks only — HARDCODED, not env      |
+    | terminal_log_level                       | INFO    | console verbosity, independent of file    |
+    | fast_reconnect_enabled                   | True    | master switch for fast reconnect          |
+    | fast_reconnect_healthy_interval          | 30      | healthy-connection check interval         |
+    | fast_reconnect_probe_interval            | 3       | probe interval during outages             |
+    | fast_reconnect_min_degraded_interval     | 5       | min degraded interval (direct/socks5)     |
+    | fast_reconnect_cf_healthy_interval       | 10      | CF mode healthy interval                  |
+    | fast_reconnect_cf_min_degraded_interval  | 3       | CF mode min degraded interval             |
+    | auth_failure_backoff_start               | 600     |                                           |
+    | auth_failure_backoff_max                 | 1800    |                                           |
+    | ws_keepalive_interval                    | 15      | direct/socks5                             |
+    | ws_keepalive_interval_cf                 | 10      | CF mode                                   |
+    | session_max_creations_24h                | 2       | circuit breaker (default for accounts)    |
+    | session_code_timeout                     | 90      | login-code retrieval (default for accounts)|
+    | login_connect_timeout                    | 30      | CLI                                       |
+    | login_code_timeout                       | 30      | CLI                                       |
+    | login_signin_timeout                     | 30      | CLI                                       |
+    | login_get_me_timeout                     | 10      | CLI                                       |
+    | login_max_retries                        | 5       | CLI input retries                         |
+    | telegram_flood_sleep_threshold           | 0.5     |                                           |
+    | telegram_request_retries                 | 3       |                                           |
+    | telegram_retry_delay                     | 1.0     |                                           |
+    | telegram_request_timeout                 | 15      |                                           |
+    | telegram_device_model                    | Userbot | device model reported to Telegram         |
+
+    NOTE: core/reconnector.py still reads the FAST_RECONNECT_* variables
+    straight from the environment, so these fields are currently an
+    inventory only. Passing this object to the reconnector (instead of
+    re-reading os.environ there) would give one source of truth.
     """
     history_limit: int = 2000
-    # v3.1.9: this now controls FILE sink verbosity only (main.log and
-    # every per-account file). The terminal's own default level is
-    # independently "INFO" (see core/logging_setup.py's setup()
-    # `terminal_level` parameter) — previously this single field also
-    # governed the console, so the "DEBUG" default here meant every
-    # DEBUG-level call in the codebase scrolled past in a live terminal
-    # by default. Raising or lowering this value now only affects what's
-    # captured on disk, not what's shown live.
-    log_level:     str = "DEBUG"
+    log_level: str = "DEBUG"  # file sinks only; terminal has its own level below
 
-    # v3.1.1 — documented here for discoverability; core/reconnector.py
-    # reads the corresponding FAST_RECONNECT_* environment variables directly.
-    # These fields exist so `Settings` remains a complete inventory of
-    # configurable values even though the reconnector doesn't currently
-    # receive a `Settings` instance at runtime.
-    fast_reconnect_enabled:           bool  = True
-    fast_reconnect_healthy_interval:  float = 30.0
-    fast_reconnect_probe_interval:    float = 3.0
-    fast_reconnect_min_degraded_interval: float = 5.0
-    fast_reconnect_cf_healthy_interval:   float = 10.0
+    fast_reconnect_enabled:                  bool  = True
+    fast_reconnect_healthy_interval:         float = 30.0
+    fast_reconnect_probe_interval:           float = 3.0
+    fast_reconnect_min_degraded_interval:    float = 5.0
+    fast_reconnect_cf_healthy_interval:      float = 10.0
     fast_reconnect_cf_min_degraded_interval: float = 3.0
 
-    # Auth failure backoff (v3.1.10) - read by reconnector.py
-    auth_failure_backoff_start:  float = 600.0
-    auth_failure_backoff_max:    float = 1800.0
+    auth_failure_backoff_start: float = 600.0
+    auth_failure_backoff_max:   float = 1800.0
 
-    # WebSocket Keepalive (v3.2.9+) - read by connection_ws.py
-    ws_keepalive_interval:     float = 15.0
-    ws_keepalive_interval_cf:  float = 10.0
+    ws_keepalive_interval:    float = 15.0
+    ws_keepalive_interval_cf: float = 10.0
 
-    # Session Rotation (v3.2.15+) - read by session_rotator.py, creation_breaker.py
     session_max_creations_24h: int   = 2
     session_code_timeout:      float = 90.0
 
-    # CLI Login (v3.2.15+) - read by account_management/cli.py
     login_connect_timeout: float = 30.0
     login_code_timeout:    float = 30.0
     login_signin_timeout:  float = 30.0
     login_get_me_timeout:  float = 10.0
     login_max_retries:     int   = 5
 
-    # Telegram Client tuning (v3.2.15+) - read by telegram_client.py
     telegram_flood_sleep_threshold: float = 0.5
-    telegram_request_retries:     int   = 3
-    telegram_retry_delay:         float = 1.0
-    telegram_request_timeout:     float = 15.0
-    telegram_device_model:        str   = "Userbot"
+    telegram_request_retries:       int   = 3
+    telegram_retry_delay:           float = 1.0
+    telegram_request_timeout:       float = 15.0
+    telegram_device_model:          str   = "Userbot"
 
-    # Terminal log level (v3.2.15+) - controls console output verbosity
-    # Separate from log_level which controls file sinks only
     terminal_log_level: str = "INFO"
 
 
-# ── ConnectionSettings (v3.2.7) ────────────────────────────────────────────────
+# ── ConnectionSettings ────────────────────────────────────────────────────────
 
 #: Valid values for ConnectionSettings.mode.
-#:   "direct" — plain MTProto to Telegram IPs (the pre-3.2.7 behavior, default)
-#:   "socks5" — route the MTProto stream through a SOCKS5 proxy
-#:   "cf"     — Cloudflare route: MTProto-over-WebSocket through
-#:              *.web.telegram.org (Telegram's own web endpoints, which sit
-#:              behind Cloudflare), optionally via a personal Cloudflare
-#:              Worker when even the web domains are blocked.
+#:   "direct" — plain MTProto to Telegram IPs (default)
+#:   "socks5" — MTProto through a SOCKS5 proxy
+#:   "cf"     — MTProto-over-WebSocket via *.web.telegram.org, optionally
+#:              through a personal Cloudflare Worker.
 CONNECTION_MODES: tuple[str, ...] = ("direct", "socks5", "cf")
 
 
 @dataclass(frozen=True, slots=True)
 class ConnectionSettings:
     """
-    Global (system-wide) connection settings — v3.2.7.
-
-    Deliberately NOT per-account: the whole process (the running bot for
-    every account AND the short-lived login/verify clients built by
-    account_management/cli.py) shares one connection configuration, per
-    the owner's explicit design decision.
-
-    Loaded from `data/connection.json` by config/loader.py's
-    load_connection_settings(). Missing file / missing fields / invalid
-    values all degrade to the pre-3.2.7 direct-connection behavior — a
-    broken or hand-mangled settings file can never make the bot unable
-    to connect at all; worst case it falls back to what 3.2.6 did.
+    System-wide (not per-account) connection settings, loaded from
+    `data/connection.json`. Anything missing/invalid degrades to direct.
 
     Attributes:
-        mode:        "direct" | "socks5" | "cf" (see CONNECTION_MODES).
-        socks_host:  SOCKS5 proxy hostname/IP (socks5 mode only).
-        socks_port:  SOCKS5 proxy port (socks5 mode only).
-        socks_user:  Optional SOCKS5 username; "" = no auth.
-        socks_pass:  Optional SOCKS5 password; "" = no auth.
-        cf_worker_domain: Optional personal Cloudflare Worker domain
-                     (cf mode only). Empty string = no worker — connect
-                     directly to Telegram's own `*.web.telegram.org`
-                     endpoints (zero-configuration CF route). When set,
-                     the same WebSocket transport targets
-                     `wss://<domain>/<dc-host>/apiws` instead, and the
-                     worker relays to Telegram.
+        mode:             "direct" | "socks5" | "cf".
+        socks_host/port:  SOCKS5 endpoint (socks5 mode).
+        socks_user/pass:  optional SOCKS5 credentials ("" = no auth).
+        cf_worker_domain: optional Cloudflare Worker domain (cf mode);
+                          "" = use Telegram's own web endpoints.
     """
     mode: str = "direct"
     socks_host: str = ""
     socks_port: int = 1080
     socks_user: str = ""
-    socks_pass: str = ""
+    socks_pass: str = field(default="", repr=False)
     cf_worker_domain: str = ""
+
+    def __post_init__(self) -> None:
+        if self.mode not in CONNECTION_MODES:
+            raise ValueError(
+                f"Unknown connection mode {self.mode!r} "
+                f"(expected one of {CONNECTION_MODES})"
+            )
+        if not (1 <= self.socks_port <= 65535):
+            raise ValueError(f"socks_port out of range: {self.socks_port!r}")
 
     @classmethod
     def direct_default(cls) -> ConnectionSettings:
-        """The exact pre-3.2.7 behavior, used whenever anything is missing."""
+        """Direct connection — used whenever anything is missing."""
         return cls(mode="direct")
 
     def is_socks5(self) -> bool:
@@ -240,100 +212,86 @@ class ConnectionSettings:
             return f"Cloudflare route via {target}"
         if self.is_socks5():
             return f"SOCKS5 proxy {self.socks_host}:{self.socks_port}"
+        if self.mode == "socks5":
+            return "Direct connection (SOCKS5 selected but no host configured)"
         return "Direct connection"
 
-    def __post_init__(self) -> None:
-        if self.mode not in CONNECTION_MODES:
-            raise ValueError(
-                f"Unknown connection mode {self.mode!r} "
-                f"(expected one of {CONNECTION_MODES})"
-            )
 
-
-# ── AccountConfig ─────────────────────────────────────────────────────────────
+# ── Per-account configuration ─────────────────────────────────────────────────
 
 @dataclass(frozen=True, slots=True)
 class RotationSettings:
     """
-    Session rotation configuration (v3.2.15+).
+    Session-rotation limits (rotation itself is always on).
 
-    Rotation is MANDATORY for all accounts (enabled by default, non-configurable).
-    The 'enabled' field was removed in v3.2.15 — rotation is always on.
-    This dataclass exists only for backward compatibility when loading old
-    account.json files that may have had a rotation section.
+    Per-account overrides of the global `Settings.session_*` values: the
+    loader seeds the defaults from `Settings`, then applies anything found
+    in account.json's optional "rotation" section.
 
     Attributes:
-        max_creations_per_24h: Circuit breaker limit for automated standby creation (hardcoded: 2).
-        probe_interval_s:     Deprecated — periodic standby probe removed (standby is COLD, probe on-demand only).
-        code_timeout_s:       Timeout for automated login code extraction (seconds) (hardcoded: 90).
+        max_creations_per_24h: circuit-breaker limit for standby creation.
+        probe_interval_s:      DEPRECATED, unused (standby is cold).
+        code_timeout_s:        login-code retrieval timeout (seconds).
     """
-    # enabled field REMOVED — rotation is always enabled for all accounts
     max_creations_per_24h: int   = 2
-    probe_interval_s:     int   = 0  # deprecated, unused (standby is COLD)
-    code_timeout_s:       float = 90.0
+    probe_interval_s:      int   = 0
+    code_timeout_s:        float = 90.0
 
 
 @dataclass(frozen=True, slots=True)
 class TwoFaConfig:
     """
-    2FA configuration (v3.2.15+ simplified).
-
-    Stores the 2FA password directly in account.json for simple automated standby creation.
-    No passphrase, no vault, no encryption — direct plaintext storage for simplicity.
-    Also stores the account's user_id (from get_me()) for per-account notifications.
+    2FA configuration, stored in plaintext in account.json (by design, for
+    automated standby creation — protect the file's permissions).
 
     Attributes:
-        password: The 2FA password from Telegram (if 2FA is enabled).
-        user_id:  The Telegram user ID of this account (for per-account notifier alerts).
+        password: the Telegram 2FA password ("" if none). Hidden from repr.
+        user_id:  the account's Telegram user id (for notifier alerts).
     """
-    password: str = ""
+    password: str = field(default="", repr=False)
     user_id: int = 0
 
 
 @dataclass(frozen=True, slots=True)
 class AccountConfig:
     """
-    Immutable configuration snapshot for a single Telegram account.
-    Built once at startup by config.loader.discover_accounts() and never
-    mutated afterward — identical shape to the original config.py version.
+    Immutable snapshot of one Telegram account, built once at startup by
+    config.loader.discover_accounts().
 
     Attributes:
-        index:        Numeric folder name (1, 2, 3, …).
-        account_dir:  Absolute path to accounts/N/.
-        session_path: Path to the Telethon session file *without* the
-                      .session extension.
-        api_id:       Telegram API application ID.
-        api_hash:     Telegram API application hash.
-        phone:        E.164 phone number, e.g. "+989123456789".
-        log_file:     Absolute path to the per-account log file.
-        settings_dir: Absolute path to the per-account settings directory.
-        session_string: Optional Telethon StringSession value, loaded
-                      from sessions.json's active session (v3.2.15+).
-                      sessions.json is now the single source of truth for
-                      sessions. account.json no longer stores session_string.
-                      When set (non-empty), core/telegram_client.py
-                      connects via StringSession instead of the file-based
-                      session at session_path — session_path is still
-                      always populated for backward compatibility (e.g.
-                      account_management/cli.py's file-session tooling)
-                      but is simply not used to build the client in that
-                      case.
-        rotation:     Optional session rotation settings (v3.2.15+).
-                      Defaults to RotationSettings() which is disabled.
-        two_fa:       Optional 2FA configuration (v3.2.15+ simplified).
-                      Stores the 2FA password directly for automated standby creation.
+        index:          numeric folder name (1, 2, 3, …).
+        account_dir:    path to accounts/N/.
+        session_path:   Telethon file-session path (no `.session` suffix);
+                        kept for the CLI's file-session tooling.
+        api_id/api_hash: Telegram API credentials (api_hash hidden from repr).
+        phone:          E.164 number, e.g. "+989123456789".
+        log_file:       per-account log file path.
+        settings_dir:   per-account settings directory.
+        session_string: active StringSession from sessions.json ("" = none →
+                        a fresh login is needed). Hidden from repr.
+        rotation:       session-rotation limits.
+        two_fa:         2FA configuration.
     """
     index:          int
     account_dir:    Path
     session_path:   str
     api_id:         int
-    api_hash:       str
+    api_hash:       str = field(repr=False)
     phone:          str
     log_file:       str
     settings_dir:   Path
-    session_string: str = ""
+    session_string: str = field(default="", repr=False)
     rotation:       RotationSettings = field(default_factory=RotationSettings)
     two_fa:         TwoFaConfig = field(default_factory=TwoFaConfig)
 
 
-__all__ = ["Paths", "Settings", "AccountConfig", "ConnectionSettings", "CONNECTION_MODES"]
+__all__ = [
+    "Paths",
+    "Settings",
+    "AccountConfig",
+    "ConnectionSettings",
+    "RotationSettings",
+    "TwoFaConfig",
+    "CONNECTION_MODES",
+    "VALID_LOG_LEVELS",
+]

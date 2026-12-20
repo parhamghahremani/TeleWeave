@@ -1,26 +1,37 @@
 """
 Userbot/config/loader.py
 ════════════════════════════════════════════════════════════════
-Configuration *loading* — all the file/environment I/O that used to
-run implicitly at import time in the old config.py (including a
-bare `sys.exit()` if no accounts were found — which made the module
-nearly impossible to import for testing or tooling purposes).
+Configuration *loading* — all file/environment I/O. Nothing runs on
+import; the composition root calls these functions explicitly.
 
-Nothing in this file runs on import. The composition root
-(app/composition_root.py) calls these functions explicitly, in a
-known order, during startup. Behaviour — including every validation
-rule, every error message, and every exit path — is unchanged from
-the original config.py.
+Changes vs. the previous revision (see the review for details):
+- discover_accounts() is split into small single-purpose helpers.
+- sessions.json is written atomically (owner-only) instead of the
+  old open("w") / json.dump(path) calls (the latter never worked).
+- An invalid sessions.json is renamed to `sessions.json.invalid`
+  instead of being deleted.
+- Malformed account.json values degrade per-account instead of
+  crashing the whole startup.
+- load_settings() derives the env-var list from `Settings` itself.
+- "No accounts" raises ConfigError (a SystemExit subclass, so the
+  process still exits with the same message unless you catch it).
 ════════════════════════════════════════════════════════════════
 """
 from __future__ import annotations
 
 import json
+import re
 import sys
+from dataclasses import fields
+from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
+from typing import Any
 
-from Userbot.config.env import env_int, env_str, env_float, _env_bool, load_dotenv
+from Userbot.config.env import env_bool, env_float, env_int, env_str, load_dotenv
 from Userbot.config.models import (
+    CONNECTION_MODES,
+    VALID_LOG_LEVELS,
     AccountConfig,
     ConnectionSettings,
     Paths,
@@ -30,282 +41,395 @@ from Userbot.config.models import (
 )
 from Userbot.helpers.utils import write_json_file_atomic
 
+#: File (under paths.data) holding the system-wide connection config.
+CONNECTION_FILE: str = "connection.json"
+
+_SESSIONS_FILE = "sessions.json"
+_ACCOUNT_DIR_RE = re.compile(r"[0-9]+")  # ASCII only: "²".isdigit() is True but int("²") raises
+
+
+class ConfigError(SystemExit):
+    """
+    Fatal configuration problem. Subclasses SystemExit so the process exits
+    with the message exactly like the old `sys.exit(msg)`, while tests and
+    tooling can catch it explicitly.
+    """
+
+
+# ── Small helpers ─────────────────────────────────────────────────────────────
+
+def _warn(idx: int, message: str) -> None:
+    print(f"[CONFIG] #{idx}: {message}", file=sys.stderr)
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _as_str(value: Any) -> str:
+    """str(value).strip(), but None → "" (not the string "None")."""
+    return "" if value is None else str(value).strip()
+
+
+def _as_int(value: Any, default: int = 0) -> int:
+    try:
+        return int(value)
+    except (ValueError, TypeError):
+        return default
+
+
+def _as_float(value: Any, default: float) -> float:
+    try:
+        return float(value)
+    except (ValueError, TypeError):
+        return default
+
+
+@lru_cache(maxsize=1)
+def _string_session_cls() -> type:
+    # Telethon is slow to import (noticeably so on phones/Termux); import it
+    # once, lazily, and only when a session string actually needs checking.
+    from telethon.sessions import StringSession
+    return StringSession
+
 
 def _validate_string_session(session_str: str) -> bool:
     """
-    Validate that a string can be used as a Telethon StringSession.
-    Returns True if valid and non-empty, False if empty or invalid format.
-    Empty string creates a fresh session but is NOT a valid existing session.
+    True if *session_str* is a non-empty, well-formed Telethon StringSession.
+    (Format check only — it does not prove the session is still authorised.)
     """
     if not session_str:
-        return False  # Empty string is NOT a valid session (creates fresh)
+        return False
     try:
-        from telethon.sessions import StringSession
-        StringSession(session_str)
-        return True
+        _string_session_cls()(session_str)
     except (ValueError, TypeError):
         return False
+    return True
+
+
+# ── Settings ──────────────────────────────────────────────────────────────────
+
+# Fields not taken from the environment.
+_FIXED_SETTINGS: dict[str, Any] = {"log_level": "DEBUG"}  # file sinks always DEBUG
+
+# Field names containing these must be > 0 (0 would mean a busy loop / instant timeout).
+_POSITIVE_HINTS = ("interval", "timeout", "backoff")
 
 
 def load_settings(env_file: Path | None = None) -> Settings:
     """
-    Load a `.env` file (if given) into the process environment, then build
-    a `Settings` instance from environment variables.
+    Load a `.env` file (if given) into the environment, then build `Settings`.
 
-    Note: BACKOFF_START and BACKOFF_MAX were removed in v3.2.12 as they
-    were never consumed by core/reconnector.py.
-
-    LOG_LEVEL is HARDCODED to DEBUG — only TERMINAL_LOG_LEVEL is configurable via .env
+    Each field is read from the env var named after it in UPPER CASE, typed
+    from its default. Invalid/negative values fall back to the default.
+    `log_level` is hardcoded to DEBUG; only TERMINAL_LOG_LEVEL is configurable.
     """
     if env_file is not None:
         load_dotenv(env_file)
 
-    return Settings(
-        history_limit=env_int("HISTORY_LIMIT", 2000),
-        log_level="DEBUG",  # HARDCODED: file sinks always get DEBUG
-        terminal_log_level=env_str("TERMINAL_LOG_LEVEL", "INFO").upper(),
-        fast_reconnect_enabled=_env_bool("FAST_RECONNECT_ENABLED", True),
-        fast_reconnect_healthy_interval=env_float("FAST_RECONNECT_HEALTHY_INTERVAL", 30.0),
-        fast_reconnect_probe_interval=env_float("FAST_RECONNECT_PROBE_INTERVAL", 3.0),
-        fast_reconnect_min_degraded_interval=env_float("FAST_RECONNECT_MIN_DEGRADED_INTERVAL", 5.0),
-        fast_reconnect_cf_healthy_interval=env_float("FAST_RECONNECT_CF_HEALTHY_INTERVAL", 10.0),
-        fast_reconnect_cf_min_degraded_interval=env_float("FAST_RECONNECT_CF_MIN_DEGRADED_INTERVAL", 3.0),
-        auth_failure_backoff_start=env_float("AUTH_FAILURE_BACKOFF_START", 600.0),
-        auth_failure_backoff_max=env_float("AUTH_FAILURE_BACKOFF_MAX", 1800.0),
-        ws_keepalive_interval=env_float("WS_KEEPALIVE_INTERVAL", 15.0),
-        ws_keepalive_interval_cf=env_float("WS_KEEPALIVE_INTERVAL_CF", 10.0),
-        session_max_creations_24h=env_int("SESSION_MAX_CREATIONS_24H", 2),
-        session_code_timeout=env_float("SESSION_CODE_TIMEOUT", 90.0),
-        login_connect_timeout=env_float("LOGIN_CONNECT_TIMEOUT", 30.0),
-        login_code_timeout=env_float("LOGIN_CODE_TIMEOUT", 30.0),
-        login_signin_timeout=env_float("LOGIN_SIGNIN_TIMEOUT", 30.0),
-        login_get_me_timeout=env_float("LOGIN_GET_ME_TIMEOUT", 10.0),
-        login_max_retries=env_int("LOGIN_MAX_RETRIES", 5),
-        telegram_flood_sleep_threshold=env_float("TELEGRAM_FLOOD_SLEEP_THRESHOLD", 0.5),
-        telegram_request_retries=env_int("TELEGRAM_REQUEST_RETRIES", 3),
-        telegram_retry_delay=env_float("TELEGRAM_RETRY_DELAY", 1.0),
-        telegram_request_timeout=env_float("TELEGRAM_REQUEST_TIMEOUT", 15.0),
-        telegram_device_model=env_str("TELEGRAM_DEVICE_MODEL", "Userbot"),
+    values: dict[str, Any] = dict(_FIXED_SETTINGS)
+    for f in fields(Settings):
+        if f.name in _FIXED_SETTINGS:
+            continue
+        key, default = f.name.upper(), f.default
+        kind = type(default)
+        if kind is bool:
+            values[f.name] = env_bool(key, default)
+        elif kind is int:
+            values[f.name] = env_int(key, default, min_value=0)
+        elif kind is float:
+            positive = any(h in f.name for h in _POSITIVE_HINTS)
+            values[f.name] = env_float(key, default, min_value=0.001 if positive else 0.0)
+        else:
+            values[f.name] = env_str(key, default)
+
+    level = str(values["terminal_log_level"]).upper()
+    if level not in VALID_LOG_LEVELS:
+        print(
+            f"[CONFIG] TERMINAL_LOG_LEVEL={level!r} is not valid "
+            f"(use one of {', '.join(sorted(VALID_LOG_LEVELS))}) — using INFO.",
+            file=sys.stderr,
+        )
+        level = "INFO"
+    values["terminal_log_level"] = level
+
+    return Settings(**values)
+
+
+# ── Sessions (sessions.json) ──────────────────────────────────────────────────
+
+def _new_sessions_document(session_str: str) -> dict[str, Any]:
+    now = _utc_now_iso()
+    return {
+        "schema": 1,
+        "active": {
+            "slot": "A",
+            "string": session_str,
+            "created_at": now,
+            "status": "healthy",
+            "last_probe_ok": now,
+        },
+        "standby": None,
+        "rotation_count": 0,
+        "last_rotation": now,
+        "breaker": {
+            "state": "closed",
+            "open_until": None,
+            "failures": 0,
+            "creations_24h": [],
+        },
+    }
+
+
+def _write_sessions(path: Path, data: dict[str, Any]) -> Exception | None:
+    """Atomic, owner-only (0o600, the helper's default) write. Returns the exception or None."""
+    return write_json_file_atomic(path, data, indent=2, tmp_suffix=".json.tmp")
+
+
+def _entry_string(entry: Any) -> str:
+    """The "string" of an active/standby entry, or "" if the entry is malformed."""
+    if isinstance(entry, dict):
+        value = entry.get("string")
+        if isinstance(value, str):
+            return value.strip()
+    return ""
+
+
+def _migrate_legacy_session(idx: int, legacy_file: Path, sessions_file: Path) -> str:
+    """
+    Turn a legacy `session` text file into sessions.json.
+    Returns the valid session string ("" if none). The string is returned
+    even if persisting fails, so the account still starts.
+    """
+    try:
+        legacy = legacy_file.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError) as exc:
+        _warn(idx, f"error reading legacy session file — {exc}")
+        return ""
+
+    if not _validate_string_session(legacy):
+        _warn(idx, "legacy session file invalid, will create fresh session")
+        return ""
+
+    _warn(idx, "migrating legacy session file to sessions.json")
+    err = _write_sessions(sessions_file, _new_sessions_document(legacy))
+    if err is None:
+        _warn(idx, "migration complete — standby creation will be scheduled")
+    else:
+        _warn(idx, f"failed to write sessions.json after migration — {err}")
+    return legacy
+
+
+def _resolve_session_string(idx: int, folder: Path) -> str:
+    """
+    Return the session string to use for this account ("" → fresh login).
+
+    sessions.json is the single source of truth:
+      * valid active            → use it (drop an invalid standby)
+      * invalid active + valid standby → promote the standby
+      * both invalid            → set the file aside as sessions.json.invalid
+    """
+    sessions_file = folder / _SESSIONS_FILE
+    legacy_file = folder / "session"
+
+    if not sessions_file.exists():
+        if legacy_file.is_file():
+            return _migrate_legacy_session(idx, legacy_file, sessions_file)
+        return ""
+
+    try:
+        data = json.loads(sessions_file.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        _warn(idx, f"error reading sessions.json — {exc}")
+        return ""
+    if not isinstance(data, dict):
+        _warn(idx, "error reading sessions.json — expected a JSON object")
+        return ""
+
+    active_str = _entry_string(data.get("active"))
+    standby_str = _entry_string(data.get("standby"))
+
+    if _validate_string_session(active_str):
+        if standby_str and not _validate_string_session(standby_str):
+            data["standby"] = None  # drop the broken standby
+            _write_sessions(sessions_file, data)
+        return active_str
+
+    if _validate_string_session(standby_str):
+        now = _utc_now_iso()
+        standby = data["standby"] if isinstance(data.get("standby"), dict) else {}
+        data["active"] = {
+            "slot": standby.get("slot", "B"),
+            "string": standby_str,
+            "created_at": standby.get("created_at", now),
+            "status": "healthy",
+            "last_probe_ok": now,
+        }
+        data["standby"] = None
+        err = _write_sessions(sessions_file, data)
+        if err is None:
+            _warn(idx, "active session invalid, promoted standby to active")
+        else:
+            _warn(idx, f"promoted standby in memory but could not save sessions.json — {err}")
+        return standby_str
+
+    if active_str or standby_str:
+        backup = sessions_file.with_name(_SESSIONS_FILE + ".invalid")
+        try:
+            sessions_file.replace(backup)
+            _warn(idx, f"both active and standby sessions invalid — moved sessions.json to {backup.name}")
+        except OSError as exc:
+            _warn(idx, f"both sessions invalid and sessions.json could not be moved — {exc}")
+    return ""
+
+
+# ── Accounts ──────────────────────────────────────────────────────────────────
+
+def _parse_rotation(raw: Any, fallback: RotationSettings) -> RotationSettings:
+    """Per-account rotation overrides; any bad/missing value uses *fallback*."""
+    if not isinstance(raw, dict):
+        return fallback
+
+    max_creations = _as_int(raw.get("max_creations_per_24h"), fallback.max_creations_per_24h)
+    if max_creations < 0:
+        max_creations = fallback.max_creations_per_24h
+    code_timeout = _as_float(raw.get("code_timeout_s"), fallback.code_timeout_s)
+    if not code_timeout > 0:  # also rejects NaN
+        code_timeout = fallback.code_timeout_s
+
+    return RotationSettings(
+        max_creations_per_24h=max_creations,
+        probe_interval_s=_as_int(raw.get("probe_interval_s"), fallback.probe_interval_s),
+        code_timeout_s=code_timeout,
     )
 
 
-def discover_accounts(paths: Paths) -> list[AccountConfig]:
-    """
-    Scan `accounts/` and return one `AccountConfig` per valid sub-folder.
+def _parse_two_fa(raw: Any) -> TwoFaConfig:
+    if isinstance(raw, dict):
+        return TwoFaConfig(
+            password=_as_str(raw.get("password")),
+            user_id=_as_int(raw.get("user_id")),
+        )
+    if isinstance(raw, str):  # old format: bare password string
+        return TwoFaConfig(password=raw.strip())
+    return TwoFaConfig()
 
-    Exits the process with a descriptive error if no account folders exist,
-    or if none of them contain a valid account.json — identical behaviour
-    (including exact message text) to the original config.py.
-    """
-    paths.accounts.mkdir(exist_ok=True)
 
-    folders: list[Path] = sorted(
-        (p for p in paths.accounts.iterdir() if p.is_dir() and p.name.isdigit()),
+def _load_account(
+    idx: int, folder: Path, paths: Paths, rotation_defaults: RotationSettings
+) -> AccountConfig | None:
+    """Build one AccountConfig, or warn and return None if the folder is unusable."""
+    cfg_file = folder / "account.json"
+    if not cfg_file.exists():
+        _warn(idx, "missing account.json — skipped.")
+        return None
+
+    try:
+        raw = json.loads(cfg_file.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError, UnicodeDecodeError) as exc:
+        _warn(idx, f"cannot read account.json — {exc}")
+        return None
+    if not isinstance(raw, dict):
+        _warn(idx, "cannot read account.json — expected a JSON object")
+        return None
+
+    api_id = _as_int(raw.get("api_id"))
+    api_hash = _as_str(raw.get("api_hash"))
+    if not api_id or not api_hash:
+        _warn(idx, "missing api_id or api_hash — skipped.")
+        return None
+
+    try:
+        session_string = _resolve_session_string(idx, folder)
+    except Exception as exc:  # e.g. Telethon missing — never block other accounts
+        _warn(idx, f"error resolving session — {exc}")
+        session_string = ""
+
+    return AccountConfig(
+        index=idx,
+        account_dir=folder,
+        session_path=str(folder / "session"),
+        api_id=api_id,
+        api_hash=api_hash,
+        phone=_as_str(raw.get("phone")),
+        log_file=str(paths.logs / f"account{idx}.log"),
+        settings_dir=paths.settings / f"account{idx}",
+        session_string=session_string,
+        rotation=_parse_rotation(raw.get("rotation"), rotation_defaults),
+        two_fa=_parse_two_fa(raw.get("two_fa")),
+    )
+
+
+def discover_accounts(paths: Paths, settings: Settings | None = None) -> list[AccountConfig]:
+    """
+    Scan `accounts/` and return one `AccountConfig` per valid numbered folder.
+
+    *settings* (optional) supplies the default rotation limits
+    (SESSION_MAX_CREATIONS_24H / SESSION_CODE_TIMEOUT) that an account's own
+    "rotation" section may override. Omitted → built-in defaults (2 / 90).
+
+    Raises ConfigError (exits the process) if there are no account folders
+    or none of them is valid.
+    """
+    paths.accounts.mkdir(parents=True, exist_ok=True)
+
+    folders = sorted(
+        (p for p in paths.accounts.iterdir() if p.is_dir() and _ACCOUNT_DIR_RE.fullmatch(p.name)),
         key=lambda p: int(p.name),
     )
-
     if not folders:
-        sys.exit(
+        raise ConfigError(
             "\n[CONFIG] No account folders found in accounts/.\n"
             "         Run:  python add_account.py\n"
         )
 
-    accounts: list[AccountConfig] = []
+    rotation_defaults = (
+        RotationSettings(
+            max_creations_per_24h=settings.session_max_creations_24h,
+            code_timeout_s=settings.session_code_timeout,
+        )
+        if settings is not None
+        else RotationSettings()
+    )
 
+    accounts: list[AccountConfig] = []
+    seen: set[int] = set()
     for folder in folders:
         idx = int(folder.name)
-        cfg_file = folder / "account.json"
-
-        if not cfg_file.exists():
-            print(f"[CONFIG] #{idx}: missing account.json — skipped.", file=sys.stderr)
+        if idx in seen:  # e.g. both "1" and "01" exist
+            _warn(idx, f"duplicate account folder {folder.name!r} — skipped.")
             continue
+        seen.add(idx)
 
-        try:
-            raw: dict = json.loads(cfg_file.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError) as exc:
-            print(f"[CONFIG] #{idx}: cannot read account.json — {exc}", file=sys.stderr)
-            continue
-
-        try:
-            api_id = int(raw.get("api_id", 0))
-        except (ValueError, TypeError):
-            api_id = 0
-
-        api_hash: str = str(raw.get("api_hash", "")).strip()
-
-        if not api_id or not api_hash:
-            print(f"[CONFIG] #{idx}: missing api_id or api_hash — skipped.", file=sys.stderr)
-            continue
-
-        # Load session_string from sessions.json (single source of truth)
-        # account.json no longer stores session_string
-        session_string: str = ""
-        sessions_file = folder / "sessions.json"
-
-        # Auto-migration for old accounts (v3.2.15+): migrate legacy 'session' file to sessions.json
-        legacy_session_file = folder / "session"
-        if not sessions_file.exists() and legacy_session_file.exists():
-            try:
-                legacy_session_str = legacy_session_file.read_text(encoding="utf-8").strip()
-                if _validate_string_session(legacy_session_str):
-                    print(f"[CONFIG] #{idx}: migrating legacy session file to sessions.json", file=sys.stderr)
-                    # Create initial sessions.json with the legacy session as active
-                    from datetime import datetime, timezone
-                    now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-                    sessions_data = {
-                        "schema": 1,
-                        "active": {
-                            "slot": "A",
-                            "string": legacy_session_str,
-                            "created_at": now_iso,
-                            "status": "healthy",
-                            "last_probe_ok": now_iso,
-                        },
-                        "standby": None,
-                        "rotation_count": 0,
-                        "last_rotation": now_iso,
-                        "breaker": {
-                            "state": "closed",
-                            "open_until": None,
-                            "failures": 0,
-                            "creations_24h": [],
-                        },
-                    }
-                    try:
-                        with sessions_file.open("w", encoding="utf-8") as f:
-                            import json as json_lib
-                            json_lib.dump(sessions_data, f, indent=2)
-                        print(f"[CONFIG] #{idx}: migration complete — standby creation will be scheduled", file=sys.stderr)
-                        # Use the migrated session as active
-                        session_string = legacy_session_str
-                    except Exception as exc:
-                        print(f"[CONFIG] #{idx}: failed to write sessions.json after migration — {exc}", file=sys.stderr)
-                        # session_string will remain empty, will create fresh on login
-                else:
-                    print(f"[CONFIG] #{idx}: legacy session file invalid, will create fresh session", file=sys.stderr)
-            except Exception as exc:
-                print(f"[CONFIG] #{idx}: error reading legacy session file — {exc}", file=sys.stderr)
-
-        if sessions_file.exists():
-            try:
-                import json as json_lib
-                sessions_data = json_lib.loads(sessions_file.read_text(encoding="utf-8"))
-
-                active_str = sessions_data.get("active", {}).get("string", "") if sessions_data.get("active") else ""
-                standby_str = sessions_data.get("standby", {}).get("string", "") if sessions_data.get("standby") else ""
-
-                valid_active = _validate_string_session(active_str)
-                valid_standby = _validate_string_session(standby_str)
-
-                if valid_active:
-                    session_string = active_str
-                    # If standby is invalid, clear it to avoid issues later
-                    if not valid_standby and standby_str:
-                        sessions_data["standby"] = None
-                        try:
-                            json_lib.dump(sessions_data, folder / "sessions.json", indent=2)
-                        except Exception:
-                            pass
-                elif valid_standby:
-                    # Promote standby to active
-                    session_string = standby_str
-                    # Write back the promotion to sessions.json (swap roles)
-                    now_iso = __import__('datetime').datetime.now(__import__('datetime').timezone.utc).isoformat().replace("+00:00", "Z")
-                    standby_data = sessions_data.get("standby") if isinstance(sessions_data.get("standby"), dict) else {}
-                    sessions_data["active"] = {
-                        "slot": standby_data.get("slot", "B"),
-                        "string": standby_str,
-                        "created_at": standby_data.get("created_at", now_iso),
-                        "status": "healthy",
-                        "last_probe_ok": now_iso,
-                    }
-                    sessions_data["standby"] = None
-                    try:
-                        with (folder / "sessions.json").open("w", encoding="utf-8") as f:
-                            json_lib.dump(sessions_data, f, indent=2)
-                        print(f"[CONFIG] #{idx}: active session invalid, promoted standby to active", file=sys.stderr)
-                    except Exception:
-                        pass
-                else:
-                    # Both invalid - clear sessions.json to start fresh
-                    if active_str or standby_str:
-                        print(f"[CONFIG] #{idx}: both active and standby sessions invalid — cleared sessions.json", file=sys.stderr)
-                        try:
-                            (folder / "sessions.json").unlink(missing_ok=True)
-                        except Exception:
-                            pass
-                    # session_string remains empty - will create fresh session on login
-
-            except Exception as exc:
-                print(f"[CONFIG] #{idx}: error reading sessions.json — {exc}", file=sys.stderr)
-                # Fall back to empty string - will create fresh session
-
-        # Optional (v3.2.15+). Rotation settings — rotation is MANDATORY (always enabled) v3.2.15+.
-        # The 'enabled' field was removed in v3.2.15; we ignore it for backward compatibility.
-        raw_rot = raw.get("rotation")
-        if isinstance(raw_rot, dict):
-            rotation = RotationSettings(
-                max_creations_per_24h=int(raw_rot.get("max_creations_per_24h", RotationSettings.max_creations_per_24h)),
-                probe_interval_s=int(raw_rot.get("probe_interval_s", RotationSettings.probe_interval_s)),
-                code_timeout_s=float(raw_rot.get("code_timeout_s", RotationSettings.code_timeout_s)),
-            )
-        else:
-            rotation = RotationSettings()
-
-        two_fa = TwoFaConfig()
-        raw_two_fa = raw.get("two_fa")
-        if isinstance(raw_two_fa, dict):
-            two_fa = TwoFaConfig(
-                password=str(raw_two_fa.get("password", "")),
-                user_id=int(raw_two_fa.get("user_id", 0) or 0),
-            )
-        elif isinstance(raw_two_fa, str):
-            # Backward compatibility: if it was a string (old format)
-            two_fa = TwoFaConfig(password=raw_two_fa)
-
-        accounts.append(
-            AccountConfig(
-                index=idx,
-                account_dir=folder,
-                session_path=str(folder / "session"),
-                api_id=api_id,
-                api_hash=api_hash,
-                phone=str(raw.get("phone", "")).strip(),
-                log_file=str(paths.logs / f"account{idx}.log"),
-                settings_dir=paths.settings / f"account{idx}",
-                session_string=session_string,
-                rotation=rotation,
-                two_fa=two_fa,
-            )
-        )
+        account = _load_account(idx, folder, paths, rotation_defaults)
+        if account is not None:
+            accounts.append(account)
 
     if not accounts:
-        sys.exit(
+        raise ConfigError(
             "\n[CONFIG] No valid accounts found.\n"
             "         Check your account.json files.\n"
         )
-
     return accounts
 
 
-# ── Connection settings (v3.2.7) ───────────────────────────────────────────────
+# ── Connection settings ───────────────────────────────────────────────────────
 
-#: File (under paths.data) holding the single system-wide connection config.
-#: Written by save_connection_settings(); read by load_connection_settings().
-CONNECTION_FILE: str = "connection.json"
+def _normalize_domain(value: Any) -> str:
+    """'https://Worker.Example.dev/path' → 'worker.example.dev'."""
+    domain = _as_str(value).lower()
+    if "://" in domain:
+        domain = domain.split("://", 1)[1]
+    return domain.split("/", 1)[0].strip()
 
 
 def load_connection_settings(paths: Paths) -> ConnectionSettings:
     """
-    Load the system-wide connection settings from `data/connection.json`.
+    Load `data/connection.json`. Every failure mode (missing/unreadable file,
+    bad JSON, bad fields) degrades to `ConnectionSettings.direct_default()`.
+    Never prints, raises, or exits.
 
-    Every failure mode — missing file, unreadable file, invalid JSON,
-    missing/invalid fields — degrades to `ConnectionSettings.direct_default()`
-    (the exact pre-3.2.7 behavior). A hand-mangled settings file can never
-    leave the bot unable to connect; worst case it falls back to what 3.2.6
-    did. Nothing here prints, raises, or exits.
-
-    v3.2.7 file schema (all keys optional; unknown keys ignored):
+    Schema (all keys optional; unknown keys ignored):
 
         {
           "mode": "direct" | "socks5" | "cf",
@@ -313,54 +437,41 @@ def load_connection_settings(paths: Paths) -> ConnectionSettings:
           "cf":    {"worker_domain": str}
         }
     """
-    file = paths.data / CONNECTION_FILE
-
     try:
-        raw: dict = json.loads(file.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        raw = json.loads((paths.data / CONNECTION_FILE).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return ConnectionSettings.direct_default()
-
     if not isinstance(raw, dict):
         return ConnectionSettings.direct_default()
 
-    mode = str(raw.get("mode", "direct")).strip().lower()
-    if mode not in ("direct", "socks5", "cf"):
+    mode = _as_str(raw.get("mode") or "direct").lower()
+    if mode not in CONNECTION_MODES:
         return ConnectionSettings.direct_default()
 
-    socks = raw.get("socks5") or {}
-    if not isinstance(socks, dict):
-        socks = {}
+    socks = raw.get("socks5")
+    socks = socks if isinstance(socks, dict) else {}
+    cf = raw.get("cf")
+    cf = cf if isinstance(cf, dict) else {}
 
-    cf = raw.get("cf") or {}
-    if not isinstance(cf, dict):
-        cf = {}
-
-    try:
-        socks_port = int(socks.get("port", 1080))
-    except (ValueError, TypeError):
-        socks_port = 1080
-    if not (1 <= socks_port <= 65535):
-        socks_port = 1080
+    port = _as_int(socks.get("port"), 1080)
+    if not (1 <= port <= 65535):
+        port = 1080
 
     return ConnectionSettings(
         mode=mode,
-        socks_host=str(socks.get("host", "")).strip(),
-        socks_port=socks_port,
-        socks_user=str(socks.get("username", "")).strip(),
-        socks_pass=str(socks.get("password", "")),
-        cf_worker_domain=str(cf.get("worker_domain", "")).strip().lower(),
+        socks_host=_as_str(socks.get("host")),
+        socks_port=port,
+        socks_user=_as_str(socks.get("username")),
+        socks_pass=str(socks.get("password") or ""),
+        cf_worker_domain=_normalize_domain(cf.get("worker_domain")),
     )
 
 
 def save_connection_settings(paths: Paths, settings: ConnectionSettings) -> Exception | None:
     """
-    Atomically write *settings* to `data/connection.json`.
-
-    Uses the same write_json_file_atomic() pattern as every other settings
-    file in this project: a crash mid-write can never corrupt the real file,
-    only the sibling temp file. Returns the exception on failure (or None on
-    success) — the caller decides how loudly to report it; the settings
-    menu (settings.py, Phase 5) will surface it in Persian.
+    Atomically write *settings* to `data/connection.json` (owner-only 0o600 via
+    write_json_file_atomic — it may hold a proxy password). Returns the
+    exception on failure, else None.
     """
     data = {
         "mode": settings.mode,
@@ -370,18 +481,20 @@ def save_connection_settings(paths: Paths, settings: ConnectionSettings) -> Exce
             "username": settings.socks_user,
             "password": settings.socks_pass,
         },
-        "cf": {
-            "worker_domain": settings.cf_worker_domain,
-        },
+        "cf": {"worker_domain": settings.cf_worker_domain},
     }
 
-    paths.data.mkdir(parents=True, exist_ok=True)
+    try:
+        paths.data.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        return exc
     return write_json_file_atomic(
         paths.data / CONNECTION_FILE, data, indent=2, tmp_suffix=".json.tmp"
     )
 
 
 __all__ = [
+    "ConfigError",
     "load_settings",
     "discover_accounts",
     "load_connection_settings",

@@ -114,14 +114,62 @@ Format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/) an
 - **`get_file_size`**: Negative size returns `"Unknown"` instead of raising `ValueError`; output for all valid sizes unchanged.
 - **`get_file_extension`**: Names like `file.` or dot-files like `.bashrc` now return `None` instead of `"."` / `".bashrc"`.
 
-### ⚠️ Behaviour changes — `utils.py`
-- `truncate` output is one character shorter than before; the 4096 limit is now truly respected.
-- JSON files written through `write_json_file_atomic` are **owner-only (600)** on POSIX by default.
-- Each write performs an `fsync` (a few milliseconds on phone storage).
-- Temp-file naming changed to `.<name>.<random><tmp_suffix>`.
-- `FLOOD_ERRORS` is now `(errors.FloodError,)` — covers any future flood subclass Telethon adds.
+### 🔧 Fixed — Configuration Package (v3.2.16)
+- **Crash on partial `rotation` section** (`loader.py`): `RotationSettings.<field>` was used as a default, but on a `slots=True` dataclass that is a `member_descriptor`, so an `account.json` whose `rotation` block lacked a key raised `TypeError` and aborted startup. Defaults now come from a real `RotationSettings` instance.
+- **Invalid standby was never cleared** (`loader.py`): `json.dump(data, <Path>)` always failed and the error was swallowed. Replaced by a working atomic write.
+- **`sessions.json` written atomically** (`loader.py`): migration, standby promotion and standby cleanup use `write_json_file_atomic()` (owner-only `0o600`) instead of plain `open("w")`, so a crash can no longer truncate the file holding the session strings.
+- **No more deleting `sessions.json`** (`loader.py`): when both active and standby sessions are invalid the file is moved to `sessions.json.invalid` instead of being unlinked (consistent with the fail-closed `SessionStore`). A legacy `session` string that is valid is still used for this run even if persisting `sessions.json` fails.
+- **Malformed `account.json` no longer aborts startup** (`loader.py`): a non-object JSON root, `null` values (`api_hash: null` used to become the string `"None"`), or bad `rotation` / `two_fa.user_id` values now fall back to defaults or skip that single account.
+- **Account folder detection** (`loader.py`): only ASCII digit folder names are accepted (`"²".isdigit()` was `True` but `int()` raised); duplicate indexes (`1` and `01`) are skipped with a warning.
+- **`.env` / env readers** (`env.py`): `env_bool` returns the default for unrecognised text (it used to return `False`, so `FAST_RECONNECT_ENABLED=ture` silently disabled the feature); blank values count as unset in `env_str`; `nan`/`inf` rejected in `env_float`; optional `min_value`/`max_value`. The fallback `.env` parser now handles `export KEY=...`, inline `# comments`, matching quotes and a UTF-8 BOM.
+- **Secrets hidden from `repr()`** (`models.py`): `api_hash`, `session_string`, the 2FA password and the SOCKS5 password are excluded from dataclass `repr`, so logging an `AccountConfig` or a traceback cannot leak them. `ConnectionSettings` now also validates `socks_port`; `describe()` says so when SOCKS5 is selected without a host.
+- **`load_settings` derived from `Settings`** (`loader.py`): each field is read from the env var of the same name in upper case, typed from its default (no more 25 hand-written lines to keep in sync). Invalid `TERMINAL_LOG_LEVEL` falls back to `INFO` with a warning; negative values (and zero for interval/timeout/backoff fields) fall back to the default.
+- **Per-account rotation defaults** (`loader.py`, `composition_root.py`): `discover_accounts(paths, settings=None)` seeds `RotationSettings` from `SESSION_MAX_CREATIONS_24H` / `SESSION_CODE_TIMEOUT`; an account's own `rotation` section still overrides them. `composition_root.py` now passes `self.settings`.
+- **Smaller cleanups** (`loader.py`): `discover_accounts` split into `_load_account`, `_resolve_session_string`, `_parse_rotation`, `_parse_two_fa`; Telethon's `StringSession` is imported once and lazily; redundant `import json as json_lib` / `__import__('datetime')` removed; `cf.worker_domain` is normalised (`https://X.dev/path` → `x.dev`); fixed the mis-indented `TERMINAL_LOG_LEVEL` row in the `Settings` docstring.
+
+### ⚠️ Behaviour changes — configuration package
+- `discover_accounts` raises `ConfigError` (a `SystemExit` subclass) instead of calling `sys.exit()`; process exit and message are identical.
+- Out-of-range / unparsable environment values fall back to the default instead of being used (`nan`, negatives, a zero interval).
+- `TERMINAL_LOG_LEVEL` must be one of TRACE, DEBUG, INFO, SUCCESS, WARNING, ERROR, CRITICAL; anything else becomes INFO.
+- An unusable `sessions.json` is kept as `sessions.json.invalid` rather than deleted.
+- `core/reconnector.py`, `core/session_rotator.py` and `core/connection_manager.py` still read their own environment variables directly (unchanged).
+
+### 🔧 Fixed — Helpers (`Userbot/helpers/utils.py`)
+- **`read_json_file` never raises**: Non-UTF-8 files (e.g. UTF-16 / ANSI saved by Notepad) now return `(None, exc)` instead of raising `UnicodeDecodeError`; UTF-8 BOM files are read normally.
+- **`truncate(text, n)` counts the ellipsis**: Result is at most `n` characters (was `n+1`); `n <= 0` returns `""`.
+- **`write_json_file_atomic` hardened**: Unique temp file per target (`.<name>.<random><tmp_suffix>`), `fsync` before atomic rename, temp file removed on every failure, Windows rename retry on `PermissionError`, default permissions `0o600` (owner only) on POSIX; pass `mode=0o644` to keep the old permissions for a specific file. No effect on Windows.
+- **`resolve_entity_by_id`**: Telethon's own cache is tried first; `-100…` IDs cost one request instead of three; `0` is rejected without any request; `UserEmpty` / `ChatEmpty` / `ChannelForbidden` / `ChatForbidden` placeholders are skipped instead of returned as resolved entities.
+- **`batch_delete`**: Connection loss (`ConnectionError` / `TimeoutError`) stops immediately and returns the partial count instead of retrying every message one-by-one (up to 100 failing calls per batch). A batch skipped after the flood-retry cap is logged with its size.
+- **`safe_delete`**: Real permission errors keep the "permission denied" label; other `RPCError`s are reported by their actual type.
+- **`format_user_status`**: `LastWeek` / `LastMonth` / `Empty` statuses are now localized in Persian instead of raw English class names.
+- **`get_file_size`**: Negative size returns `"Unknown"` instead of raising `ValueError`; output for all valid sizes unchanged.
+- **`get_file_extension`**: Names like `file.` or dot-files like `.bashrc` now return `None` instead of `"."` / `".bashrc"`.
+- **`FLOOD_ERRORS`** is now `(errors.FloodError,)` — the common base of all four flood classes on Telethon 1.46 — so any sibling added later is covered too.
+
+### ⚠️ Behaviour changes to be aware of
+- Text cut by `truncate` is one character shorter than before (all 8 call sites; the 4096 limit is now really respected).
+- JSON files written through `write_json_file_atomic` are now **owner-only (600)** on POSIX by default (account settings can contain credentials). Pass `mode=0o644` to keep the old permissions for a specific file. No effect on Windows.
+- Each write now performs an `fsync` (a few milliseconds on phone storage).
+- Temp-file naming changed to `.<name>.<random><tmp_suffix>` (the `tmp_suffix` argument is still accepted); the file next to the target is no longer `<stem>.tmp`.
+- `FLOOD_ERRORS` is now `(errors.FloodError,)` — the common base of all four flood classes on Telethon 1.46 — so any sibling added later is covered too.
 
 ### 🗑️ Removed
+- Dashboard package: `Userbot/modules_extra/packages/dashboard/` (FastAPI, EventBus, SharedState, templates, routes)
+- Dashboard tests: `tests/test_dashboard.py`
+- Dashboard config files for all 11 modules
+- Deployment files: `Dockerfile`, `docker-compose.yml`, `nginx.conf`, `DEPLOYMENT.md`, `.dockerignore`
+- Dashboard docs: `DASHBOARD_IMPLEMENTATION_CHECKLIST.md`, `DASHBOARD_AI_PROMPT.md`, `DASHBOARD_PHASES.md`
+- Module config schema files (will be re-added properly in future)
+- All `__pycache__` directories from project root
+- Dashboard menu logic removed from `Userbot/modules_extra/menu.py` (replaced by `Userbot/modules_extra/cli.py`)
+- All `__pycache__` directories from project root (again, for clarity)
+
+### ✨ Changed
+- **Test suite**: Core 36 tests (session rotation, breaker, reconnector, etc.) — all pass
+- **Clean baseline**: v3.2.16 is a stable, verified foundation for future features
+- **Test plan**: Comprehensive test plan (`.temp_docs/fixes-plan.md`) with execution reports for all 7 phases
+
+### 🚀 Cloudflare Worker v2.0.0 (cloudflare/tg-relay-worker.js)
 - Dashboard package: `Userbot/modules_extra/packages/dashboard/` (FastAPI, EventBus, SharedState, templates, routes)
 - Dashboard tests: `tests/test_dashboard.py`
 - Dashboard config files for all 11 modules
