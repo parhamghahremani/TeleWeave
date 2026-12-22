@@ -45,12 +45,22 @@ Public API (used by core/connection_selector.py):
         is configured, directly to web.telegram.org otherwise.
     ws_probe_target(conn)      → (host, port) for the reconnector's
         cheap probes.
+
+Logging: WsStream logs through Telethon's own connection logger
+(``telethon.network.connection.connection``). Its DEBUG lines (keepalive,
+pings) only appear when that logger is allowed to emit DEBUG — set the
+environment variable TELETHON_NETWORK_LOG_LEVEL=DEBUG (see logging_setup).
+
+Environment: WS_KEEPALIVE_INTERVAL (direct/socks5, default 15 s) and
+WS_KEEPALIVE_INTERVAL_CF (cf mode, default 10 s); 0 disables, positive
+values are clamped to at least 1 s.
 ════════════════════════════════════════════════════════════════
 """
 from __future__ import annotations
 
 import asyncio
 import base64
+import functools
 import hashlib
 import os
 import ssl
@@ -62,6 +72,9 @@ from telethon.network.connection.tcpobfuscated import ObfuscatedIO
 
 from Userbot.config.models import ConnectionSettings
 from Userbot.core.domain_normalizer import normalize_worker_domain
+from Userbot.core.logging_setup import get_logger
+
+log = get_logger(__name__)
 
 # Telegram's official web endpoints: DC id → hostname prefix
 # ("-1" raises the per-hostname simultaneous-connection limit and
@@ -76,10 +89,49 @@ _DC_NAMES = {
 _WS_PORT = 443
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
+#: Largest WebSocket frame accepted from the peer. MTProto messages are far
+#: smaller; the cap stops a faulty or hostile server from forcing a huge
+#: allocation with a single frame header.
+_MAX_FRAME_BYTES = 16 * 1024 * 1024
+#: RFC 6455 §5.5: control frames (ping/pong/close) carry at most 125 bytes.
+_MAX_CONTROL_PAYLOAD = 125
+#: Consume-offset compaction threshold of the receive buffer.
+_COMPACT_BUFFER_AT = 64 * 1024
+
+# Browser identity sent in the handshake (the edge expects a browser-like
+# client). Bump when it gets stale.
+_WS_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
+)
+
+_unknown_dc_warned: set = set()
+
 
 def dc_ws_host(dc_id: int) -> str:
-    """Map a Telegram DC id to its official WebSocket endpoint host."""
-    return f"{_DC_NAMES.get(dc_id, 'venus')}-1.web.telegram.org"
+    """Map a Telegram DC id to its official WebSocket endpoint host.
+
+    An unknown DC id falls back to DC2's host — logged once, because an
+    auth key belongs to ONE data center and would be rejected elsewhere.
+    """
+    name = _DC_NAMES.get(dc_id)
+    if name is None:
+        if dc_id not in _unknown_dc_warned:
+            _unknown_dc_warned.add(dc_id)
+            log.warning("Unknown Telegram DC id %r for the WebSocket endpoint — falling back to DC2", dc_id)
+        name = "venus"
+    return f"{name}-1.web.telegram.org"
+
+
+def _worker_host(conn: ConnectionSettings) -> str:
+    """The normalized Worker hostname, or "" when none is configured/usable."""
+    raw = getattr(conn, "cf_worker_domain", "") or ""
+    if not raw:
+        return ""
+    host = normalize_worker_domain(raw)
+    if not host:
+        log.warning("cf Worker domain %r is not a valid hostname — ignoring it (direct web.telegram.org route)", raw)
+    return host
 
 
 def ws_probe_target(conn: ConnectionSettings, dc_id: int = 2) -> tuple[str, int]:
@@ -89,15 +141,13 @@ def ws_probe_target(conn: ConnectionSettings, dc_id: int = 2) -> tuple[str, int]
     when one is configured (its edge is what must be reachable),
     otherwise Telegram's own web endpoint for the user's DC.
 
-    v3.2.15 (Phase 3): Uses dynamic DC ID instead of hardcoded DC 2.
-
     Args:
         conn: ConnectionSettings
         dc_id: The user's Telegram DC ID (1-5). Defaults to 2 if not available.
     """
-    if conn.cf_worker_domain:
-        normalized = normalize_worker_domain(conn.cf_worker_domain)
-        return (normalized, _WS_PORT)
+    worker = _worker_host(conn)
+    if worker:
+        return (worker, _WS_PORT)
     return (dc_ws_host(dc_id), _WS_PORT)
 
 
@@ -115,22 +165,22 @@ def _xor_mask(data: bytes, key: bytes) -> bytes:
     ).to_bytes(len(data), "little")
 
 
-# ─── v3.2.9: Keepalive configuration ──────────────────────────────────────
-# Can be overridden via environment variable for tuning
-import os as _os
-
-# v3.2.15: CF mode needs shorter keepalive due to Cloudflare edge idle timeouts
-# Default: 15s for direct/socks5, 10s for CF mode (matching CF healthy interval)
+# ─── Keepalive configuration ──────────────────────────────────────────────
+# CF mode needs a shorter keepalive because of Cloudflare edge idle
+# timeouts. Defaults: 15 s for direct/socks5, 10 s for CF mode.
 def _get_keepalive_interval(is_cf: bool = False) -> float:
-    """Get ping interval from env. CF mode defaults to 10s, others 15s. Set to 0 to disable."""
+    """Ping interval from env. 0 disables; other values are clamped to >= 1 s."""
+    default = 10.0 if is_cf else 15.0
+    key = "WS_KEEPALIVE_INTERVAL_CF" if is_cf else "WS_KEEPALIVE_INTERVAL"
     try:
-        if is_cf:
-            val = float(_os.environ.get("WS_KEEPALIVE_INTERVAL_CF", "10"))
-        else:
-            val = float(_os.environ.get("WS_KEEPALIVE_INTERVAL", "15"))
-        return max(0, val)
+        val = float(os.environ.get(key, str(default)))
     except ValueError:
-        return 10.0 if is_cf else 15.0
+        return default
+    if val != val or val < 0:  # NaN or negative
+        return default
+    if val == 0:
+        return 0.0
+    return max(1.0, val)
 
 
 class WsStream:
@@ -149,10 +199,8 @@ class WsStream:
     signal Telethon's recv loop maps to "server closed the
     connection", so reconnects behave like any TCP drop.
 
-    v3.2.9: Adds outgoing ping/keepalive to prevent idle timeouts on
-    Cloudflare edge / Telegram WebSocket endpoints. Configurable via
-    WS_KEEPALIVE_INTERVAL environment variable (default 15s, 0 = disable).
-    v3.2.15: CF mode uses shorter 10s default keepalive (WS_KEEPALIVE_INTERVAL_CF).
+    Outgoing pings (keepalive) prevent idle timeouts on the Cloudflare
+    edge / Telegram WebSocket endpoints; see _get_keepalive_interval().
     """
 
     def __init__(self, host: str, path: str, log=None, is_cf: bool = False):
@@ -162,14 +210,38 @@ class WsStream:
         self._tr_reader: asyncio.StreamReader | None = None
         self._tr_writer: asyncio.StreamWriter | None = None
         self._buf = bytearray()
+        self._pos = 0  # consume offset into _buf (avoids a memmove per read)
         self._eof = False
-        # v3.2.9: keepalive task
         self._keepalive_task: asyncio.Task | None = None
         self._keepalive_interval = _get_keepalive_interval(is_cf=is_cf)
 
     # ── connect / handshake ─────────────────────────────────────
 
     async def connect(self, timeout=None, local_addr=None) -> None:
+        """Open the TLS connection and perform the WebSocket upgrade.
+
+        On ANY failure (refused upgrade, bad accept token, timeout,
+        cancellation) the half-open socket is closed before the error
+        propagates — the caller never receives the stream, so nobody else
+        could close it (it used to leak one file descriptor per failed
+        attempt).
+        """
+        try:
+            await self._open_and_upgrade(timeout, local_addr)
+        except BaseException:
+            self._abort_transport()
+            raise
+
+    def _abort_transport(self) -> None:
+        writer = self._tr_writer
+        self._eof = True
+        if writer is not None:
+            try:
+                writer.close()
+            except Exception:
+                pass
+
+    async def _open_and_upgrade(self, timeout, local_addr) -> None:
         ctx = ssl.create_default_context()
         open_kw = {"ssl": ctx}
         if local_addr is not None:
@@ -187,9 +259,7 @@ class WsStream:
         request = (
             f"GET {self._path} HTTP/1.1\r\n"
             f"Host: {self._host}\r\n"
-            "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
-            " AppleWebKit/537.36 (KHTML, like Gecko)"
-            " Chrome/130.0.0.0 Safari/537.36\r\n"
+            f"User-Agent: {_WS_USER_AGENT}\r\n"
             "Origin: https://web.telegram.org\r\n"
             "Upgrade: websocket\r\n"
             "Connection: Upgrade\r\n"
@@ -211,6 +281,10 @@ class WsStream:
             partial = e.partial.decode("utf-8", "replace")[:512]
             raise ConnectionError(
                 f"{self._host} closed during WebSocket handshake: {partial}"
+            ) from e
+        except asyncio.LimitOverrunError as e:
+            raise ConnectionError(
+                f"{self._host} sent an oversized/invalid HTTP response head during WebSocket handshake"
             ) from e
         head_text = head.decode("utf-8", "replace")
 
@@ -240,7 +314,6 @@ class WsStream:
         # binary channel works regardless (verified live), so a
         # missing echo is not an error.
 
-        # v3.2.9: Start keepalive task if enabled
         if self._keepalive_interval > 0:
             self._keepalive_task = asyncio.create_task(
                 self._keepalive_loop(),
@@ -249,11 +322,23 @@ class WsStream:
 
     # ── writer surface (sync write + async drain, like StreamWriter) ──
 
+    def _writer_closing(self) -> bool:
+        w = self._tr_writer
+        if w is None:
+            return True
+        is_closing = getattr(w, "is_closing", None)
+        return bool(is_closing()) if callable(is_closing) else False
+
     def write(self, data: bytes) -> None:
         """Queue `data` as one masked binary frame. Sync by design —
-        Telethon's send loop calls write() then awaits drain()."""
+        Telethon's send loop calls write() then awaits drain().
+
+        Raises ConnectionError when the stream is not connected or already
+        closed (a closed asyncio transport would silently drop the data)."""
         if not data:
             return
+        if self._writer_closing():
+            raise ConnectionError("WebSocket is not connected or already closed")
         mask = os.urandom(4)
         header = bytearray(b"\x82")  # FIN + binary opcode
         n = len(data)
@@ -269,19 +354,29 @@ class WsStream:
         self._tr_writer.write(bytes(header) + _xor_mask(data, mask))
 
     async def drain(self) -> None:
+        if self._tr_writer is None:
+            raise ConnectionError("WebSocket is not connected")
         await self._tr_writer.drain()
 
     # ── reader surface ──────────────────────────────────────────
 
     async def readexactly(self, n: int) -> bytes:
-        while len(self._buf) < n:
+        while len(self._buf) - self._pos < n:
             if self._eof:
-                partial = bytes(self._buf)
+                partial = bytes(self._buf[self._pos:])
                 self._buf.clear()
+                self._pos = 0
                 raise asyncio.IncompleteReadError(partial, n)
             await self._read_frame()
-        out = bytes(self._buf[:n])
-        del self._buf[:n]
+        end = self._pos + n
+        out = bytes(self._buf[self._pos:end])
+        self._pos = end
+        if self._pos >= len(self._buf):
+            self._buf.clear()
+            self._pos = 0
+        elif self._pos >= _COMPACT_BUFFER_AT:
+            del self._buf[:self._pos]
+            self._pos = 0
         return out
 
     async def _read_frame(self) -> None:
@@ -300,8 +395,10 @@ class WsStream:
             length = struct.unpack(
                 ">Q", await self._tr_reader.readexactly(8)
             )[0]
-            if length >= 1 << 63:
-                raise ConnectionError("absurd WebSocket frame length")
+        if length > _MAX_FRAME_BYTES:
+            raise ConnectionError(f"WebSocket frame too large ({length} bytes)")
+        if opcode >= 0x8 and length > _MAX_CONTROL_PAYLOAD:
+            raise ConnectionError(f"WebSocket control frame too large ({length} bytes)")
         mask = await self._tr_reader.readexactly(4) if masked else None
         payload = await self._tr_reader.readexactly(length)
         if mask:
@@ -340,10 +437,11 @@ class WsStream:
     # ── close surface ────────────────────────────────────────────
 
     def close(self) -> None:
-        # v3.2.9: Cancel keepalive task first
+        # Cancel keepalive first
         if self._keepalive_task is not None and not self._keepalive_task.done():
             self._keepalive_task.cancel()
-            self._keepalive_task = None
+        self._keepalive_task = None
+        self._eof = True  # later reads end cleanly with IncompleteReadError
 
         if self._tr_writer is None or self._tr_writer.is_closing():
             return
@@ -354,31 +452,36 @@ class WsStream:
         self._tr_writer.close()
 
     async def wait_closed(self) -> None:
-        await self._tr_writer.wait_closed()
+        """Wait for the transport to close; a broken TLS shutdown is not an error."""
+        if self._tr_writer is None:
+            return
+        try:
+            await self._tr_writer.wait_closed()
+        except (OSError, ssl.SSLError) as exc:
+            if self._log:
+                self._log.debug("WebSocket wait_closed: %s", exc)
 
-    # ── v3.2.9: Keepalive / ping loop ─────────────────────────────────────
+    # ── Keepalive / ping loop ─────────────────────────────────────────────
 
     async def _keepalive_loop(self) -> None:
         """
         Send periodic WebSocket ping frames to keep the connection alive
         through Cloudflare edge / Telegram WebSocket idle timeouts.
 
-        Runs at _keepalive_interval seconds (default 15, configurable via
-        WS_KEEPALIVE_INTERVAL env var). Set to 0 to disable.
+        The ping is only WRITTEN (no drain()): it is 6 bytes, and draining
+        here would contend with Telethon's own send loop on the same
+        StreamWriter flow-control state.
         """
         if self._log:
             self._log.debug("WebSocket keepalive started for %s (interval=%.1fs)", self._host, self._keepalive_interval)
         try:
-            while not self._eof and self._tr_writer is not None and not self._tr_writer.is_closing():
+            while not self._eof and not self._writer_closing():
                 await asyncio.sleep(self._keepalive_interval)
-                if self._eof or self._tr_writer is None or self._tr_writer.is_closing():
+                if self._eof or self._writer_closing():
                     break
                 try:
-                    # Send ping frame (opcode 0x9) with empty payload, masked
-                    mask = os.urandom(4)
-                    ping_frame = b"\x89\x80" + mask  # FIN + ping opcode, length 0, masked
-                    self._tr_writer.write(ping_frame)
-                    await self._tr_writer.drain()
+                    # Ping frame (opcode 0x9), empty payload, masked
+                    self._tr_writer.write(b"\x89\x80" + os.urandom(4))
                     if self._log:
                         self._log.debug("WebSocket ping sent to %s", self._host)
                 except Exception as exc:
@@ -391,8 +494,7 @@ class WsStream:
         except Exception as exc:
             if self._log:
                 self._log.warning("Keepalive loop error: %s", exc)
-            # Keepalive loop failure shouldn't crash the connection
-            pass
+            # A keepalive failure must not crash the connection
         finally:
             if self._log:
                 self._log.debug("WebSocket keepalive stopped for %s", self._host)
@@ -412,6 +514,8 @@ class _ConnectionWsBase(ObfuscatedConnection):
         """→ (tls_host, path) the WsStream should dial."""
         raise NotImplementedError
 
+    # NOTE: the parameter must stay named ``ssl`` — Telethon calls
+    # ``self._connect(timeout=timeout, ssl=ssl)`` with keywords.
     async def _connect(self, timeout=None, ssl=None):
         # "cf" is its own TLS route; the `ssl` argument Telethon
         # passes is None for TCP transports (MTProto does its own
@@ -422,9 +526,13 @@ class _ConnectionWsBase(ObfuscatedConnection):
         await ws.connect(timeout=timeout, local_addr=self._local_addr)
         self._reader = ws  # one object serves both roles: it has
         self._writer = ws  # readexactly/write/drain/close/wait_closed
-        self._codec = self.packet_codec(self)
-        self._init_conn()  # writes the 64-byte obfuscation header
-        await self._writer.drain()
+        try:
+            self._codec = self.packet_codec(self)
+            self._init_conn()  # writes the 64-byte obfuscation header
+            await self._writer.drain()
+        except BaseException:
+            ws.close()
+            raise
 
     def __str__(self):
         host, path = self.ws_endpoint()
@@ -439,17 +547,6 @@ class ConnectionWsDirect(_ConnectionWsBase):
     def ws_endpoint(self) -> tuple[str, str]:
         return (dc_ws_host(self._dc_id), "/apiws")
 
-    async def _connect(self, timeout=None, ssl=None):
-        # Direct WebSocket to Telegram's endpoints - still CF mode (Cloudflare edge)
-        host, path = self.ws_endpoint()
-        ws = WsStream(host, path, log=self._log, is_cf=True)
-        await ws.connect(timeout=timeout, local_addr=self._local_addr)
-        self._reader = ws
-        self._writer = ws
-        self._codec = self.packet_codec(self)
-        self._init_conn()
-        await self._writer.drain()
-
 
 class ConnectionWsViaWorker(_ConnectionWsBase):
     """cf mode behind the owner's personal relay Worker
@@ -463,24 +560,30 @@ class ConnectionWsViaWorker(_ConnectionWsBase):
         return (self.WORKER_DOMAIN, f"/{dc_ws_host(self._dc_id)}/apiws")
 
 
+@functools.lru_cache(maxsize=16)
+def _worker_connection_class(domain: str) -> type:
+    """One connection subclass per Worker domain (cached: the selector asks for
+    one on every client build and rebuild; classes would otherwise pile up)."""
+    return type(
+        "ConnectionWsViaWorker",
+        (ConnectionWsViaWorker,),
+        {"WORKER_DOMAIN": domain},
+    )
+
+
 def make_ws_connection_class(conn: ConnectionSettings) -> type:
     """
     The Telethon connection class for the current system-wide cf
-    settings: via the personal Worker when a domain is configured,
+    settings: via the personal Worker when a (valid) domain is configured,
     directly to Telegram's endpoints otherwise.
 
-    A fresh subclass per call carries the worker domain as a class
-    attribute (Telethon instantiates connection classes itself with
-    (ip, port, dc_id, loggers, proxy, local_addr) — there is no kwarg
-    channel for extra settings — and the classes stay cheap).
-
-    v3.2.10: Normalizes worker domain to handle trailing slashes and http:// prefixes.
+    The subclass carries the worker domain as a class attribute (Telethon
+    instantiates connection classes itself with (ip, port, dc_id, loggers,
+    proxy, local_addr) — there is no kwarg channel for extra settings).
+    The domain is normalized here (idempotent) so a value that bypassed the
+    config loader/settings menu cannot be dialed raw.
     """
-    if conn.cf_worker_domain:
-        normalized = normalize_worker_domain(conn.cf_worker_domain)
-        return type(
-            "ConnectionWsViaWorker",
-            (ConnectionWsViaWorker,),
-            {"WORKER_DOMAIN": normalized},
-        )
+    worker = _worker_host(conn)
+    if worker:
+        return _worker_connection_class(worker)
     return ConnectionWsDirect

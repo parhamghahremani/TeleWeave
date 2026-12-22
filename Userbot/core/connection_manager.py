@@ -4,45 +4,57 @@ Userbot/core/connection_manager.py
 SessionConnectionManager — Central lifecycle owner for all Telegram
 Client connections using existing authorization keys.
 
-Phase 2 (F-04, F-05, F-07, F-08): Single authority for connection lifecycle.
-No caller should instantiate a second active-key TelegramClient directly.
+Single authority for connection lifecycle. No caller should instantiate a
+second active-key TelegramClient directly.
 
 Responsibilities:
 - Maintain live Client registry per auth-key fingerprint + main/RPC DC scope
 - Own connect/disconnect/reconnect operations with explicit state machine
 - Serialize lifecycle operations for the same authorization key
-- Keep Client references and close tasks in CLOSE_UNKNOWN
+- Keep Client references in CLOSE_UNKNOWN until closure is confirmed
 - Distinguish Active, Standby, new-login, imported sessions
 - Expose health check using EXISTING registered Client (never creates new)
 - Expose distinct-Standby probe path AFTER fingerprint comparison
 - Refuse Standby promotion if fingerprints match or user identity differs
 - Provide shutdown-all and diagnostics
 
-Lock separation (F-07):
+Lock separation:
 - SessionStore coordination lock protects sessions.json consistency
 - ConnectionManager network lock protects Client ownership/transport lifecycle
 - Process lock (data/teleweave.lock) protects cross-process usage
 - Fixed lock order: process → storage → network (never hold storage across network ops)
+
+Refusals are TYPED (core/exceptions.py): DuplicateKeyError,
+CloseUnknownError, KeyQuarantinedError, AuthorizationLostError. They are all
+RuntimeError subclasses and keep their historical message text, so callers
+may use ``isinstance`` instead of matching message strings.
+
+The connection state enum is the one in core/structured_logging.py (this
+module used to define its own copy with different value types).
 """
 from __future__ import annotations
 
 import asyncio
 import hashlib
-import logging
 import os
+import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from enum import Enum, auto
 from typing import TYPE_CHECKING, Callable, Optional
 
 from telethon import TelegramClient
 from telethon.sessions import StringSession, Session
 
-from Userbot.core.logging_setup import get_logger
+from Userbot.core.exceptions import (
+    AuthorizationLostError,
+    CloseUnknownError,
+    DuplicateKeyError,
+    KeyQuarantinedError,
+)
+from Userbot.core.logging_setup import get_logger, mask_phone
 from Userbot.core.structured_logging import (
     ConnectionState,
-    LifecycleContext,
     SessionSlot,
     create_lifecycle_context,
     log_connect_start,
@@ -59,8 +71,6 @@ from Userbot.core.structured_logging import (
     log_standby_probe_success,
     log_standby_probe_failed,
     log_standby_probe_rejected,
-    log_state_transition,
-    log_auth_key_duplicated,
     log_auth_key_quarantined,
     log_new_auth_lease_created,
     log_new_auth_lease_bound,
@@ -69,9 +79,20 @@ from Userbot.core.structured_logging import (
 
 if TYPE_CHECKING:
     from Userbot.config.models import AccountConfig, ConnectionSettings
-    from Userbot.core.telegram_client import AccountClient
 
 log = get_logger(__name__)
+
+#: States in which a client for the key is (or may still be) open.
+_OPEN_STATES = (
+    ConnectionState.CONNECTING,
+    ConnectionState.CONNECTED,
+    ConnectionState.DEGRADED,
+    ConnectionState.DISCONNECTING,
+)
+
+#: Provisional leases older than this are dropped when a new lease is created
+#: (a login flow that never released its lease — crash, killed CLI).
+_LEASE_TTL_S = 3600.0
 
 
 def _env_float(key: str, default: float) -> float:
@@ -83,36 +104,13 @@ def _env_float(key: str, default: float) -> float:
         return default
 
 
-class AuthorizationLostError(RuntimeError):
-    """Transport connected, but the session is no longer authorized (revoked/unregistered).
-
-    Typed so callers (AccountReconnector) can route it to the recovery hook
-    instead of string-matching RuntimeError messages.
-    """
+def _elapsed_ms(start: float) -> int:
+    """Milliseconds since *start* (a time.monotonic() value; immune to wall-clock jumps)."""
+    return int((time.monotonic() - start) * 1000)
 
 
-# ── Connection Lifecycle States (Phase 2: extends Phase 1 states) ────────────
-
-class ConnectionState(Enum):
-    """
-    Explicit connection lifecycle states for fail-closed management.
-
-    Transitions:
-    IDLE -> RESERVED -> CONNECTING -> CONNECTED
-    CONNECTED -> DEGRADED -> CONNECTED (recovery)
-    CONNECTED -> DISCONNECTING -> CLOSED (clean close)
-    DISCONNECTING -> CLOSE_UNKNOWN (timeout/error/cancellation; retain Client ref)
-    Any -> QUARANTINED (AUTH_KEY_DUPLICATED / confirmed invalid auth; never auto-retry)
-    """
-    IDLE = auto()
-    RESERVED = auto()          # Provisional lease for new login (no fingerprint yet)
-    CONNECTING = auto()
-    CONNECTED = auto()
-    DEGRADED = auto()
-    DISCONNECTING = auto()
-    CLOSED = auto()
-    CLOSE_UNKNOWN = auto()
-    QUARANTINED = auto()
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
 
 
 @dataclass(slots=True)
@@ -126,10 +124,8 @@ class ClientRegistration:
     dc_id: int
     transport_mode: str
     state: ConnectionState = ConnectionState.CONNECTING
-    created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
-    last_state_change: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
-    close_task: Optional[asyncio.Task] = None
-    disconnect_started_at: Optional[datetime] = None
+    created_at: datetime = field(default_factory=_now)
+    last_state_change: datetime = field(default_factory=_now)
 
 
 @dataclass(slots=True)
@@ -139,7 +135,7 @@ class ProvisionalLease:
     account_index: int
     phone: str
     api_id: int
-    created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    created_at: datetime = field(default_factory=_now)
     bound_fingerprint: Optional[str] = None  # Set after login completes
 
 
@@ -149,7 +145,7 @@ def compute_auth_key_fingerprint(session: Session) -> str:
     """
     Compute full SHA-256 digest of authorization key.
 
-    Phase 2 (F-05): Use full digest internally, never truncated.
+    Use the full digest internally, never truncated.
     Never logs raw auth key or StringSession.
     """
     auth_key = getattr(session, "auth_key", None)
@@ -160,9 +156,27 @@ def compute_auth_key_fingerprint(session: Session) -> str:
 
 
 def fingerprint_from_string_session(session_string: str) -> str:
-    """Extract fingerprint from a StringSession string without connecting."""
-    session = StringSession(session_string)
+    """Extract fingerprint from a StringSession string without connecting.
+
+    Returns "" for anything that is not a usable session string. (Telethon's
+    decoder raises assorted exception types — ValueError, binascii.Error,
+    struct.error — depending on how the string is damaged; callers only need
+    to know "no valid key".)
+    """
+    try:
+        session = StringSession(session_string)
+    except Exception:
+        return ""
     return compute_auth_key_fingerprint(session)
+
+
+def _dc_from_session_string(session_string: str, default: int = 2) -> int:
+    """DC id stored inside a StringSession (known BEFORE connecting)."""
+    try:
+        dc_id = StringSession(session_string).dc_id
+        return int(dc_id) if dc_id else default
+    except Exception:
+        return default
 
 
 # ── Connection Manager ────────────────────────────────────────────────────────
@@ -188,14 +202,14 @@ class SessionConnectionManager:
         # Provisional leases for new logins: lease_id -> ProvisionalLease
         self._provisional_leases: dict[str, ProvisionalLease] = {}
 
-        # Per-fingerprint locks for serializing lifecycle operations
+        # Per-fingerprint locks for serializing lifecycle operations. (All
+        # registry mutations happen inside the fingerprint's lock with no
+        # await between check and set, so no global registry lock is needed.)
         self._fingerprint_locks: dict[str, asyncio.Lock] = {}
 
-        # Global lock for registry mutations
-        self._registry_lock = asyncio.Lock()
-
-        # Process-level lock integration
-        self._process_lock_acquired: bool = False
+        # True only WHILE shutdown_all() runs: stops a racing reconnect from
+        # opening a fresh connection in the middle of process shutdown.
+        self._shutting_down = False
 
         log.info("SessionConnectionManager initialized")
 
@@ -238,17 +252,34 @@ class SessionConnectionManager:
 
     @staticmethod
     def _build_probe_client(account_config, connection_settings, session_string: str) -> TelegramClient:
+        """Build the (unregistered) client used by standby connect/probe."""
         from Userbot.core.connection_selector import connection_mode_kwargs
         from telethon.network.connection import ConnectionTcpAbridged
 
-        kwargs = {"connection": ConnectionTcpAbridged}
-        kwargs.update(connection_mode_kwargs(connection_settings, default_connection=ConnectionTcpAbridged))
+        # connection_mode_kwargs always returns a "connection" key.
+        kwargs = connection_mode_kwargs(connection_settings, default_connection=ConnectionTcpAbridged)
         return TelegramClient(
             StringSession(session_string), account_config.api_id, account_config.api_hash, **kwargs
         )
 
-    async def _abort_connect(self, registration: ClientRegistration, fingerprint: str) -> None:
-        """Clean up after a failed/cancelled connect.
+    @staticmethod
+    def _set_state(registration: ClientRegistration, state: ConnectionState) -> None:
+        registration.state = state
+        registration.last_state_change = _now()
+
+    @staticmethod
+    def _require_fingerprint(session_string: str, what: str = "Session string") -> str:
+        fingerprint = fingerprint_from_string_session(session_string)
+        if not fingerprint:
+            raise ValueError(f"{what} does not contain valid authorization key")
+        return fingerprint
+
+    def _refuse_if_shutting_down(self) -> None:
+        if self._shutting_down:
+            raise RuntimeError("Connection manager is shutting down — new connections are refused")
+
+    async def _abort_connect(self, registration: ClientRegistration, fingerprint: str) -> bool:
+        """Clean up after a failed/cancelled connect; returns True if closure was confirmed.
 
         Confirmed close -> registry entry removed. Unconfirmed -> entry is kept
         in CLOSE_UNKNOWN (client reference retained) so the key is never opened twice.
@@ -267,8 +298,8 @@ class SessionConnectionManager:
                 if self._registry.get(fingerprint) is registration:
                     self._registry.pop(fingerprint, None)
             else:
-                registration.state = ConnectionState.CLOSE_UNKNOWN
-                registration.last_state_change = datetime.now(timezone.utc)
+                self._set_state(registration, ConnectionState.CLOSE_UNKNOWN)
+        return closed
 
     async def _confirm_close_unknown(self, registration: ClientRegistration, fingerprint: str) -> bool:
         """Retry closing a CLOSE_UNKNOWN registration; True if now confirmed closed."""
@@ -278,34 +309,194 @@ class SessionConnectionManager:
             return False
         if registration.client.is_connected():
             return False
-        registration.state = ConnectionState.CLOSED
-        registration.last_state_change = datetime.now(timezone.utc)
+        self._set_state(registration, ConnectionState.CLOSED)
         if self._registry.get(fingerprint) is registration:
             self._registry.pop(fingerprint, None)
         return True
 
+    @staticmethod
+    def _refuse_blocked_state(existing: ClientRegistration, fingerprint: str, *, standby: bool = False) -> None:
+        """Raise the typed refusal for a registration that blocks a new connect."""
+        label = "Standby fingerprint" if standby else f"Authorization key {fingerprint[:16]}..."
+        if existing.state in _OPEN_STATES:
+            if standby:
+                raise DuplicateKeyError(
+                    f"Standby fingerprint {fingerprint[:16]}... already connected "
+                    f"(state={existing.state.name}, slot={existing.session_slot})"
+                )
+            raise DuplicateKeyError(
+                f"Authorization key {fingerprint[:16]}... already has a live connection "
+                f"(state={existing.state.name}, slot={existing.session_slot}). "
+                "Cannot open duplicate Active connection."
+            )
+        if existing.state == ConnectionState.CLOSE_UNKNOWN:
+            if standby:
+                raise CloseUnknownError("Standby fingerprint in CLOSE_UNKNOWN. Previous disconnect unconfirmed.")
+            raise CloseUnknownError(
+                f"{label} in CLOSE_UNKNOWN state. "
+                "Previous disconnect unconfirmed. Manual intervention required."
+            )
+        if existing.state == ConnectionState.QUARANTINED:
+            if standby:
+                raise KeyQuarantinedError("Standby fingerprint is QUARANTINED. Cannot use.")
+            raise KeyQuarantinedError(f"{label} is QUARANTINED. New login required.")
+        # CLOSED or IDLE: a new client may replace the entry.
+
     async def quarantine(self, account_index: int, fingerprint: str, reason: str) -> None:
-        """Mark a key QUARANTINED (AUTH_KEY_DUPLICATED / revoked): close it, never auto-retry."""
+        """Mark a key QUARANTINED (AUTH_KEY_DUPLICATED / revoked): close it, never auto-retry.
+
+        A key that has no registration yet (for example a standby that failed
+        its probe with AUTH_KEY_DUPLICATED) gets a client-less QUARANTINED
+        entry, so a later connect of the same key is refused instead of
+        silently allowed.
+        """
         lock = self._get_fingerprint_lock(fingerprint)
         async with lock:
             registration = self._registry.get(fingerprint)
             if registration is None:
+                self._registry[fingerprint] = ClientRegistration(
+                    client=None,  # type: ignore[arg-type]  # nothing is open for this key
+                    client_instance_id=str(uuid.uuid4()),
+                    auth_key_fingerprint=fingerprint,
+                    session_slot="active",
+                    account_index=account_index,
+                    dc_id=2,
+                    transport_mode="unknown",
+                    state=ConnectionState.QUARANTINED,
+                )
+                log.error("[Account%d] Authorization key %s QUARANTINED without a live client (%s)",
+                          account_index, fingerprint[:16], reason)
                 return
             if registration.account_index != account_index:
                 raise RuntimeError(
                     f"Fingerprint {fingerprint[:16]}... belongs to account {registration.account_index}, "
                     f"not {account_index}"
                 )
-            try:
-                await asyncio.wait_for(registration.client.disconnect(), timeout=5.0)
-            except Exception:
-                pass
-            registration.state = ConnectionState.QUARANTINED
-            registration.last_state_change = datetime.now(timezone.utc)
+            if registration.client is not None:
+                try:
+                    await asyncio.wait_for(registration.client.disconnect(), timeout=5.0)
+                except Exception:
+                    pass
+            self._set_state(registration, ConnectionState.QUARANTINED)
             log.error("[Account%d] Authorization key %s QUARANTINED (%s)",
                       account_index, fingerprint[:16], reason)
+            try:
+                ctx = create_lifecycle_context(
+                    account_index=account_index,
+                    session_slot=self._slot_enum(registration.session_slot),
+                    transport_mode=registration.transport_mode,
+                    client_instance_id=registration.client_instance_id,
+                    dc_id=registration.dc_id,
+                    auth_key_fingerprint=fingerprint,
+                )
+                log_auth_key_quarantined(ctx, reason)
+            except Exception:
+                pass
+
+    async def clear_quarantine(self, fingerprint: str) -> bool:
+        """Lift a QUARANTINED mark (explicit operator action). True if one was cleared.
+
+        The key is NOT reconnected; the next connect_active() may now proceed.
+        Only do this when the cause is resolved (e.g. the other process that
+        caused AUTH_KEY_DUPLICATED is gone).
+        """
+        lock = self._get_fingerprint_lock(fingerprint)
+        async with lock:
+            registration = self._registry.get(fingerprint)
+            if registration is None or registration.state != ConnectionState.QUARANTINED:
+                return False
+            self._registry.pop(fingerprint, None)
+            log.warning("[Account%d] Quarantine cleared for key %s",
+                        registration.account_index, fingerprint[:16])
+            return True
+
+    @staticmethod
+    def _slot_enum(slot: str) -> SessionSlot:
+        try:
+            return SessionSlot(slot)
+        except ValueError:
+            return SessionSlot.ACTIVE
 
     # ── Public API: Active Session ──────────────────────────────────────────
+
+    async def _open_active_locked(
+        self,
+        account_config: "AccountConfig",
+        connection_settings: "ConnectionSettings",
+        session_string: str,
+        fingerprint: str,
+        client_factory: Callable[[], TelegramClient],
+        *,
+        reconnect: bool,
+    ) -> TelegramClient:
+        """Create, register, connect and verify the Active client.
+
+        Caller holds the fingerprint lock and has already dealt with any
+        existing registration.
+        """
+        client = client_factory()
+        client_instance_id = str(uuid.uuid4())
+        dc_id = _dc_from_session_string(session_string)
+        transport = connection_settings.describe()
+
+        registration = ClientRegistration(
+            client=client,
+            client_instance_id=client_instance_id,
+            auth_key_fingerprint=fingerprint,
+            session_slot="active",
+            account_index=account_config.index,
+            dc_id=dc_id,
+            transport_mode=transport,
+            state=ConnectionState.CONNECTING,
+        )
+        self._registry[fingerprint] = registration
+
+        ctx = create_lifecycle_context(
+            account_index=account_config.index,
+            session_slot=SessionSlot.ACTIVE,
+            transport_mode=transport,
+            client_instance_id=client_instance_id,
+            dc_id=dc_id,
+            auth_key_fingerprint=fingerprint,
+        )
+        log_connect_start(ctx)
+        if reconnect:
+            log.info("[Account%d] Reconnect: new Active registered (fingerprint=%s, instance=%s)",
+                     account_config.index, fingerprint[:16], client_instance_id[:8])
+
+        start = time.monotonic()
+        connect_timeout = max(5.0, _env_float("ACTIVE_CONNECT_TIMEOUT", 45.0))
+        rpc_timeout = max(5.0, _env_float("ACTIVE_AUTH_CHECK_TIMEOUT", 15.0))
+        try:
+            await asyncio.wait_for(client.connect(), timeout=connect_timeout)
+
+            # Verify authorization. On failure just raise: the handler below
+            # performs the single, supervised cleanup and logs it once.
+            if not await asyncio.wait_for(client.is_user_authorized(), timeout=rpc_timeout):
+                raise AuthorizationLostError(
+                    "Session not authorized after reconnect" if reconnect else "Session not authorized after connect"
+                )
+
+            registration.dc_id = self._detect_dc_id(client, registration.dc_id)
+            self._set_state(registration, ConnectionState.CONNECTED)
+            log_connect_success(ctx, _elapsed_ms(start))
+            if reconnect:
+                log.info("[Account%d] Reconnect successful (fingerprint=%s, DC=%d)",
+                         account_config.index, fingerprint[:16], registration.dc_id)
+            else:
+                log.info("[Account%d] Active connected (fingerprint=%s, DC=%d)",
+                         account_config.index, fingerprint[:16], registration.dc_id)
+            return client
+
+        except BaseException as exc:
+            # BaseException: a cancelled connect must not leave CONNECTING behind
+            closed = await self._abort_connect(registration, fingerprint)
+            if isinstance(exc, Exception):
+                log_connect_failed(
+                    ctx, exc, _elapsed_ms(start),
+                    state_after=ConnectionState.CLOSED if closed else ConnectionState.CLOSE_UNKNOWN,
+                )
+            raise
 
     async def connect_active(
         self,
@@ -327,99 +518,24 @@ class SessionConnectionManager:
             Connected TelegramClient (registered as Active)
 
         Raises:
-            RuntimeError: If same fingerprint already connected or in CLOSE_UNKNOWN/QUARANTINED
+            DuplicateKeyError: the key already has a live connection
+            CloseUnknownError: the previous disconnect is unconfirmed
+            KeyQuarantinedError: the key is quarantined
+            AuthorizationLostError: connected but the session is no longer authorized
+            (all RuntimeError subclasses)
         """
-        fingerprint = fingerprint_from_string_session(session_string)
-        if not fingerprint:
-            raise ValueError("Session string does not contain valid authorization key")
+        self._refuse_if_shutting_down()
+        fingerprint = self._require_fingerprint(session_string)
 
         lock = self._get_fingerprint_lock(fingerprint)
         async with lock:
-            # Check existing registration
             existing = self._registry.get(fingerprint)
             if existing is not None:
-                if existing.state in (ConnectionState.CONNECTING, ConnectionState.CONNECTED, ConnectionState.DEGRADED, ConnectionState.DISCONNECTING):
-                    raise RuntimeError(
-                        f"Authorization key {fingerprint[:16]}... already has a live connection "
-                        f"(state={existing.state.name}, slot={existing.session_slot}). "
-                        "Cannot open duplicate Active connection."
-                    )
-                if existing.state == ConnectionState.CLOSE_UNKNOWN:
-                    raise RuntimeError(
-                        f"Authorization key {fingerprint[:16]}... in CLOSE_UNKNOWN state. "
-                        "Previous disconnect unconfirmed. Manual intervention required."
-                    )
-                if existing.state == ConnectionState.QUARANTINED:
-                    raise RuntimeError(
-                        f"Authorization key {fingerprint[:16]}... is QUARANTINED. "
-                        "New login required."
-                    )
-                # If CLOSED or IDLE, we can proceed (will replace)
-
-            # Create and register new client
-            client = client_factory()
-            client_instance_id = str(uuid.uuid4())
-
-            registration = ClientRegistration(
-                client=client,
-                client_instance_id=client_instance_id,
-                auth_key_fingerprint=fingerprint,
-                session_slot="active",
-                account_index=account_config.index,
-                dc_id=2,  # Will be updated after connect for CF mode
-                transport_mode=connection_settings.describe(),
-                state=ConnectionState.CONNECTING,
+                self._refuse_blocked_state(existing, fingerprint)
+            return await self._open_active_locked(
+                account_config, connection_settings, session_string, fingerprint,
+                client_factory, reconnect=False,
             )
-
-            self._registry[fingerprint] = registration
-
-            # Structured logging: connect start
-            ctx = create_lifecycle_context(
-                account_index=account_config.index,
-                session_slot=SessionSlot.ACTIVE,
-                transport_mode=connection_settings.describe(),
-                client_instance_id=client_instance_id,
-                dc_id=2,
-                auth_key_fingerprint=fingerprint,
-            )
-            log_connect_start(ctx)
-
-            start_time = datetime.now(timezone.utc)
-
-            try:
-                await client.connect()
-
-                # Verify authorization
-                if not await client.is_user_authorized():
-                    await client.disconnect()
-                    self._registry.pop(fingerprint, None)
-
-                    duration_ms = int((datetime.now(timezone.utc) - start_time).total_seconds() * 1000)
-                    log_connect_failed(ctx, RuntimeError("Session not authorized after connect"), duration_ms)
-                    raise AuthorizationLostError("Session not authorized after connect")
-
-                registration.dc_id = self._detect_dc_id(client, registration.dc_id)
-
-                # Mark connected
-                registration.state = ConnectionState.CONNECTED
-                registration.last_state_change = datetime.now(timezone.utc)
-
-                duration_ms = int((datetime.now(timezone.utc) - start_time).total_seconds() * 1000)
-                log_connect_success(ctx, duration_ms)
-
-                log.info(
-                    "[Account%d] Active connected (fingerprint=%s, DC=%d)",
-                    account_config.index, fingerprint[:16], registration.dc_id
-                )
-                return client
-
-            except BaseException as exc:
-                # BaseException: a cancelled connect must not leave CONNECTING behind
-                await self._abort_connect(registration, fingerprint)
-                if isinstance(exc, Exception):
-                    duration_ms = int((datetime.now(timezone.utc) - start_time).total_seconds() * 1000)
-                    log_connect_failed(ctx, exc, duration_ms)
-                raise
 
     async def disconnect_active(self, account_index: int, fingerprint: str) -> bool:
         """
@@ -459,84 +575,43 @@ class SessionConnectionManager:
 
         This performs controlled disconnect of old client, then connects new one.
         """
-        fingerprint = fingerprint_from_string_session(session_string)
-        if not fingerprint:
-            raise ValueError("Session string does not contain valid authorization key")
+        self._refuse_if_shutting_down()
+        fingerprint = self._require_fingerprint(session_string)
 
         lock = self._get_fingerprint_lock(fingerprint)
         async with lock:
-            # Disconnect existing if any
             existing = self._registry.get(fingerprint)
             if existing is not None:
-                if existing.state in (ConnectionState.CONNECTING, ConnectionState.CONNECTED, ConnectionState.DEGRADED, ConnectionState.DISCONNECTING):
+                if existing.state in _OPEN_STATES:
                     close_confirmed = await self._controlled_disconnect(existing, fingerprint)
                     if not close_confirmed:
                         # CLOSE_UNKNOWN - retain reference, block reconnect
-                        raise RuntimeError(
+                        raise CloseUnknownError(
                             f"[Account{account_config.index}] Disconnect unconfirmed (CLOSE_UNKNOWN). "
                             "Old Client retained. Reconnect blocked until closure confirmed."
                         )
                 if existing.state == ConnectionState.QUARANTINED:
-                    raise RuntimeError(
+                    raise KeyQuarantinedError(
                         f"[Account{account_config.index}] Authorization key {fingerprint[:16]}... is QUARANTINED. "
                         "New login required."
                     )
                 if existing.state == ConnectionState.CLOSE_UNKNOWN:
                     if not await self._confirm_close_unknown(existing, fingerprint):
-                        raise RuntimeError(
+                        raise CloseUnknownError(
                             f"[Account{account_config.index}] Previous Client still in CLOSE_UNKNOWN. "
                             "Reconnect blocked until closure confirmed."
                         )
 
-            # Create and connect new client
-            client = client_factory()
-            client_instance_id = str(uuid.uuid4())
-
-            registration = ClientRegistration(
-                client=client,
-                client_instance_id=client_instance_id,
-                auth_key_fingerprint=fingerprint,
-                session_slot="active",
-                account_index=account_config.index,
-                dc_id=2,
-                transport_mode=connection_settings.describe(),
-                state=ConnectionState.CONNECTING,
+            return await self._open_active_locked(
+                account_config, connection_settings, session_string, fingerprint,
+                client_factory, reconnect=True,
             )
-
-            self._registry[fingerprint] = registration
-            log.info(
-                "[Account%d] Reconnect: new Active registered (fingerprint=%s, instance=%s)",
-                account_config.index, fingerprint[:16], client_instance_id[:8]
-            )
-
-            try:
-                await client.connect()
-
-                if not await client.is_user_authorized():
-                    await client.disconnect()
-                    self._registry.pop(fingerprint, None)
-                    raise AuthorizationLostError("Session not authorized after reconnect")
-
-                registration.dc_id = self._detect_dc_id(client, registration.dc_id)
-
-                registration.state = ConnectionState.CONNECTED
-                registration.last_state_change = datetime.now(timezone.utc)
-
-                log.info(
-                    "[Account%d] Reconnect successful (fingerprint=%s, DC=%d)",
-                    account_config.index, fingerprint[:16], registration.dc_id
-                )
-                return client
-
-            except BaseException:
-                await self._abort_connect(registration, fingerprint)
-                raise
 
     async def run_active_health_check(self, fingerprint: str) -> bool:
         """
         Run health check on the registered Active client.
 
-        Phase 2 (F-04): Uses EXISTING registered client, NEVER creates a new one.
+        Uses the EXISTING registered client, NEVER creates a new one.
 
         Args:
             fingerprint: Full SHA-256 fingerprint
@@ -553,18 +628,17 @@ class SessionConnectionManager:
             log.warning("Health check: registration is not Active (slot=%s)", registration.session_slot)
             return False
 
-        if registration.state != ConnectionState.CONNECTED:
+        # DEGRADED is checked too: a successful probe is what brings it back to CONNECTED.
+        if registration.state not in (ConnectionState.CONNECTED, ConnectionState.DEGRADED):
             log.warning("Health check: client not CONNECTED (state=%s)", registration.state.name)
             return False
 
         client = registration.client
         if not client.is_connected():
             log.warning("Health check: client.is_connected() is False")
-            registration.state = ConnectionState.DEGRADED
-            registration.last_state_change = datetime.now(timezone.utc)
+            self._mark_degraded(registration)
             return False
 
-        # Structured logging: health check start
         ctx = create_lifecycle_context(
             account_index=registration.account_index,
             session_slot=SessionSlot.ACTIVE,
@@ -574,37 +648,41 @@ class SessionConnectionManager:
             auth_key_fingerprint=fingerprint,
         )
         log_health_check_start(ctx)
-
-        start_time = datetime.now(timezone.utc)
+        start = time.monotonic()
 
         try:
             from telethon.tl.functions.updates import GetStateRequest
             await asyncio.wait_for(client(GetStateRequest()), timeout=10.0)
-            # Healthy - ensure state is CONNECTED
+            # Healthy - only DEGRADED returns to CONNECTED. The registration
+            # may have moved on (DISCONNECTING/QUARANTINED/...) while the RPC
+            # was in flight; such a state must never be overwritten here.
             if registration.state == ConnectionState.DEGRADED:
-                registration.state = ConnectionState.CONNECTED
-                registration.last_state_change = datetime.now(timezone.utc)
-
-            duration_ms = int((datetime.now(timezone.utc) - start_time).total_seconds() * 1000)
-            log_health_check_success(ctx, duration_ms)
+                self._set_state(registration, ConnectionState.CONNECTED)
+            log_health_check_success(ctx, _elapsed_ms(start))
             return True
 
         except asyncio.TimeoutError:
             log.warning("Active health check timeout (fingerprint=%s)", fingerprint[:16])
-            registration.state = ConnectionState.DEGRADED
-            registration.last_state_change = datetime.now(timezone.utc)
-
-            duration_ms = int((datetime.now(timezone.utc) - start_time).total_seconds() * 1000)
-            log_health_check_failed(ctx, asyncio.TimeoutError("Health check timeout"), duration_ms)
+            self._mark_degraded(registration)
+            log_health_check_failed(ctx, asyncio.TimeoutError("Health check timeout"), _elapsed_ms(start))
             return False
         except Exception as exc:
             log.warning("Active health check error (fingerprint=%s): %s", fingerprint[:16], exc)
-            registration.state = ConnectionState.DEGRADED
-            registration.last_state_change = datetime.now(timezone.utc)
-
-            duration_ms = int((datetime.now(timezone.utc) - start_time).total_seconds() * 1000)
-            log_health_check_failed(ctx, exc, duration_ms)
+            self._mark_degraded(registration)
+            log_health_check_failed(ctx, exc, _elapsed_ms(start))
             return False
+
+    def _mark_degraded(self, registration: ClientRegistration) -> None:
+        """CONNECTED → DEGRADED, but only from CONNECTED/DEGRADED.
+
+        The health check runs without the fingerprint lock; it must not
+        resurrect a registration that a concurrent quarantine()/disconnect
+        already moved to QUARANTINED/DISCONNECTING/CLOSED/CLOSE_UNKNOWN
+        (overwriting QUARANTINED would let reconnect_active reopen a key
+        that was quarantined on purpose).
+        """
+        if registration.state in (ConnectionState.CONNECTED, ConnectionState.DEGRADED):
+            self._set_state(registration, ConnectionState.DEGRADED)
 
     # ── Public API: Standby Session ─────────────────────────────────────────
 
@@ -628,48 +706,29 @@ class SessionConnectionManager:
             (connected TelegramClient, standby_fingerprint)
 
         Raises:
-            RuntimeError: If standby fingerprint matches active or already registered
+            RuntimeError (or a typed subclass): standby fingerprint matches active,
+            already registered, unauthorized, or belongs to a different user
         """
-        standby_fingerprint = fingerprint_from_string_session(standby_session_string)
-        if not standby_fingerprint:
-            raise ValueError("Standby session string does not contain valid authorization key")
+        self._refuse_if_shutting_down()
+        standby_fingerprint = self._require_fingerprint(standby_session_string, "Standby session string")
 
-        # Phase 2 (F-05): Compare actual authorization-key identity
+        # Compare actual authorization-key identity
         if standby_fingerprint == active_fingerprint:
-            raise RuntimeError(
+            raise DuplicateKeyError(
                 "Standby uses the same authorization key as Active. "
                 "Not a valid backup — cannot connect."
             )
 
         lock = self._get_fingerprint_lock(standby_fingerprint)
         async with lock:
-            # Check if already registered
             existing = self._registry.get(standby_fingerprint)
             if existing is not None:
-                if existing.state in (ConnectionState.CONNECTING, ConnectionState.CONNECTED, ConnectionState.DEGRADED):
-                    raise RuntimeError(
-                        f"Standby fingerprint {standby_fingerprint[:16]}... already connected "
-                        f"(state={existing.state.name}, slot={existing.session_slot})"
-                    )
-                if existing.state == ConnectionState.CLOSE_UNKNOWN:
-                    raise RuntimeError(
-                        f"Standby fingerprint in CLOSE_UNKNOWN. Previous disconnect unconfirmed."
-                    )
-                if existing.state == ConnectionState.QUARANTINED:
-                    raise RuntimeError(
-                        f"Standby fingerprint is QUARANTINED. Cannot use."
-                    )
+                self._refuse_blocked_state(existing, standby_fingerprint, standby=True)
 
-            # Create and connect
-            from Userbot.core.connection_selector import connection_mode_kwargs
-            from telethon.network.connection import ConnectionTcpAbridged
-
-            session = StringSession(standby_session_string)
-            kwargs = {"connection": ConnectionTcpAbridged}
-            kwargs.update(connection_mode_kwargs(connection_settings, default_connection=ConnectionTcpAbridged))
-
-            client = TelegramClient(session, account_config.api_id, account_config.api_hash, **kwargs)
+            client = self._build_probe_client(account_config, connection_settings, standby_session_string)
             client_instance_id = str(uuid.uuid4())
+            dc_id = _dc_from_session_string(standby_session_string)
+            transport = connection_settings.describe()
 
             registration = ClientRegistration(
                 client=client,
@@ -677,52 +736,42 @@ class SessionConnectionManager:
                 auth_key_fingerprint=standby_fingerprint,
                 session_slot="standby",
                 account_index=account_config.index,
-                dc_id=2,
-                transport_mode=connection_settings.describe(),
+                dc_id=dc_id,
+                transport_mode=transport,
                 state=ConnectionState.CONNECTING,
             )
-
             self._registry[standby_fingerprint] = registration
 
-            # Structured logging: standby connect start
             ctx = create_lifecycle_context(
                 account_index=account_config.index,
                 session_slot=SessionSlot.STANDBY,
-                transport_mode=connection_settings.describe(),
+                transport_mode=transport,
                 client_instance_id=client_instance_id,
-                dc_id=2,
+                dc_id=dc_id,
                 auth_key_fingerprint=standby_fingerprint,
             )
             log_connect_start(ctx)
-
-            start_time = datetime.now(timezone.utc)
+            start = time.monotonic()
 
             try:
                 await asyncio.wait_for(client.connect(), timeout=30.0)
 
                 if not await asyncio.wait_for(client.is_user_authorized(), timeout=10.0):
-                    await client.disconnect()
-                    self._registry.pop(standby_fingerprint, None)
-
-                    duration_ms = int((datetime.now(timezone.utc) - start_time).total_seconds() * 1000)
-                    log_connect_failed(ctx, RuntimeError("Standby session not authorized"), duration_ms)
                     raise RuntimeError("Standby session not authorized")
 
                 # Verify user identity matches expected
                 me = await asyncio.wait_for(client.get_me(), timeout=10.0)
+                if me is None:
+                    raise RuntimeError("Standby session not authorized")
                 expected_user_id = self._expected_user_id(account_config)
                 if expected_user_id and me.id != int(expected_user_id):
-                    await client.disconnect()
-                    self._registry.pop(standby_fingerprint, None)
-
-                    duration_ms = int((datetime.now(timezone.utc) - start_time).total_seconds() * 1000)
-                    log_connect_failed(ctx, RuntimeError(f"Standby belongs to different user (expected={expected_user_id}, got={me.id})"), duration_ms)
-                    raise RuntimeError(f"Standby belongs to different user (expected={expected_user_id}, got={me.id})")
+                    raise RuntimeError(
+                        f"Standby belongs to different user (expected={expected_user_id}, got={me.id})"
+                    )
 
                 registration.dc_id = self._detect_dc_id(client, registration.dc_id)
-
-                registration.state = ConnectionState.CONNECTED
-                registration.last_state_change = datetime.now(timezone.utc)
+                self._set_state(registration, ConnectionState.CONNECTED)
+                log_connect_success(ctx, _elapsed_ms(start))
 
                 log.info(
                     "[Account%d] Standby connected (fingerprint=%s, user=%d, DC=%d)",
@@ -730,8 +779,14 @@ class SessionConnectionManager:
                 )
                 return client, standby_fingerprint
 
-            except BaseException:
-                await self._abort_connect(registration, standby_fingerprint)
+            except BaseException as exc:
+                # Single supervised cleanup (also covers cancellation).
+                closed = await self._abort_connect(registration, standby_fingerprint)
+                if isinstance(exc, Exception):
+                    log_connect_failed(
+                        ctx, exc, _elapsed_ms(start),
+                        state_after=ConnectionState.CLOSED if closed else ConnectionState.CLOSE_UNKNOWN,
+                    )
                 raise
 
     async def probe_standby(
@@ -745,7 +800,11 @@ class SessionConnectionManager:
         """
         Probe a Standby session (connect, verify, disconnect) AFTER fingerprint comparison.
 
-        Phase 2 (F-05, F-08): Only allowed after fingerprint proven different from Active.
+        Only allowed after the fingerprint is proven different from Active.
+
+        The fingerprint lock is held for the whole probe, so the total time
+        is bounded (STANDBY_PROBE_TOTAL_TIMEOUT, default 75 s): a failover
+        that needs this key must not wait minutes behind a slow probe.
 
         Args:
             account_config: Account configuration
@@ -761,19 +820,23 @@ class SessionConnectionManager:
         if not standby_fingerprint:
             return False, None
 
-        # Compare fingerprints first (F-05)
-        if standby_fingerprint == active_fingerprint:
-            log.warning("[Account%d] Standby probe rejected: same fingerprint as Active", account_config.index)
-            # Structured logging: probe rejected
-            ctx = create_lifecycle_context(
+        dc_id = _dc_from_session_string(standby_session_string)
+        transport = connection_settings.describe()
+
+        def _ctx():
+            return create_lifecycle_context(
                 account_index=account_config.index,
                 session_slot=SessionSlot.STANDBY,
-                transport_mode=connection_settings.describe(),
+                transport_mode=transport,
                 client_instance_id=str(uuid.uuid4()),
-                dc_id=2,
+                dc_id=dc_id,
                 auth_key_fingerprint=standby_fingerprint,
             )
-            log_standby_probe_rejected(ctx, "same fingerprint as Active", active_fingerprint)
+
+        # Compare fingerprints first
+        if standby_fingerprint == active_fingerprint:
+            log.warning("[Account%d] Standby probe rejected: same fingerprint as Active", account_config.index)
+            log_standby_probe_rejected(_ctx(), "same fingerprint as Active", active_fingerprint)
             return False, standby_fingerprint
 
         # Serialize with any connect/reconnect of the same key, then re-check the registry
@@ -781,72 +844,77 @@ class SessionConnectionManager:
         async with lock:
             existing = self._registry.get(standby_fingerprint)
             if existing is not None and existing.state in (
-                ConnectionState.CONNECTING, ConnectionState.CONNECTED, ConnectionState.DEGRADED,
-                ConnectionState.DISCONNECTING, ConnectionState.CLOSE_UNKNOWN, ConnectionState.QUARANTINED,
+                *_OPEN_STATES, ConnectionState.CLOSE_UNKNOWN, ConnectionState.QUARANTINED,
             ):
                 log.warning("[Account%d] Standby probe refused: fingerprint registry state=%s",
                             account_config.index, existing.state.name)
                 return False, standby_fingerprint
 
-            ctx = create_lifecycle_context(
-                account_index=account_config.index,
-                session_slot=SessionSlot.STANDBY,
-                transport_mode=connection_settings.describe(),
-                client_instance_id=str(uuid.uuid4()),
-                dc_id=2,
-                auth_key_fingerprint=standby_fingerprint,
-            )
+            ctx = _ctx()
             log_standby_probe_start(ctx)
 
             connect_timeout = _env_float("STANDBY_PROBE_CONNECT_TIMEOUT", 30.0)
             rpc_timeout = _env_float("STANDBY_PROBE_RPC_TIMEOUT", 10.0)
+            total_budget = max(10.0, _env_float("STANDBY_PROBE_TOTAL_TIMEOUT", 75.0))
             max_attempts = 3
             base_delay = 2.0
-            transient = (ConnectionError, asyncio.TimeoutError, TimeoutError, OSError)
+            # (asyncio.TimeoutError is TimeoutError and ConnectionError is an OSError on 3.11+)
+            transient = (TimeoutError, OSError)
+            started = time.monotonic()
 
             for attempt in range(1, max_attempts + 1):
-                attempt_start = datetime.now(timezone.utc)
+                attempt_start = time.monotonic()
                 client = self._build_probe_client(account_config, connection_settings, standby_session_string)
-
-                def _ms() -> int:
-                    return int((datetime.now(timezone.utc) - attempt_start).total_seconds() * 1000)
-
                 try:
                     await asyncio.wait_for(client.connect(), timeout=connect_timeout)
                     if not await asyncio.wait_for(client.is_user_authorized(), timeout=rpc_timeout):
-                        log_standby_probe_failed(ctx, RuntimeError("Standby not authorized"), _ms())
+                        log_standby_probe_failed(ctx, RuntimeError("Standby not authorized"), _elapsed_ms(attempt_start))
                         return False, standby_fingerprint
 
                     me = await asyncio.wait_for(client.get_me(), timeout=rpc_timeout)
+                    if me is None:
+                        log_standby_probe_failed(ctx, RuntimeError("Standby not authorized"), _elapsed_ms(attempt_start))
+                        return False, standby_fingerprint
                     if expected_user_id and me.id != expected_user_id:
                         log.warning("[Account%d] Standby probe: different user (expected=%d, got=%d)",
                                     account_config.index, expected_user_id, me.id)
                         log_standby_probe_failed(
-                            ctx, RuntimeError(f"Different user (expected={expected_user_id}, got={me.id})"), _ms())
+                            ctx, RuntimeError(f"Different user (expected={expected_user_id}, got={me.id})"),
+                            _elapsed_ms(attempt_start))
                         return False, standby_fingerprint
 
-                    log_standby_probe_success(ctx, _ms(), me.id)
+                    log_standby_probe_success(ctx, _elapsed_ms(attempt_start), me.id)
                     return True, standby_fingerprint
                 except transient as exc:
                     log.warning("[Account%d] Standby probe attempt %d/%d failed: %s",
                                 account_config.index, attempt, max_attempts, exc)
-                    log_standby_probe_failed(ctx, exc, _ms())
+                    log_standby_probe_failed(ctx, exc, _elapsed_ms(attempt_start))
                     if attempt >= max_attempts:
                         return False, standby_fingerprint
                 except Exception as exc:
                     log.warning("[Account%d] Standby probe failed: %s", account_config.index, exc)
-                    log_standby_probe_failed(ctx, exc, _ms())
+                    log_standby_probe_failed(ctx, exc, _elapsed_ms(attempt_start))
                     return False, standby_fingerprint
                 finally:
                     # Runs on EVERY outcome (success, rejection, error, cancellation):
                     # a probe must never leave a live connection on the standby key.
                     await self._safe_disconnect(client)
 
+                if time.monotonic() - started + base_delay >= total_budget:
+                    log.warning("[Account%d] Standby probe budget (%.0fs) exhausted after attempt %d",
+                                account_config.index, total_budget, attempt)
+                    return False, standby_fingerprint
                 await asyncio.sleep(base_delay)
 
             return False, standby_fingerprint
 
     # ── Public API: New Login / Import ──────────────────────────────────────
+
+    def _purge_stale_leases(self) -> None:
+        cutoff = _now().timestamp() - _LEASE_TTL_S
+        for lease_id in [k for k, v in self._provisional_leases.items() if v.created_at.timestamp() < cutoff]:
+            self._provisional_leases.pop(lease_id, None)
+            log.warning("Provisional lease %s expired (older than %.0fs) — dropped", lease_id[:8], _LEASE_TTL_S)
 
     def create_provisional_lease(
         self,
@@ -855,12 +923,14 @@ class SessionConnectionManager:
         """
         Create a provisional lease for a new authorization (before fingerprint exists).
 
-        Phase 2 (F-05, 3.9): Empty StringSession() has no fingerprint before login.
-        Reserve the account/login operation first.
+        An empty StringSession() has no fingerprint before login, so the
+        account/login operation is reserved first. Leases that were never
+        released (crashed CLI) are dropped after an hour.
 
         Returns:
             lease_id for tracking this login attempt
         """
+        self._purge_stale_leases()
         lease_id = str(uuid.uuid4())
         lease = ProvisionalLease(
             lease_id=lease_id,
@@ -871,11 +941,10 @@ class SessionConnectionManager:
         self._provisional_leases[lease_id] = lease
         log.info("[Account%d] Provisional lease created for new login: %s", account_config.index, lease_id[:8])
 
-        # Structured logging: lease created
         log_new_auth_lease_created(
             account_index=account_config.index,
             lease_id=lease_id,
-            phone=account_config.phone,
+            phone=mask_phone(account_config.phone),
             transport_mode="unknown",  # Will be determined at connect time
         )
         return lease_id
@@ -905,7 +974,6 @@ class SessionConnectionManager:
         lease.bound_fingerprint = fingerprint
         log.info("[Account%d] Lease %s bound to fingerprint %s", lease.account_index, lease_id[:8], fingerprint[:16])
 
-        # Structured logging: lease bound
         log_new_auth_lease_bound(
             account_index=lease.account_index,
             lease_id=lease_id,
@@ -919,37 +987,52 @@ class SessionConnectionManager:
         lease = self._provisional_leases.pop(lease_id, None)
         log.debug("Provisional lease released: %s", lease_id[:8])
 
-        # Structured logging: lease released
         log_new_auth_lease_released(
             account_index=lease.account_index if lease is not None else 0, lease_id=lease_id
         )
 
     # ── Public API: Shutdown & Diagnostics ──────────────────────────────────
 
+    async def _disconnect_fingerprint(self, fingerprint: str) -> None:
+        lock = self._get_fingerprint_lock(fingerprint)
+        async with lock:
+            registration = self._registry.get(fingerprint)
+            if registration:
+                await self._controlled_disconnect(registration, fingerprint)
+
     async def shutdown_account(self, account_index: int) -> None:
-        """Shutdown all connections for an account."""
-        # Find all registrations for this account
-        fingerprints_to_close = [
+        """Shutdown all connections for an account (in parallel)."""
+        fingerprints = [
             fp for fp, reg in self._registry.items()
             if reg.account_index == account_index
         ]
-
-        for fingerprint in fingerprints_to_close:
-            lock = self._get_fingerprint_lock(fingerprint)
-            async with lock:
-                registration = self._registry.get(fingerprint)
-                if registration:
-                    await self._controlled_disconnect(registration, fingerprint)
+        await self._disconnect_many(fingerprints)
 
     async def shutdown_all(self) -> None:
-        """Shutdown all connections (process termination)."""
-        fingerprints = list(self._registry.keys())
-        for fingerprint in fingerprints:
-            lock = self._get_fingerprint_lock(fingerprint)
-            async with lock:
-                registration = self._registry.get(fingerprint)
-                if registration:
-                    await self._controlled_disconnect(registration, fingerprint)
+        """Shutdown all connections (process termination), in parallel.
+
+        Each disconnect is bounded (10 s), so total shutdown time no longer
+        grows with the number of accounts. While it runs, new connects are
+        refused (see ``_shutting_down``).
+        """
+        self._shutting_down = True
+        try:
+            await self._disconnect_many(list(self._registry.keys()))
+        finally:
+            self._shutting_down = False
+
+    async def _disconnect_many(self, fingerprints: list[str]) -> None:
+        if not fingerprints:
+            return
+        results = await asyncio.gather(
+            *(self._disconnect_fingerprint(fp) for fp in fingerprints),
+            return_exceptions=True,
+        )
+        for fp, result in zip(fingerprints, results):
+            if isinstance(result, asyncio.CancelledError):
+                raise result
+            if isinstance(result, BaseException):
+                log.warning("Shutdown of fingerprint %s failed: %s", fp[:16], result)
 
     def get_connection_state(self, fingerprint: str) -> Optional[ConnectionState]:
         """Get current state for a fingerprint."""
@@ -974,37 +1057,29 @@ class SessionConnectionManager:
         Perform supervised disconnect with explicit result.
 
         Returns:
-            True if close confirmed, False if CLOSE_UNKNOWN
+            True if close confirmed, False if CLOSE_UNKNOWN (or a disconnect
+            is already in flight / the key is quarantined or unconfirmed)
         """
-        if registration.state == ConnectionState.DISCONNECTING:
-            # Already disconnecting - wait for existing task
-            if registration.close_task and not registration.close_task.done():
-                try:
-                    await registration.close_task
-                except Exception:
-                    pass
+        if registration.state in (
+            ConnectionState.DISCONNECTING, ConnectionState.CLOSED, ConnectionState.CLOSE_UNKNOWN,
+            ConnectionState.QUARANTINED, ConnectionState.IDLE,
+        ):
             return registration.state == ConnectionState.CLOSED
 
-        if registration.state in (ConnectionState.CLOSED, ConnectionState.CLOSE_UNKNOWN, ConnectionState.QUARANTINED, ConnectionState.IDLE):
-            return registration.state == ConnectionState.CLOSED
+        previous_state = registration.state
+        self._set_state(registration, ConnectionState.DISCONNECTING)
 
-        registration.state = ConnectionState.DISCONNECTING
-        registration.disconnect_started_at = datetime.now(timezone.utc)
-        registration.last_state_change = datetime.now(timezone.utc)
-
-        # Structured logging: disconnect start
         ctx = create_lifecycle_context(
             account_index=registration.account_index,
-            session_slot=SessionSlot(registration.session_slot),
+            session_slot=self._slot_enum(registration.session_slot),
             transport_mode=registration.transport_mode,
             client_instance_id=registration.client_instance_id,
             dc_id=registration.dc_id,
             auth_key_fingerprint=fingerprint,
         )
-        log_disconnect_start(ctx, registration.state)
+        log_disconnect_start(ctx, previous_state)
 
-        start_time = datetime.now(timezone.utc)
-
+        start = time.monotonic()
         client = registration.client
         log.info("Initiating controlled disconnect (fingerprint=%s, instance=%s)",
                  fingerprint[:16], registration.client_instance_id[:8])
@@ -1013,36 +1088,26 @@ class SessionConnectionManager:
             await asyncio.wait_for(client.disconnect(), timeout=10.0)
 
             if not client.is_connected():
-                registration.state = ConnectionState.CLOSED
-                registration.last_state_change = datetime.now(timezone.utc)
+                self._set_state(registration, ConnectionState.CLOSED)
                 log.info("Close confirmed (fingerprint=%s)", fingerprint[:16])
-
-                duration_ms = int((datetime.now(timezone.utc) - start_time).total_seconds() * 1000)
-                log_disconnect_success(ctx, duration_ms)
+                log_disconnect_success(ctx, _elapsed_ms(start))
 
                 # Remove from registry after confirmed close
                 self._registry.pop(fingerprint, None)
                 return True
             else:
-                registration.state = ConnectionState.CLOSE_UNKNOWN
-                registration.last_state_change = datetime.now(timezone.utc)
+                self._set_state(registration, ConnectionState.CLOSE_UNKNOWN)
                 log.warning("Disconnect returned but client still connected (fingerprint=%s)", fingerprint[:16])
-
-                duration_ms = int((datetime.now(timezone.utc) - start_time).total_seconds() * 1000)
-                log_disconnect_error(ctx, RuntimeError("Client still connected after disconnect"), duration_ms)
+                log_disconnect_error(ctx, RuntimeError("Client still connected after disconnect"), _elapsed_ms(start))
                 return False
 
         except asyncio.TimeoutError:
-            registration.state = ConnectionState.CLOSE_UNKNOWN
-            registration.last_state_change = datetime.now(timezone.utc)
+            self._set_state(registration, ConnectionState.CLOSE_UNKNOWN)
             log.warning("Disconnect timeout (10s) — closure unconfirmed (fingerprint=%s)", fingerprint[:16])
-
-            duration_ms = int((datetime.now(timezone.utc) - start_time).total_seconds() * 1000)
-            log_disconnect_timeout(ctx, duration_ms)
+            log_disconnect_timeout(ctx, _elapsed_ms(start))
             return False
         except asyncio.CancelledError:
-            registration.state = ConnectionState.CLOSE_UNKNOWN
-            registration.last_state_change = datetime.now(timezone.utc)
+            self._set_state(registration, ConnectionState.CLOSE_UNKNOWN)
             log.warning("Disconnect task cancelled — cleanup supervised (fingerprint=%s)", fingerprint[:16])
             # Bounded best-effort close, then propagate the cancellation (never swallow it)
             try:
@@ -1053,23 +1118,19 @@ class SessionConnectionManager:
                         self._registry.pop(fingerprint, None)
             except Exception:
                 pass
-
-            duration_ms = int((datetime.now(timezone.utc) - start_time).total_seconds() * 1000)
-            log_disconnect_error(ctx, asyncio.CancelledError("Disconnect task cancelled"), duration_ms)
+            log_disconnect_error(ctx, asyncio.CancelledError("Disconnect task cancelled"), _elapsed_ms(start))
             raise
         except Exception as exc:
-            registration.state = ConnectionState.CLOSE_UNKNOWN
-            registration.last_state_change = datetime.now(timezone.utc)
+            self._set_state(registration, ConnectionState.CLOSE_UNKNOWN)
             log.warning("Disconnect error: %s — closure unconfirmed (fingerprint=%s)", exc, fingerprint[:16])
-
-            duration_ms = int((datetime.now(timezone.utc) - start_time).total_seconds() * 1000)
-            log_disconnect_error(ctx, exc, duration_ms)
+            log_disconnect_error(ctx, exc, _elapsed_ms(start))
             return False
 
 
 # ── Global Instance ──────────────────────────────────────────────────────────
 
-# Single manager instance per process (event loop)
+# Single manager instance per process (event loop). The CLI, composition root,
+# reconnector, rotator and AccountClient all share it via get_connection_manager().
 _connection_manager: Optional[SessionConnectionManager] = None
 
 
@@ -1082,7 +1143,7 @@ def get_connection_manager() -> SessionConnectionManager:
 
 
 def reset_connection_manager() -> None:
-    """Reset the global manager (for testing)."""
+    """Reset the global manager (test hook)."""
     global _connection_manager
     _connection_manager = None
 
@@ -1093,6 +1154,9 @@ __all__ = [
     "ClientRegistration",
     "ProvisionalLease",
     "AuthorizationLostError",
+    "CloseUnknownError",
+    "DuplicateKeyError",
+    "KeyQuarantinedError",
     "compute_auth_key_fingerprint",
     "fingerprint_from_string_session",
     "get_connection_manager",

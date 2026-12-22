@@ -7,7 +7,14 @@ Writes a machine-readable health snapshot that external tools (Prometheus,
 Grafana, custom dashboards, runbook scripts) can poll.
 
 Location: accounts/N/health.json (next to sessions.json)
-Updated: on every probe, rotation, breaker change, and startup.
+Updated: on every probe, rotation, breaker change, and startup — but only
+when the snapshot actually CHANGED (plus a heartbeat so the timestamp proves
+the process is alive). Unchanged snapshots are not rewritten: the old
+"write + fsync on every call" pattern wore out phone flash for nothing.
+
+Observability must never break control flow: update() never raises (a full
+disk or a locked file on Windows is logged and skipped), so a failed
+health.json write cannot abort a failover or kill the reconnector.
 
 Schema v1:
 {
@@ -29,27 +36,38 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import time
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 from Userbot.core.logging_setup import get_logger
-from Userbot.core.session_store import BreakerState, SessionSlot, SessionsDoc, SessionStore
+from Userbot.core.session_store import SessionStore
+
+if TYPE_CHECKING:
+    from Userbot.core.creation_breaker import CreationBreaker
 
 log = get_logger(__name__)
 
-# Forward reference for type hints
-if False:
-    from Userbot.core.creation_breaker import CreationBreaker
+#: Windows only: without O_BINARY the C runtime translates \n to \r\n in files opened via os.open().
+_O_BINARY = getattr(os, "O_BINARY", 0)
 
 HEALTH_FILENAME = "health.json"
 SCHEMA_VERSION = 1
 
+#: An unchanged snapshot is rewritten at most this often (liveness heartbeat).
+HEARTBEAT_INTERVAL_S = 30.0
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
 
 @dataclass(frozen=True, slots=True)
 class ActiveHealth:
-    status: str  # "healthy" | "failed" | "unprobed" | "disconnected"
+    status: str  # "healthy" | "failed" | "unprobed"
     last_probe_ok: Optional[str] = None
     slot: Optional[str] = None
 
@@ -74,7 +92,7 @@ class HealthDoc:
     """Full health.json document."""
     schema: int = SCHEMA_VERSION
     account_index: int = 0
-    timestamp: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"))
+    timestamp: str = field(default_factory=_now_iso)
     active: Optional[ActiveHealth] = None
     standby: Optional[StandbyHealth] = None
     rotation_count: int = 0
@@ -89,8 +107,9 @@ class HealthMonitor:
     Per-account health.json writer.
 
     Reads from SessionStore and Reconnector state, writes atomic health.json.
-    Intended to be called periodically (e.g., every probe_interval_s) and
-    on significant events (rotation, breaker change, startup/shutdown).
+    Intended to be called periodically and on significant events (rotation,
+    breaker change, startup/shutdown). Cheap to call often: unchanged
+    snapshots are skipped (see HEARTBEAT_INTERVAL_S).
     """
 
     def __init__(
@@ -107,83 +126,98 @@ class HealthMonitor:
         self._lock = asyncio.Lock()
         self._reconnector_failures = 0
         self._reconnector_running = False
+        self._last_payload: Optional[str] = None  # serialized snapshot WITHOUT timestamp
+        self._last_write_monotonic = 0.0
 
     async def set_reconnector_state(self, consecutive_failures: int, running: bool) -> None:
         """Update reconnector state (called from AccountReconnector) and persist."""
+        changed = (consecutive_failures != self._reconnector_failures) or (running != self._reconnector_running)
         self._reconnector_failures = consecutive_failures
         self._reconnector_running = running
-        # Write to disk immediately so health.json reflects current state
-        await self.update()
+        # A real state change is written immediately; repeated identical calls fall under the heartbeat rule.
+        await self.update(force=changed)
 
-    async def update(self) -> None:
-        """Write current health snapshot to health.json."""
-        async with self._lock:
+    async def update(self, force: bool = False) -> None:
+        """Write the current health snapshot to health.json.
+
+        Never raises. ``force=True`` bypasses the "unchanged" skip.
+        """
+        try:
+            async with self._lock:
+                health_doc = await self._build_doc()
+                data = self._to_dict(health_doc)
+                payload = json.dumps({k: v for k, v in data.items() if k != "timestamp"}, sort_keys=True)
+                age = time.monotonic() - self._last_write_monotonic
+                if not force and payload == self._last_payload and age < HEARTBEAT_INTERVAL_S:
+                    return
+                await self._atomic_write(health_doc)
+                self._last_payload = payload
+                self._last_write_monotonic = time.monotonic()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.warning("[Account%d] health.json update skipped: %s", self._index, exc)
+
+    async def _build_doc(self) -> HealthDoc:
+        try:
             doc = await self._store.load()
-            now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        except Exception as exc:  # e.g. a corrupt sessions.json must not blind the health file
+            log.debug("[Account%d] health: sessions.json unreadable: %s", self._index, exc)
+            doc = None
+        now_iso = _now_iso()
 
-            # Build active health
-            active_health = None
-            if doc and doc.active:
-                active_health = ActiveHealth(
-                    status=doc.active.status,
-                    last_probe_ok=doc.active.last_probe_ok,
-                    slot=doc.active.slot,
-                )
-
-            # Build standby health
-            standby_health = None
-            if doc and doc.standby:
-                standby_health = StandbyHealth(
-                    status=doc.standby.status,
-                    last_probe_ok=doc.standby.last_probe_ok,
-                    slot=doc.standby.slot,
-                )
-            elif doc:
-                standby_health = StandbyHealth(status="missing")
-
-            # Build breaker health - use breaker instance if available (has auto-transitioned state)
-            breaker_health = BreakerHealth()
-            if self._breaker is not None:
-                state = self._breaker.get_state()
-                breaker_health = BreakerHealth(
-                    state=state.state,
-                    open_until=state.open_until,
-                    failures=state.failures,
-                    creations_24h=len(state.creations_24h),
-                )
-            elif doc and doc.breaker:
-                breaker_health = BreakerHealth(
-                    state=doc.breaker.state,
-                    open_until=doc.breaker.open_until,
-                    failures=doc.breaker.failures,
-                    creations_24h=len(doc.breaker.creations_24h),
-                )
-
-            rotation_count = doc.rotation_count if doc else 0
-            last_rotation = doc.last_rotation if doc else None
-
-            health_doc = HealthDoc(
-                schema=SCHEMA_VERSION,
-                account_index=self._index,
-                timestamp=now_iso,
-                active=active_health,
-                standby=standby_health,
-                rotation_count=rotation_count,
-                last_rotation=last_rotation,
-                breaker=breaker_health,
-                consecutive_failures=self._reconnector_failures,
-                reconnector_running=self._reconnector_running,
+        active_health = None
+        if doc and doc.active:
+            active_health = ActiveHealth(
+                status=doc.active.status,
+                last_probe_ok=doc.active.last_probe_ok,
+                slot=doc.active.slot,
             )
 
-            await self._atomic_write(health_doc)
+        standby_health = None
+        if doc and doc.standby:
+            standby_health = StandbyHealth(
+                status=doc.standby.status,
+                last_probe_ok=doc.standby.last_probe_ok,
+                slot=doc.standby.slot,
+            )
+        elif doc:
+            standby_health = StandbyHealth(status="missing")
 
-    async def _atomic_write(self, health_doc: HealthDoc) -> None:
-        """Crash-consistent atomic write (same pattern as SessionStore)."""
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = self._path.with_suffix(".json.tmp")
+        # Prefer the breaker instance if available (it has the auto-transitioned state).
+        breaker_health = BreakerHealth()
+        if self._breaker is not None:
+            state = self._breaker.get_state()
+            breaker_health = BreakerHealth(
+                state=state.state,
+                open_until=state.open_until,
+                failures=state.failures,
+                creations_24h=len(state.creations_24h),
+            )
+        elif doc and doc.breaker:
+            breaker_health = BreakerHealth(
+                state=doc.breaker.state,
+                open_until=doc.breaker.open_until,
+                failures=doc.breaker.failures,
+                creations_24h=len(doc.breaker.creations_24h),
+            )
 
-        # Serialize to dict
-        data = {
+        return HealthDoc(
+            schema=SCHEMA_VERSION,
+            account_index=self._index,
+            timestamp=now_iso,
+            active=active_health,
+            standby=standby_health,
+            rotation_count=doc.rotation_count if doc else 0,
+            last_rotation=doc.last_rotation if doc else None,
+            breaker=breaker_health,
+            consecutive_failures=self._reconnector_failures,
+            reconnector_running=self._reconnector_running,
+        )
+
+    @staticmethod
+    def _to_dict(health_doc: HealthDoc) -> dict:
+        data: dict = {
             "schema": health_doc.schema,
             "account_index": health_doc.account_index,
             "timestamp": health_doc.timestamp,
@@ -192,7 +226,6 @@ class HealthMonitor:
             "consecutive_failures": health_doc.consecutive_failures,
             "reconnector_running": health_doc.reconnector_running,
         }
-
         if health_doc.active:
             data["active"] = {
                 "status": health_doc.active.status,
@@ -205,101 +238,103 @@ class HealthMonitor:
                 "last_probe_ok": health_doc.standby.last_probe_ok,
                 "slot": health_doc.standby.slot,
             }
-
         data["breaker"] = {
             "state": health_doc.breaker.state,
             "open_until": health_doc.breaker.open_until,
             "failures": health_doc.breaker.failures,
             "creations_24h": health_doc.breaker.creations_24h,
         }
+        return data
 
-        json_bytes = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+    async def _atomic_write(self, health_doc: HealthDoc) -> None:
+        """Atomic write (tmp file → os.replace) in a worker thread.
+
+        No fsync: health.json is regenerated from live state, so durability
+        across a power cut is worthless, while an fsync on phone storage is
+        slow and wears the flash. Atomicity is kept — readers never see a
+        half-written file.
+        """
+        json_bytes = json.dumps(self._to_dict(health_doc), ensure_ascii=False, indent=2).encode("utf-8")
+        await asyncio.to_thread(self._write_blocking, json_bytes)
+
+    def _write_blocking(self, json_bytes: bytes) -> None:
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = self._path.with_name(f".{self._path.name}.{uuid.uuid4().hex[:8]}.tmp")
         try:
-            with open(tmp_path, "wb") as f:
+            fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_BINARY, 0o600)
+            with os.fdopen(fd, "wb") as f:
                 f.write(json_bytes)
-                f.flush()
-                os.fsync(f.fileno())
-        except OSError as exc:
-            log.error("Failed to write temp health file: %s", exc)
+            for attempt in range(5):  # Windows: the target may be briefly held by a reader/AV
+                try:
+                    os.replace(tmp_path, self._path)
+                    break
+                except PermissionError:
+                    if attempt == 4:
+                        raise
+                    time.sleep(0.05 * (attempt + 1))
+        except OSError:
             try:
                 tmp_path.unlink(missing_ok=True)
             except OSError:
                 pass
             raise
-
-        try:
-            os.replace(tmp_path, self._path)
-        except OSError as exc:
-            log.error("Failed to replace health file: %s", exc)
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
-
-        # fsync directory (POSIX)
-        if hasattr(os, "sync"):
-            try:
-                dir_fd = os.open(self._path.parent, os.O_RDONLY)
-                os.fsync(dir_fd)
-                os.close(dir_fd)
-            except OSError:
-                pass
-
-        # chmod 0600
         try:
             self._path.chmod(0o600)
         except OSError:
             pass
 
     async def read(self) -> Optional[HealthDoc]:
-        """Read current health.json (for external tools)."""
+        """Read current health.json (for external tools). None if missing/unreadable."""
+        def _load():
+            return json.loads(self._path.read_text(encoding="utf-8"))
+
         try:
-            raw = json.loads(self._path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+            raw = await asyncio.to_thread(_load)
+            if not isinstance(raw, dict):
+                return None
+
+            active = None
+            if isinstance(raw.get("active"), dict):
+                a = raw["active"]
+                active = ActiveHealth(
+                    status=a.get("status", "unprobed"),
+                    last_probe_ok=a.get("last_probe_ok"),
+                    slot=a.get("slot"),
+                )
+
+            standby = None
+            if isinstance(raw.get("standby"), dict):
+                s = raw["standby"]
+                standby = StandbyHealth(
+                    status=s.get("status", "unprobed"),
+                    last_probe_ok=s.get("last_probe_ok"),
+                    slot=s.get("slot"),
+                )
+
+            breaker = BreakerHealth()
+            if isinstance(raw.get("breaker"), dict):
+                b = raw["breaker"]
+                breaker = BreakerHealth(
+                    state=b.get("state", "closed"),
+                    open_until=b.get("open_until"),
+                    failures=b.get("failures", 0),
+                    creations_24h=b.get("creations_24h", 0),
+                )
+
+            return HealthDoc(
+                schema=raw.get("schema", SCHEMA_VERSION),
+                account_index=raw.get("account_index", self._index),
+                timestamp=raw.get("timestamp", ""),
+                active=active,
+                standby=standby,
+                rotation_count=raw.get("rotation_count", 0),
+                last_rotation=raw.get("last_rotation"),
+                breaker=breaker,
+                consecutive_failures=raw.get("consecutive_failures", 0),
+                reconnector_running=raw.get("reconnector_running", False),
+            )
+        except (OSError, ValueError, TypeError):
             return None
-
-        # Parse back to HealthDoc
-        active = None
-        if raw.get("active"):
-            a = raw["active"]
-            active = ActiveHealth(
-                status=a["status"],
-                last_probe_ok=a.get("last_probe_ok"),
-                slot=a.get("slot"),
-            )
-
-        standby = None
-        if raw.get("standby"):
-            s = raw["standby"]
-            standby = StandbyHealth(
-                status=s["status"],
-                last_probe_ok=s.get("last_probe_ok"),
-                slot=s.get("slot"),
-            )
-
-        breaker = BreakerHealth()
-        if raw.get("breaker"):
-            b = raw["breaker"]
-            breaker = BreakerHealth(
-                state=b.get("state", "closed"),
-                open_until=b.get("open_until"),
-                failures=b.get("failures", 0),
-                creations_24h=b.get("creations_24h", 0),
-            )
-
-        return HealthDoc(
-            schema=raw.get("schema", SCHEMA_VERSION),
-            account_index=raw.get("account_index", self._index),
-            timestamp=raw.get("timestamp", ""),
-            active=active,
-            standby=standby,
-            rotation_count=raw.get("rotation_count", 0),
-            last_rotation=raw.get("last_rotation"),
-            breaker=breaker,
-            consecutive_failures=raw.get("consecutive_failures", 0),
-            reconnector_running=raw.get("reconnector_running", False),
-        )
 
 
 __all__ = [

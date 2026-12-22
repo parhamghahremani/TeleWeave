@@ -7,27 +7,20 @@ Both are intentionally *application*-scoped (shared across every
 running account). The composition root builds exactly one instance of
 each at startup and passes references down through constructors (see
 core/context.py's ModuleContext, and app/composition_root.py) instead
-of the original module-level Service Locator pattern
-(`from core.plugin_registry import loader_registry`). No other module
-should construct or import a global instance of either class.
+of a module-level Service Locator. No other module should construct or
+import a global instance of either class.
 
-Scoping note carried over unchanged from the original design:
-- AccountLoaderRegistry is genuinely cross-account: `system.py`'s
-  `.stats` command reports connected-account counts and total
-  loaded-module counts *across every running account*, not just the
-  one it was invoked from. That's why every Module receives the same
-  shared registry instance rather than "just its own loader".
+AccountLoaderRegistry is genuinely cross-account: `system.py`'s `.stats`
+command reports connected-account counts and total loaded-module counts
+*across every running account*, not just the one it was invoked from.
+That's why every Module receives the same shared registry instance
+rather than "just its own loader".
 
-v3.0.11: `PluginMetadataStore` (and its `PluginMetadata` record type)
-was removed. It was written to on every load/reload/unload but, per a
-full-repo audit, had no reader anywhere in the codebase. It had
-originally been kept despite being unused because the README
-advertised it as a feature ("Plugin registry — Rich metadata,
-introspection, and runtime management API") — that README entry has
-been removed in the same release so the docs and the code agree
-again. If plugin introspection is wanted later, it's straightforward
-to reintroduce, ideally alongside the command/UI that will actually
-read it.
+Thread safety: both registries are mutated on the event-loop thread but
+READ from other threads too (the watchdog observer thread in
+core/watcher.py reads AccountRegistry). Every access therefore takes the
+lock — a read without it can fail with "dictionary changed size during
+iteration" while the loop thread adds or removes an account.
 ════════════════════════════════════════════════════════════════
 """
 from __future__ import annotations
@@ -43,15 +36,6 @@ if TYPE_CHECKING:
 
 
 # ── Account registry ──────────────────────────────────────────────────────────
-#
-# Replaces the original `config.ACCOUNTS` module-level list. That list was
-# NOT read-only in the original code, even though config.py made it look
-# like a one-time startup snapshot: core/account_manager.py appended to it
-# when `.addaccount` provisioned a new account, and filtered it in place
-# when `.removeaccount` removed one — with core/watcher.py and system.py's
-# `.stats` reading it live. This class formalizes that as a proper
-# thread-safe, application-scoped registry instead of a mutable global list
-# threaded through `import config` everywhere.
 
 class AccountRegistry:
     """
@@ -66,7 +50,7 @@ class AccountRegistry:
         self._lock = threading.Lock()
 
     def add(self, account: AccountConfig) -> None:
-        """Register a newly provisioned account."""
+        """Register a newly provisioned account (replaces an existing entry with the same index)."""
         with self._lock:
             self._by_index[account.index] = account
 
@@ -77,31 +61,34 @@ class AccountRegistry:
 
     def get(self, index: int) -> AccountConfig | None:
         """Return the AccountConfig for *index*, or ``None`` if not registered."""
-        return self._by_index.get(index)
+        with self._lock:
+            return self._by_index.get(index)
+
+    def find(self, index: int) -> AccountConfig | None:
+        """Alias of :meth:`get` (symmetry with AccountLoaderRegistry.find)."""
+        return self.get(index)
 
     def all(self) -> list[AccountConfig]:
-        """Return all registered accounts, sorted by index."""
-        return sorted(self._by_index.values(), key=lambda a: a.index)
+        """Return all registered accounts, sorted by index (a snapshot copy)."""
+        with self._lock:
+            return sorted(self._by_index.values(), key=lambda a: a.index)
 
     def __len__(self) -> int:
-        return len(self._by_index)
+        with self._lock:
+            return len(self._by_index)
 
     def __iter__(self):
         return iter(self.all())
 
     def __contains__(self, index: int) -> bool:
-        return index in self._by_index
+        with self._lock:
+            return index in self._by_index
 
 
 # ── AccountLoader registry ────────────────────────────────────────────────────
 
 class AccountLoaderRegistry:
-    """
-    Thread-safe map from account index to its `AccountLoader`.
-
-    Writes are protected by a lock; reads are not (dict reads are GIL-safe in
-    CPython and the registry is written only during startup/shutdown).
-    """
+    """Thread-safe map from account index to its `AccountLoader`."""
 
     def __init__(self) -> None:
         self._registry: dict[int, AccountLoader] = {}
@@ -118,11 +105,19 @@ class AccountLoaderRegistry:
 
         Raises:
             LoaderNotFoundError: If no loader is registered for the index.
+                (Unlike AccountRegistry.get, which returns None — use
+                :meth:`find` for the non-raising form.)
         """
-        try:
-            return self._registry[account_index]
-        except KeyError:
-            raise LoaderNotFoundError(account_index) from None
+        with self._lock:
+            try:
+                return self._registry[account_index]
+            except KeyError:
+                raise LoaderNotFoundError(account_index) from None
+
+    def find(self, account_index: int) -> AccountLoader | None:
+        """Return the loader for *account_index*, or ``None`` (never raises)."""
+        with self._lock:
+            return self._registry.get(account_index)
 
     def remove(self, account_index: int) -> AccountLoader | None:
         """Remove and return the loader for *account_index*, or ``None``."""
@@ -131,13 +126,16 @@ class AccountLoaderRegistry:
 
     def all(self) -> dict[int, AccountLoader]:
         """Return a shallow copy of the full registry mapping."""
-        return dict(self._registry)
+        with self._lock:
+            return dict(self._registry)
 
     def __len__(self) -> int:
-        return len(self._registry)
+        with self._lock:
+            return len(self._registry)
 
     def __contains__(self, account_index: int) -> bool:
-        return account_index in self._registry
+        with self._lock:
+            return account_index in self._registry
 
 
 __all__ = ["AccountRegistry", "AccountLoaderRegistry"]

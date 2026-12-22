@@ -3,10 +3,21 @@ Userbot/core/session_store.py
 ════════════════════════════════════════════════════════════════
 SessionStore — the ONLY writer of accounts/N/sessions.json.
 
-Stores active/standby session strings, rotation metadata, circuit breaker
-state. All mutations are serialized per-account via asyncio.Lock.
-Writes are crash-consistent: tmp file in same dir → flush →
-fsync → os.replace → fsync(dir). Mode 0600.
+Stores active/standby session strings, rotation metadata and circuit
+breaker state. Mutations are serialized per account (one asyncio.Lock per
+store, always taken in the fixed order *coordination lock → store lock*).
+Writes are crash-consistent: tmp file (created 0600) in the same dir →
+flush → fsync → os.replace → fsync(dir). Mode 0600 from the first byte —
+there is no moment when the file exists with wider permissions.
+
+Reads are lock-free: documents are immutable and os.replace is atomic, so a
+reader sees either the old or the new file. The cache key is
+(mtime_ns, size) taken BEFORE the read, so a concurrent write can never
+leave a stale document cached under a fresh key.
+
+All blocking file I/O runs in a worker thread (asyncio.to_thread): fsync on
+phone storage can take hundreds of milliseconds and must never stall the
+event loop that every account shares.
 
 Schema v1:
 {
@@ -18,10 +29,16 @@ Schema v1:
   "breaker": {"state": "closed", "open_until": null, "failures": 0, "creations_24h": ["..."]}
 }
 
-Slots are symmetric (active/standby swap roles via single field flip).
+The slot letters A/B only guarantee that active and standby use different
+letters; a role swap exchanges the session strings and keeps each role's
+letter, so a letter does not identify one physical session.
 
-2FA credentials are stored separately in account.json; encrypted values are
-preferred and legacy plaintext values remain readable for migration.
+Backup: whenever the set of session STRINGS changes (not for status/probe/
+breaker updates) the previous file is kept as ``sessions.json.bak`` (0600),
+because this file is the only place the session strings live and a lost
+file means a fresh login (with Telegram's code limits).
+
+2FA credentials are stored separately in account.json.
 """
 
 from __future__ import annotations
@@ -30,24 +47,36 @@ import asyncio
 import json
 import os
 import time
+import uuid
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Literal, Optional
+from typing import Callable, Literal, Optional
 
 from Userbot.core.logging_setup import get_logger
 
 log = get_logger(__name__)
 
+#: Windows only: without O_BINARY the C runtime translates \n to \r\n in files opened via os.open().
+_O_BINARY = getattr(os, "O_BINARY", 0)
+
 SESSIONS_FILENAME = "sessions.json"
+BACKUP_SUFFIX = ".bak"
 SCHEMA_VERSION = 1
 
-# Module-level lock for cross-SessionStore coordination (e.g., recover + ensure_standby)
-# Prevents race conditions when multiple operations try to write sessions.json simultaneously.
+# Optional OUTER lock for cross-component coordination (e.g. recover() +
+# ensure_standby()). Passing it as ``coord_lock=`` makes the store take it
+# first and then its own lock — so every write is serialized by the store
+# lock whether or not a coord_lock is supplied (the old code skipped the
+# store lock when a coord_lock was given, letting two writers interleave).
 _coordination_lock = asyncio.Lock()
 
 SlotName = Literal["A", "B"]
 SessionStatus = Literal["healthy", "failed", "unprobed"]
+
+#: tmp files older than this are leftovers of a crashed write
+_STALE_TMP_AGE_S = 300.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,561 +109,343 @@ class SessionsDoc:
     breaker: BreakerState = field(default_factory=BreakerState)
 
 
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _copy_breaker(b: BreakerState) -> BreakerState:
+    """Defensive copy: BreakerState is frozen but its list is not."""
+    return BreakerState(
+        state=b.state, open_until=b.open_until, failures=b.failures,
+        creations_24h=list(b.creations_24h),
+    )
+
+
 class SessionStore:
     """
     Per-account session store. Reads are lock-free (immutable doc returned
-    from cache). Writes are serialized via a write lock. A read lock allows
-    concurrent read operations while preventing reads during writes.
+    from cache); writes are serialized by a per-store lock.
     """
 
     def __init__(self, account_dir: Path, account_index: int) -> None:
         self._path = account_dir / SESSIONS_FILENAME
         self._index = account_index
-        # Read-write lock pattern: multiple readers OR single writer
-        self._read_lock = asyncio.Lock()  # protects _readers count
-        self._write_lock = asyncio.Lock()  # exclusive write access
-        self._readers = 0  # number of active readers
+        self._lock = asyncio.Lock()  # serializes all writers
         self._cached_doc: Optional[SessionsDoc] = None
-        self._cached_mtime: float = 0.0
+        self._cached_sig: Optional[tuple[int, int]] = None
+        self._tmp_cleaned = False
 
-    async def _acquire_read(self) -> None:
-        """Acquire read access (multiple concurrent readers allowed)."""
-        async with self._read_lock:
-            self._readers += 1
-            if self._readers == 1:
-                # First reader blocks writers. If cancellation arrives while
-                # waiting, roll the reader count back before releasing the
-                # bookkeeping lock; the writer's lock remains untouched.
-                try:
-                    await self._write_lock.acquire()
-                except BaseException:
-                    self._readers -= 1
-                    raise
+    # ── Locking ───────────────────────────────────────────────────────────────
 
-    async def _release_read(self) -> None:
-        """Release read access."""
-        async with self._read_lock:
-            self._readers -= 1
-            if self._readers == 0:
-                self._write_lock.release()
+    @asynccontextmanager
+    async def _write_access(self, coord_lock: Optional[asyncio.Lock] = None):
+        """Fixed lock order: coordination lock (if given) → store lock."""
+        if coord_lock is not None:
+            async with coord_lock:
+                async with self._lock:
+                    yield
+        else:
+            async with self._lock:
+                yield
 
-    async def _acquire_write(self) -> None:
-        """Acquire exclusive write access."""
-        await self._write_lock.acquire()
+    # ── Reading ───────────────────────────────────────────────────────────────
 
-    def _release_write(self) -> None:
-        """Release exclusive write access."""
-        self._write_lock.release()
+    def _stat_sig(self) -> Optional[tuple[int, int]]:
+        try:
+            st = self._path.stat()
+        except FileNotFoundError:
+            return None
+        return (st.st_mtime_ns, st.st_size)
+
+    def _read_blocking(self) -> tuple[Optional[SessionsDoc], Optional[tuple[int, int]]]:
+        """Read + parse sessions.json (blocking). Signature is taken BEFORE the read."""
+        sig = self._stat_sig()
+        if sig is None:
+            return None, None
+        try:
+            raw = json.loads(self._path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return None, None
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"sessions.json contains invalid JSON; original file preserved: {self._path}") from exc
+        return self._parse_doc(raw), sig
+
+    async def _read_current(self, *, use_cache: bool = True) -> Optional[SessionsDoc]:
+        """Return the current document (cache-validated), or None if there is no file."""
+        sig = self._stat_sig()
+        if sig is None:
+            self._cached_doc, self._cached_sig = None, None
+            return None
+        if use_cache and self._cached_doc is not None and self._cached_sig == sig:
+            return self._cached_doc
+        doc, read_sig = await asyncio.to_thread(self._read_blocking)
+        self._cached_doc, self._cached_sig = doc, read_sig
+        return doc
 
     # ── Public API ────────────────────────────────────────────────────────────
 
     async def load(self) -> Optional[SessionsDoc]:
         """
-        Load sessions.json, returning a SessionsDoc or None if file doesn't exist.
-        Caches result by mtime; reloads on external changes.
-        Uses read lock for concurrent read access.
+        Load sessions.json, returning a SessionsDoc or None if the file doesn't
+        exist. Cached by (mtime_ns, size); reloads on external changes.
         """
-        await self._acquire_read()
-        try:
-            try:
-                stat = self._path.stat()
-                if stat.st_mtime == self._cached_mtime and self._cached_doc is not None:
-                    return self._cached_doc
-            except FileNotFoundError:
-                self._cached_doc = None
-                self._cached_mtime = 0.0
-                return None
-
-            try:
-                raw = json.loads(self._path.read_text(encoding="utf-8"))
-            except FileNotFoundError:
-                self._cached_doc = None
-                self._cached_mtime = 0.0
-                return None
-            except json.JSONDecodeError as exc:
-                raise ValueError(f"sessions.json contains invalid JSON; original file preserved: {self._path}") from exc
-
-            doc = self._parse_doc(raw)
-            self._cached_doc = doc
-            try:
-                self._cached_mtime = self._path.stat().st_mtime
-            except OSError:
-                self._cached_mtime = 0.0
-            return doc
-        finally:
-            # A second cancellation during cleanup must not leak the reader count.
-            await asyncio.shield(self._release_read())
-
-    async def ensure_exists(self, active_string: str = "", coord_lock: asyncio.Lock = None) -> SessionsDoc:
-        """
-        Ensure sessions.json exists. If not, create a minimal document with
-        the provided active_string (if any). If exists but active is missing,
-        update it with the provided active_string. Returns the document.
-
-        If coord_lock is provided, acquires it first to coordinate with other SessionStore operations.
-        """
-        if coord_lock is not None:
-            async with coord_lock:
-                return await self._ensure_exists_internal(active_string)
-        else:
-            await self._acquire_write()
-            try:
-                return await self._ensure_exists_internal(active_string)
-            finally:
-                self._release_write()
-
-    async def _ensure_exists_internal(self, active_string: str = "") -> SessionsDoc:
-        """Internal implementation without locking. Assumes write lock is already held."""
-        # Read directly without calling load() to avoid deadlock (we hold write lock)
-        doc = None
-        try:
-            stat = self._path.stat()
-            if stat.st_mtime == self._cached_mtime and self._cached_doc is not None:
-                doc = self._cached_doc
-            else:
-                raw = json.loads(self._path.read_text(encoding="utf-8"))
-                doc = self._parse_doc(raw)
-                self._cached_doc = doc
-                self._cached_mtime = stat.st_mtime
-        except FileNotFoundError:
-            doc = None
-        except json.JSONDecodeError as exc:
-            raise ValueError(f"sessions.json contains invalid JSON; original file preserved: {self._path}") from exc
-
-        if doc is not None:
-            # If we have an active_string and doc has no active session, update it
-            if active_string and doc.active is None:
-                now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-                new_doc = SessionsDoc(
-                    schema=doc.schema,
-                    active=SessionSlot(
-                        slot="A",
-                        string=active_string,
-                        created_at=now_iso,
-                        status="healthy",
-                        last_probe_ok=now_iso,
-                    ),
-                    standby=doc.standby,
-                    rotation_count=doc.rotation_count,
-                    last_rotation=doc.last_rotation,
-                    breaker=doc.breaker,
-                )
-                await self._atomic_write(new_doc)
-                self._cached_doc = new_doc
-                self._cached_mtime = self._path.stat().st_mtime
-                log.info("[Account%d] Added active session to existing sessions.json", self._index)
-                return new_doc
-            return doc
-
-        now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-        new_doc = SessionsDoc(
-            schema=SCHEMA_VERSION,
-            active=SessionSlot(
-                slot="A",
-                string=active_string,
-                created_at=now_iso,
-                status="healthy",
-                last_probe_ok=now_iso,
-            ) if active_string else None,
-            standby=None,
-            rotation_count=0,
-            last_rotation=None,
-            breaker=BreakerState(),
-        )
-        await self._atomic_write(new_doc)
-        self._cached_doc = new_doc
-        self._cached_mtime = self._path.stat().st_mtime
-        log.info("[Account%d] Created initial sessions.json", self._index)
-        return new_doc
+        return await self._read_current()
 
     async def force_reload(self) -> Optional[SessionsDoc]:
-        """Bypass cache and reload from disk."""
-        # Direct read without calling load() to avoid deadlock (we hold write lock)
-        await self._acquire_write()
-        try:
-            self._cached_doc = None
-            self._cached_mtime = 0.0
-            # Read directly
-            try:
-                raw = json.loads(self._path.read_text(encoding="utf-8"))
-            except FileNotFoundError:
-                return None
-            except json.JSONDecodeError as exc:
-                raise ValueError(f"sessions.json contains invalid JSON; original file preserved: {self._path}") from exc
-            doc = self._parse_doc(raw)
-            self._cached_doc = doc
-            try:
-                self._cached_mtime = self._path.stat().st_mtime
-            except OSError:
-                self._cached_mtime = 0.0
-            return doc
-        finally:
-            self._release_write()
+        """Bypass the cache and reload from disk."""
+        self._cached_doc, self._cached_sig = None, None
+        return await self._read_current(use_cache=False)
 
-    async def swap_roles(self, *, reason: str, coord_lock: asyncio.Lock = None) -> SessionsDoc:
+    async def ensure_exists(self, active_string: str = "", coord_lock: Optional[asyncio.Lock] = None) -> SessionsDoc:
         """
-        Atomically swap active and standby slots.
-        Returns the new document. Logs the rotation with reason.
-
-        If coord_lock is provided, acquires it first to coordinate with other SessionStore operations
-        from different components (e.g., recover() and ensure_standby()).
+        Ensure sessions.json exists. If not, create a minimal document with
+        the provided active_string (if any). If it exists but has no active
+        session, fill it with the provided active_string. Returns the document.
         """
-        if coord_lock is not None:
-            async with coord_lock:
-                return await self._swap_roles_internal(reason)
-        else:
-            await self._acquire_write()
-            try:
-                return await self._swap_roles_internal(reason)
-            finally:
-                self._release_write()
-
-    async def _swap_roles_internal(self, reason: str) -> SessionsDoc:
-        """Internal implementation without locking. Reads directly to avoid deadlock (write lock held)."""
-        # Read directly without calling load() to avoid deadlock (we hold write lock)
-        doc = None
-        try:
-            stat = self._path.stat()
-            if stat.st_mtime == self._cached_mtime and self._cached_doc is not None:
-                doc = self._cached_doc
-            else:
-                raw = json.loads(self._path.read_text(encoding="utf-8"))
-                doc = self._parse_doc(raw)
-                self._cached_doc = doc
-                self._cached_mtime = stat.st_mtime
-        except FileNotFoundError:
-            doc = None
-        except json.JSONDecodeError as exc:
-            raise ValueError(f"sessions.json contains invalid JSON; original file preserved: {self._path}") from exc
-
-        if doc is None or doc.active is None or doc.standby is None:
-            raise RuntimeError("Cannot swap: both active and standby must exist")
-
-        # Create new slots with swapped roles
-        now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-
-        new_active = SessionSlot(
-            slot=doc.active.slot,
-            string=doc.standby.string,
-            created_at=doc.standby.created_at,
-            status="healthy",
-            last_probe_ok=None,
-        )
-        new_standby = SessionSlot(
-            slot=doc.standby.slot,
-            string=doc.active.string,
-            created_at=doc.active.created_at,
-            status="failed",  # the old active is now failed
-            last_probe_ok=None,
-        )
-
-        new_doc = SessionsDoc(
-            schema=doc.schema,
-            active=new_active,
-            standby=new_standby,
-            rotation_count=doc.rotation_count + 1,
-            last_rotation=now_iso,
-            breaker=doc.breaker,
-        )
-
-        await self._atomic_write(new_doc)
-        self._cached_doc = new_doc
-        self._cached_mtime = self._path.stat().st_mtime
-
-        log.info(
-            "[Account%d] Session rotation: %s (count=%d)",
-            self._index, reason, new_doc.rotation_count,
-        )
-        return new_doc
-
-    async def set_active(self, string: str, coord_lock: asyncio.Lock = None) -> SessionsDoc:
-        """
-        Set or update the active session string.
-        Creates new doc if none exists, preserving standby if present.
-        If coord_lock is provided, acquires it first to coordinate with other SessionStore operations.
-        """
-        if coord_lock is not None:
-            async with coord_lock:
-                return await self._set_active_internal(string)
-        else:
-            await self._acquire_write()
-            try:
-                return await self._set_active_internal(string)
-            finally:
-                self._release_write()
-
-    async def _set_active_internal(self, string: str) -> SessionsDoc:
-        """Internal implementation without locking. Reads directly to avoid deadlock (write lock held)."""
-        # Read directly without calling load() to avoid deadlock (we hold write lock)
-        doc = None
-        try:
-            stat = self._path.stat()
-            if stat.st_mtime == self._cached_mtime and self._cached_doc is not None:
-                doc = self._cached_doc
-            else:
-                raw = json.loads(self._path.read_text(encoding="utf-8"))
-                doc = self._parse_doc(raw)
-                self._cached_doc = doc
-                self._cached_mtime = stat.st_mtime
-        except FileNotFoundError:
-            doc = None
-        except json.JSONDecodeError as exc:
-            raise ValueError(f"sessions.json contains invalid JSON; original file preserved: {self._path}") from exc
-
-        now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-
-        if doc is None:
-            new_doc = SessionsDoc(
+        def make(doc: Optional[SessionsDoc]) -> Optional[SessionsDoc]:
+            now_iso = _now_iso()
+            if doc is not None:
+                if active_string and doc.active is None:
+                    log.info("[Account%d] Added active session to existing sessions.json", self._index)
+                    return SessionsDoc(
+                        schema=doc.schema,
+                        active=SessionSlot(slot="A", string=active_string, created_at=now_iso,
+                                           status="healthy", last_probe_ok=now_iso),
+                        standby=doc.standby,
+                        rotation_count=doc.rotation_count,
+                        last_rotation=doc.last_rotation,
+                        breaker=doc.breaker,
+                    )
+                return None  # unchanged
+            log.info("[Account%d] Created initial sessions.json", self._index)
+            return SessionsDoc(
                 schema=SCHEMA_VERSION,
-                active=SessionSlot(
-                    slot="A",
-                    string=string,
-                    created_at=now_iso,
-                    status="healthy",
-                    last_probe_ok=now_iso,
-                ),
+                active=SessionSlot(slot="A", string=active_string, created_at=now_iso,
+                                   status="healthy", last_probe_ok=now_iso) if active_string else None,
                 standby=None,
                 rotation_count=0,
                 last_rotation=None,
                 breaker=BreakerState(),
             )
-        else:
+
+        return await self._mutate(make, coord_lock, allow_missing=True)
+
+    async def swap_roles(
+        self,
+        *,
+        reason: str,
+        coord_lock: Optional[asyncio.Lock] = None,
+        previous_status: SessionStatus = "failed",
+    ) -> SessionsDoc:
+        """
+        Atomically swap active and standby slots; returns the new document.
+
+        ``previous_status`` is the status given to the session that stops
+        being active (default "failed" — the usual reason for a swap is that
+        the old active died; pass "healthy"/"unprobed" for a planned swap).
+        """
+        def make(doc: Optional[SessionsDoc]) -> SessionsDoc:
+            if doc is None or doc.active is None or doc.standby is None:
+                raise RuntimeError("Cannot swap: both active and standby must exist")
+            new_active = SessionSlot(
+                slot=doc.active.slot,
+                string=doc.standby.string,
+                created_at=doc.standby.created_at,
+                status="healthy",
+                last_probe_ok=None,
+            )
+            new_standby = SessionSlot(
+                slot=doc.standby.slot,
+                string=doc.active.string,
+                created_at=doc.active.created_at,
+                status=previous_status,
+                last_probe_ok=None,
+            )
             new_doc = SessionsDoc(
                 schema=doc.schema,
-                active=SessionSlot(
-                    slot=doc.active.slot if doc.active else "A",
-                    string=string,
-                    created_at=now_iso,
-                    status="healthy",
-                    last_probe_ok=now_iso,
-                ),
-                standby=doc.standby,
+                active=new_active,
+                standby=new_standby,
+                rotation_count=doc.rotation_count + 1,
+                last_rotation=_now_iso(),
+                breaker=doc.breaker,
+            )
+            log.info("[Account%d] Session rotation: %s (count=%d)", self._index, reason, new_doc.rotation_count)
+            return new_doc
+
+        return await self._mutate(make, coord_lock)
+
+    async def set_active(self, string: str, coord_lock: Optional[asyncio.Lock] = None) -> SessionsDoc:
+        """
+        Set or update the active session string.
+        Creates a new doc if none exists, preserving standby if present.
+
+        Raises:
+            ValueError: if *string* equals the current STANDBY string — two
+                slots must never hold the same authorization key.
+        """
+        def make(doc: Optional[SessionsDoc]) -> SessionsDoc:
+            now_iso = _now_iso()
+            if doc is not None and doc.standby is not None and doc.standby.string == string:
+                raise ValueError("Cannot set active: the string is identical to the standby session")
+            slot = SessionSlot(
+                slot=doc.active.slot if (doc is not None and doc.active) else "A",
+                string=string, created_at=now_iso, status="healthy", last_probe_ok=now_iso,
+            )
+            if doc is None:
+                new_doc = SessionsDoc(schema=SCHEMA_VERSION, active=slot, standby=None,
+                                      rotation_count=0, last_rotation=None, breaker=BreakerState())
+            else:
+                new_doc = SessionsDoc(schema=doc.schema, active=slot, standby=doc.standby,
+                                      rotation_count=doc.rotation_count, last_rotation=doc.last_rotation,
+                                      breaker=doc.breaker)
+            log.info("[Account%d] Active session set/updated", self._index)
+            return new_doc
+
+        return await self._mutate(make, coord_lock, allow_missing=True)
+
+    async def set_standby(self, string: str, coord_lock: Optional[asyncio.Lock] = None) -> SessionsDoc:
+        """
+        Set or update the standby session string (requires an existing document).
+
+        Raises:
+            RuntimeError: no sessions.json yet.
+            ValueError: *string* equals the current ACTIVE string.
+        """
+        def make(doc: Optional[SessionsDoc]) -> SessionsDoc:
+            if doc is None:
+                raise RuntimeError("Cannot set standby: no sessions.json exists (create the active session first)")
+            if doc.active is not None and doc.active.string == string:
+                raise ValueError("Cannot set standby: the string is identical to the active session")
+            used_slot = doc.active.slot if doc.active else "A"
+            standby_slot: SlotName = "B" if used_slot == "A" else "A"
+            new_standby = SessionSlot(slot=standby_slot, string=string, created_at=_now_iso(),
+                                      status="unprobed", last_probe_ok=None)
+            log.info("[Account%d] Standby session set (slot=%s)", self._index, standby_slot)
+            return SessionsDoc(schema=doc.schema, active=doc.active, standby=new_standby,
+                               rotation_count=doc.rotation_count, last_rotation=doc.last_rotation,
+                               breaker=doc.breaker)
+
+        return await self._mutate(make, coord_lock)
+
+    async def clear_standby(self, coord_lock: Optional[asyncio.Lock] = None) -> SessionsDoc:
+        """Remove the standby session (e.g. a standby confirmed invalid)."""
+        def make(doc: Optional[SessionsDoc]) -> Optional[SessionsDoc]:
+            if doc is None:
+                raise RuntimeError("Cannot clear standby: no sessions.json exists")
+            if doc.standby is None:
+                return None
+            log.info("[Account%d] Standby session cleared", self._index)
+            return SessionsDoc(schema=doc.schema, active=doc.active, standby=None,
+                               rotation_count=doc.rotation_count, last_rotation=doc.last_rotation,
+                               breaker=doc.breaker)
+
+        return await self._mutate(make, coord_lock)
+
+    async def mark(self, slot: Literal["active", "standby"], status: SessionStatus,
+                   coord_lock: Optional[asyncio.Lock] = None) -> SessionsDoc:
+        """Mark a slot's status (healthy/failed/unprobed); "healthy" also stamps last_probe_ok."""
+        def make(doc: Optional[SessionsDoc]) -> SessionsDoc:
+            if doc is None:
+                raise RuntimeError("Cannot mark: no sessions.json exists")
+            now_iso = _now_iso()
+            target = doc.active if slot == "active" else doc.standby
+            if target is None:
+                raise RuntimeError("No active slot to mark" if slot == "active" else "No standby slot to mark")
+            updated = SessionSlot(
+                slot=target.slot, string=target.string, created_at=target.created_at, status=status,
+                last_probe_ok=now_iso if status == "healthy" else target.last_probe_ok,
+            )
+            return SessionsDoc(
+                schema=doc.schema,
+                active=updated if slot == "active" else doc.active,
+                standby=updated if slot == "standby" else doc.standby,
                 rotation_count=doc.rotation_count,
                 last_rotation=doc.last_rotation,
                 breaker=doc.breaker,
             )
 
-        await self._atomic_write(new_doc)
-        self._cached_doc = new_doc
-        self._cached_mtime = self._path.stat().st_mtime
+        return await self._mutate(make, coord_lock)
 
-        log.info("[Account%d] Active session set/updated", self._index)
-        return new_doc
+    async def save_breaker(self, breaker: BreakerState, coord_lock: Optional[asyncio.Lock] = None) -> SessionsDoc:
+        """Persist updated breaker state (stored as a private copy)."""
+        snapshot = _copy_breaker(breaker)
 
-    async def set_standby(self, string: str, coord_lock: asyncio.Lock = None) -> SessionsDoc:
+        def make(doc: Optional[SessionsDoc]) -> SessionsDoc:
+            if doc is None:
+                raise RuntimeError("Cannot save breaker: no sessions.json exists")
+            return SessionsDoc(schema=doc.schema, active=doc.active, standby=doc.standby,
+                               rotation_count=doc.rotation_count, last_rotation=doc.last_rotation,
+                               breaker=snapshot)
+
+        return await self._mutate(make, coord_lock)
+
+    async def replace_doc(self, doc: SessionsDoc, coord_lock: Optional[asyncio.Lock] = None) -> SessionsDoc:
         """
-        Set or update the standby session string.
-        Creates new doc if none exists, preserving active if present.
-        If coord_lock is provided, acquires it first to coordinate with other SessionStore operations.
+        Replace the whole document atomically (used by the emergency
+        re-login path). Goes through the store lock, the backup rule and the
+        cache like every other write — callers must not use ``_atomic_write``.
         """
-        if coord_lock is not None:
-            async with coord_lock:
-                return await self._set_standby_internal(string)
-        else:
-            await self._acquire_write()
-            try:
-                return await self._set_standby_internal(string)
-            finally:
-                self._release_write()
+        def make(_current: Optional[SessionsDoc]) -> SessionsDoc:
+            return doc
 
-    async def _set_standby_internal(self, string: str) -> SessionsDoc:
-        """Internal implementation without locking. Reads directly to avoid deadlock (write lock held)."""
-        # Read directly without calling load() to avoid deadlock (we hold write lock)
-        doc = None
-        try:
-            stat = self._path.stat()
-            if stat.st_mtime == self._cached_mtime and self._cached_doc is not None:
-                doc = self._cached_doc
-            else:
-                raw = json.loads(self._path.read_text(encoding="utf-8"))
-                doc = self._parse_doc(raw)
-                self._cached_doc = doc
-                self._cached_mtime = stat.st_mtime
-        except FileNotFoundError:
-            doc = None
-        except json.JSONDecodeError as exc:
-            raise ValueError(f"sessions.json contains invalid JSON; original file preserved: {self._path}") from exc
+        return await self._mutate(make, coord_lock, allow_missing=True)
 
-        if doc is None:
-            # First time - create active from the running session string?
-            # This is called after manual creation; we'll set standby only.
-            raise RuntimeError("Cannot set standby: no active session exists (call load first)")
+    async def restore_backup(self, coord_lock: Optional[asyncio.Lock] = None) -> SessionsDoc:
+        """Restore sessions.json from ``sessions.json.bak`` (validated first).
 
-        now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-
-        # Determine which slot to use for standby
-        used_slot = doc.active.slot if doc.active else "A"
-        standby_slot: SlotName = "B" if used_slot == "A" else "A"
-
-        new_standby = SessionSlot(
-            slot=standby_slot,
-            string=string,
-            created_at=now_iso,
-            status="unprobed",
-            last_probe_ok=None,
-        )
-
-        new_doc = SessionsDoc(
-            schema=doc.schema,
-            active=doc.active,
-            standby=new_standby,
-            rotation_count=doc.rotation_count,
-            last_rotation=doc.last_rotation,
-            breaker=doc.breaker,
-        )
-
-        await self._atomic_write(new_doc)
-        self._cached_doc = new_doc
-        self._cached_mtime = self._path.stat().st_mtime
-
-        log.info("[Account%d] Standby session set (slot=%s)", self._index, standby_slot)
-        return new_doc
-
-    async def mark(self, slot: Literal["active", "standby"], status: SessionStatus, coord_lock: asyncio.Lock = None) -> SessionsDoc:
-        """Mark a slot's status (healthy/failed/unprobed)."""
-        if coord_lock is not None:
-            async with coord_lock:
-                return await self._mark_internal(slot, status)
-        else:
-            await self._acquire_write()
-            try:
-                return await self._mark_internal(slot, status)
-            finally:
-                self._release_write()
-
-    async def _mark_internal(self, slot: Literal["active", "standby"], status: SessionStatus) -> SessionsDoc:
-        """Internal implementation without locking. Reads directly to avoid deadlock (write lock held)."""
-        # Read directly without calling load() to avoid deadlock (we hold write lock)
-        doc = None
-        try:
-            stat = self._path.stat()
-            if stat.st_mtime == self._cached_mtime and self._cached_doc is not None:
-                doc = self._cached_doc
-            else:
-                raw = json.loads(self._path.read_text(encoding="utf-8"))
-                doc = self._parse_doc(raw)
-                self._cached_doc = doc
-                self._cached_mtime = stat.st_mtime
-        except FileNotFoundError:
-            doc = None
-        except json.JSONDecodeError as exc:
-            raise ValueError(f"sessions.json contains invalid JSON; original file preserved: {self._path}") from exc
-
-        if doc is None:
-            raise RuntimeError("Cannot mark: no sessions.json exists")
-
-        now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-
-        if slot == "active":
-            if doc.active is None:
-                raise RuntimeError("No active slot to mark")
-            new_active = SessionSlot(
-                slot=doc.active.slot,
-                string=doc.active.string,
-                created_at=doc.active.created_at,
-                status=status,
-                last_probe_ok=doc.active.last_probe_ok,
-            )
-            new_standby = doc.standby
-        else:
-            if doc.standby is None:
-                raise RuntimeError("No standby slot to mark")
-            new_standby = SessionSlot(
-                slot=doc.standby.slot,
-                string=doc.standby.string,
-                created_at=doc.standby.created_at,
-                status=status,
-                last_probe_ok=doc.standby.last_probe_ok,
-            )
-            new_active = doc.active
-
-        # Update last_probe_ok if status is healthy
-        if status == "healthy":
-            if slot == "active":
-                new_active = SessionSlot(
-                    slot=new_active.slot,
-                    string=new_active.string,
-                    created_at=new_active.created_at,
-                    status="healthy",
-                    last_probe_ok=now_iso,
-                )
-            else:
-                new_standby = SessionSlot(
-                    slot=new_standby.slot,
-                    string=new_standby.string,
-                    created_at=new_standby.created_at,
-                    status="healthy",
-                    last_probe_ok=now_iso,
-                )
-
-        new_doc = SessionsDoc(
-            schema=doc.schema,
-            active=new_active,
-            standby=new_standby,
-            rotation_count=doc.rotation_count,
-            last_rotation=doc.last_rotation,
-            breaker=doc.breaker,
-        )
-
-        await self._atomic_write(new_doc)
-        self._cached_doc = new_doc
-        self._cached_mtime = self._path.stat().st_mtime
-
-        return new_doc
-
-    async def save_breaker(self, breaker: BreakerState, coord_lock: asyncio.Lock = None) -> SessionsDoc:
-        """Persist updated breaker state."""
-        if coord_lock is not None:
-            async with coord_lock:
-                return await self._save_breaker_internal(breaker)
-        else:
-            await self._acquire_write()
-            try:
-                return await self._save_breaker_internal(breaker)
-            finally:
-                self._release_write()
-
-    async def _save_breaker_internal(self, breaker: BreakerState) -> SessionsDoc:
-        """Internal implementation without locking. Reads directly to avoid deadlock (write lock held)."""
-        # Read directly without calling load() to avoid deadlock (we hold write lock)
-        doc = None
-        try:
-            stat = self._path.stat()
-            if stat.st_mtime == self._cached_mtime and self._cached_doc is not None:
-                doc = self._cached_doc
-            else:
-                raw = json.loads(self._path.read_text(encoding="utf-8"))
-                doc = self._parse_doc(raw)
-                self._cached_doc = doc
-                self._cached_mtime = stat.st_mtime
-        except FileNotFoundError:
-            doc = None
-        except json.JSONDecodeError as exc:
-            raise ValueError(f"sessions.json contains invalid JSON; original file preserved: {self._path}") from exc
-
-        if doc is None:
-            raise RuntimeError("Cannot save breaker: no sessions.json exists")
-
-        new_doc = SessionsDoc(
-            schema=doc.schema,
-            active=doc.active,
-            standby=doc.standby,
-            rotation_count=doc.rotation_count,
-            last_rotation=doc.last_rotation,
-            breaker=breaker,
-        )
-
-        await self._atomic_write(new_doc)
-        self._cached_doc = new_doc
-        self._cached_mtime = self._path.stat().st_mtime
-
-        return new_doc
-
+        For manual recovery when the main file is corrupt (``load()`` refuses
+        to touch a corrupt file). Raises FileNotFoundError / ValueError if the
+        backup is missing or invalid.
+        """
+        bak = self._path.with_name(self._path.name + BACKUP_SUFFIX)
+        raw = json.loads(await asyncio.to_thread(bak.read_text, "utf-8"))
+        doc = self._parse_doc(raw)
+        async with self._write_access(coord_lock):
+            await self._write_and_cache(doc, previous=None, backup=False)
+        log.warning("[Account%d] sessions.json restored from backup", self._index)
+        return doc
 
     # ── Internal ──────────────────────────────────────────────────────────────
 
+    async def _mutate(
+        self,
+        make: Callable[[Optional[SessionsDoc]], Optional[SessionsDoc]],
+        coord_lock: Optional[asyncio.Lock] = None,
+        *,
+        allow_missing: bool = False,
+    ) -> SessionsDoc:
+        """Read-modify-write under the write lock. ``make`` returns the new doc
+        (or None for "unchanged" → the current doc is returned without a write)."""
+        async with self._write_access(coord_lock):
+            current = await self._read_current()
+            if current is None and not allow_missing:
+                new_doc = make(None)  # raises the specific "no sessions.json" error
+            else:
+                new_doc = make(current)
+            if new_doc is None:
+                assert current is not None
+                return current
+            await self._write_and_cache(new_doc, previous=current)
+            return new_doc
+
+    async def _write_and_cache(self, doc: SessionsDoc, *, previous: Optional[SessionsDoc], backup: bool = True) -> None:
+        keep_backup = backup and previous is not None and self._strings(previous) != self._strings(doc)
+        await asyncio.to_thread(self._atomic_write_blocking, doc, keep_backup)
+        self._cached_doc, self._cached_sig = doc, self._stat_sig()
+
+    @staticmethod
+    def _strings(doc: SessionsDoc) -> tuple[Optional[str], Optional[str]]:
+        return (doc.active.string if doc.active else None, doc.standby.string if doc.standby else None)
+
     def _parse_doc(self, raw: dict) -> SessionsDoc:
-        """Validate and parse a sessions.json document without mutating it."""
+        """Validate and parse a sessions.json document without mutating it.
+
+        Session slots are validated strictly (a damaged session string must
+        never be silently accepted). The *breaker* section is rate-limit
+        bookkeeping only: if it is damaged the section is reset with a
+        warning instead of rejecting the whole file — the valid session
+        strings must stay usable.
+        """
         def _timestamp(value, field_name: str, *, optional: bool = False):
             if value is None and optional:
                 return None
@@ -664,13 +475,24 @@ class SessionStore:
                 raise ValueError(f"sessions.json: invalid {field_name}.status")
             created_at = _timestamp(value.get("created_at"), f"{field_name}.created_at")
             last_probe_ok = _timestamp(value.get("last_probe_ok"), f"{field_name}.last_probe_ok", optional=True)
-            return SessionSlot(
-                slot=slot,
-                string=session_string,
-                created_at=created_at,
-                status=status,
-                last_probe_ok=last_probe_ok,
-            )
+            return SessionSlot(slot=slot, string=session_string, created_at=created_at,
+                               status=status, last_probe_ok=last_probe_ok)
+
+        def _breaker(breaker_raw) -> BreakerState:
+            if not isinstance(breaker_raw, dict):
+                raise ValueError("sessions.json: breaker must be an object")
+            state = breaker_raw.get("state", "closed")
+            if state not in ("closed", "open", "half_open"):
+                raise ValueError("sessions.json: invalid breaker.state")
+            open_until = _timestamp(breaker_raw.get("open_until"), "breaker.open_until", optional=True)
+            failures = breaker_raw.get("failures", 0)
+            if isinstance(failures, bool) or not isinstance(failures, int) or failures < 0:
+                raise ValueError("sessions.json: breaker.failures must be a non-negative integer")
+            creations = breaker_raw.get("creations_24h", [])
+            if not isinstance(creations, list):
+                raise ValueError("sessions.json: breaker.creations_24h must be an array")
+            creations = [_timestamp(item, f"breaker.creations_24h[{i}]") for i, item in enumerate(creations)]
+            return BreakerState(state=state, open_until=open_until, failures=failures, creations_24h=creations)
 
         if not isinstance(raw, dict):
             raise ValueError("sessions.json: root must be a JSON object")
@@ -683,56 +505,51 @@ class SessionStore:
         if active and standby and active.slot == standby.slot:
             raise ValueError("sessions.json: active and standby must use different slots")
 
-        breaker_raw = raw.get("breaker", {})
-        if not isinstance(breaker_raw, dict):
-            raise ValueError("sessions.json: breaker must be an object")
-        breaker_state = breaker_raw.get("state", "closed")
-        if breaker_state not in ("closed", "open", "half_open"):
-            raise ValueError("sessions.json: invalid breaker.state")
-        open_until = _timestamp(breaker_raw.get("open_until"), "breaker.open_until", optional=True)
-        failures = breaker_raw.get("failures", 0)
-        if isinstance(failures, bool) or not isinstance(failures, int) or failures < 0:
-            raise ValueError("sessions.json: breaker.failures must be a non-negative integer")
-        creations = breaker_raw.get("creations_24h", [])
-        if not isinstance(creations, list):
-            raise ValueError("sessions.json: breaker.creations_24h must be an array")
-        creations = [_timestamp(item, f"breaker.creations_24h[{i}]") for i, item in enumerate(creations)]
+        try:
+            breaker = _breaker(raw.get("breaker", {}))
+        except ValueError as exc:
+            log.warning("[Account%d] %s — breaker state reset to defaults (sessions kept)", self._index, exc)
+            breaker = BreakerState()
 
         rotation_count = raw.get("rotation_count", 0)
         if isinstance(rotation_count, bool) or not isinstance(rotation_count, int) or rotation_count < 0:
             raise ValueError("sessions.json: rotation_count must be a non-negative integer")
         last_rotation = _timestamp(raw.get("last_rotation"), "last_rotation", optional=True)
 
-        return SessionsDoc(
-            schema=schema,
-            active=active,
-            standby=standby,
-            rotation_count=rotation_count,
-            last_rotation=last_rotation,
-            breaker=BreakerState(
-                state=breaker_state,
-                open_until=open_until,
-                failures=failures,
-                creations_24h=creations,
-            ),
-        )
+        return SessionsDoc(schema=schema, active=active, standby=standby,
+                           rotation_count=rotation_count, last_rotation=last_rotation, breaker=breaker)
 
     async def _atomic_write(self, doc: SessionsDoc) -> None:
+        """Atomic write WITHOUT locking/cache (compatibility; prefer replace_doc())."""
+        await asyncio.to_thread(self._atomic_write_blocking, doc, False)
+
+    def _cleanup_stale_tmp(self) -> None:
+        """Delete leftovers of crashed writes (``sessions.json.tmp.*``)."""
+        cutoff = time.time() - _STALE_TMP_AGE_S
+        try:
+            for p in self._path.parent.glob(self._path.name + ".tmp.*"):
+                try:
+                    if p.stat().st_mtime < cutoff:
+                        p.unlink()
+                except OSError:
+                    pass
+        except OSError:
+            pass
+
+    def _atomic_write_blocking(self, doc: SessionsDoc, keep_backup: bool) -> None:
         """
-        Crash-consistent atomic write:
-        1. Serialize to JSON
-        2. Write to temp file in same directory (unique name to avoid collisions)
-        3. flush + fsync
-        4. os.replace (atomic on POSIX, same-volume on Windows)
-        5. fsync directory (POSIX)
-        6. chmod 0600
+        Crash-consistent atomic write (blocking; runs in a worker thread):
+        1. serialize  2. tmp file in the same dir created with mode 0600
+        3. flush + fsync  4. (optional) refresh sessions.json.bak
+        5. os.replace (retried on Windows PermissionError)  6. fsync directory
         """
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        # Use unique temp file name to avoid collisions with concurrent processes
-        import uuid
-        tmp_path = self._path.with_suffix(f".json.tmp.{uuid.uuid4().hex[:8]}")
+        if not self._tmp_cleaned:
+            self._tmp_cleaned = True
+            self._cleanup_stale_tmp()
 
-        # Serialize
+        tmp_path = self._path.with_name(f"{self._path.name}.tmp.{uuid.uuid4().hex[:8]}")
+
         data = {
             "schema": doc.schema,
             "rotation_count": doc.rotation_count,
@@ -741,67 +558,97 @@ class SessionStore:
                 "state": doc.breaker.state,
                 "open_until": doc.breaker.open_until,
                 "failures": doc.breaker.failures,
-                "creations_24h": doc.breaker.creations_24h,
+                "creations_24h": list(doc.breaker.creations_24h),
             },
         }
-
-        if doc.active:
-            data["active"] = {
-                "slot": doc.active.slot,
-                "string": doc.active.string,
-                "created_at": doc.active.created_at,
-                "status": doc.active.status,
-                "last_probe_ok": doc.active.last_probe_ok,
-            }
-        if doc.standby:
-            data["standby"] = {
-                "slot": doc.standby.slot,
-                "string": doc.standby.string,
-                "created_at": doc.standby.created_at,
-                "status": doc.standby.status,
-                "last_probe_ok": doc.standby.last_probe_ok,
-            }
-
-        # Write temp file
+        for key, slot in (("active", doc.active), ("standby", doc.standby)):
+            if slot:
+                data[key] = {
+                    "slot": slot.slot, "string": slot.string, "created_at": slot.created_at,
+                    "status": slot.status, "last_probe_ok": slot.last_probe_ok,
+                }
         json_bytes = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+
         try:
-            with open(tmp_path, "wb") as f:
+            # O_EXCL + mode 0600: owner-only from the very first byte.
+            fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_BINARY, 0o600)
+            with os.fdopen(fd, "wb") as f:
                 f.write(json_bytes)
                 f.flush()
                 os.fsync(f.fileno())
         except OSError as exc:
             log.error("Failed to write temp sessions file: %s", exc)
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+            self._unlink_quiet(tmp_path)
             raise
 
-        # Atomic replace
+        if keep_backup and self._path.exists():
+            self._refresh_backup()
+
         try:
-            os.replace(tmp_path, self._path)
+            self._replace_with_retry(tmp_path, self._path)
         except OSError as exc:
             log.error("Failed to replace sessions file: %s", exc)
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+            self._unlink_quiet(tmp_path)
             raise
 
-        # fsync directory (POSIX)
-        if hasattr(os, "sync"):
-            try:
-                dir_fd = os.open(self._path.parent, os.O_RDONLY)
-                os.fsync(dir_fd)
-                os.close(dir_fd)
-            except OSError:
-                pass
-
-        # chmod 0600
+        # chmod 0600 stays as a belt-and-braces step for files created by older versions.
         try:
             self._path.chmod(0o600)
         except OSError:
             pass
+        self._fsync_dir()
+
+    @staticmethod
+    def _unlink_quiet(path: Path) -> None:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _replace_with_retry(src: Path, dst: Path, attempts: int = 5) -> None:
+        """os.replace, retried briefly: on Windows an antivirus/indexer can hold the target."""
+        for attempt in range(attempts):
+            try:
+                os.replace(src, dst)
+                return
+            except PermissionError:
+                if attempt == attempts - 1:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
+
+    def _refresh_backup(self) -> None:
+        """Copy the current file to sessions.json.bak (0600); failures are non-fatal."""
+        bak = self._path.with_name(self._path.name + BACKUP_SUFFIX)
+        bak_tmp = bak.with_name(bak.name + f".tmp.{uuid.uuid4().hex[:8]}")
+        try:
+            content = self._path.read_bytes()
+            fd = os.open(bak_tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_BINARY, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                f.write(content)
+                f.flush()
+                os.fsync(f.fileno())
+            self._replace_with_retry(bak_tmp, bak)
+        except OSError as exc:
+            log.warning("[Account%d] Could not refresh sessions.json.bak: %s", self._index, exc)
+            self._unlink_quiet(bak_tmp)
+
+    def _fsync_dir(self) -> None:
+        """fsync the directory so the rename itself is durable (POSIX only)."""
+        if not hasattr(os, "O_DIRECTORY") and os.name == "nt":
+            return
+        dir_fd = None
+        try:
+            dir_fd = os.open(self._path.parent, os.O_RDONLY)
+            os.fsync(dir_fd)
+        except OSError:
+            pass
+        finally:
+            if dir_fd is not None:
+                try:
+                    os.close(dir_fd)
+                except OSError:
+                    pass
 
 
 __all__ = [
@@ -811,4 +658,5 @@ __all__ = [
     "BreakerState",
     "SCHEMA_VERSION",
     "SESSIONS_FILENAME",
+    "BACKUP_SUFFIX",
 ]

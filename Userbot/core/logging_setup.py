@@ -1,171 +1,189 @@
-﻿"""
+"""
 Userbot/core/logging_setup.py  (was core/logger.py)
-â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
-Centralized structured logging with loguru + standard logging bridge.
+════════════════════════════════════════════════════════════════
+Centralized logging with loguru + standard logging bridge.
 
 Provides:
-- setup(log_level, log_file) â€” Initialize root logger with file + console
-- add_account_handler(account_index, log_file, log_level) â€” Per-account logging
-- get_logger(name) â€” Returns an AccountLogger that supports %-style formatting
+- setup(log_level, log_file, terminal_level) — Initialize root logger
+- add_account_handler(account_index, log_file, log_level) — Per-account logging
+- get_logger(name) — Returns an AccountLogger that supports %-style formatting
+- redact_secrets(text) / mask_phone(phone) — secret masking helpers
 
 Key features:
 - Colored console output
 - InterceptHandler: redirects ALL standard logging (telethon, aiohttp) to loguru
 - AccountLogger: supports both `log.info("text %s", arg)` AND `log.info("text {var}")`
-- Automatic file rotation (10 MB max)
-- Automatic retention (7 days)
-- Per-account log filtering
+- Central secret redaction (loguru patcher): every record — app logs, intercepted
+  third-party logs and exception arguments — passes through redact_secrets()
+- Automatic file rotation (50 MB) and retention (7 days)
+- Per-account log filtering (exact account match)
 
-A note on why this module is NOT wired through the composition root's
-dependency injection like core/registry.py or core/events.py: loguru's
-`logger` object is itself a process-wide singleton by the library's own
-design (exactly like the stdlib `logging` module it wraps) â€” there is
-no second instance to inject, and no test double that would make sense
-to substitute for "the log sink configuration". The `_configured` /
-`_account_handlers` module-level state here is sink bookkeeping, not
-application state, so it stays as module-level state rather than being
-forced through DI for the sake of consistency. This is a deliberate
-exception, not an oversight.
+Why this module is not wired through dependency injection: loguru's
+`logger` is itself a process-wide singleton by the library's design (like
+the stdlib `logging` module it wraps). `_configured` / `_account_handlers`
+are sink bookkeeping, not application state — a deliberate exception.
 
-â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-v3.1.9 â€” Terminal/file level split, exact per-account filtering,
-non-blocking file sinks
-â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-Three independent fixes, none requiring a new dependency:
+Per-account filtering: a record reaches an account's file only if it has
+BOTH a bound `name` (it came from `get_logger()`, i.e. this project's own
+code) AND `extra["account"] == account_index` (set via
+`logger.contextualize(account=...)` in composition_root.start_account()
+and AccountReconnector.run()). Third-party records forwarded by
+InterceptHandler have no `name`, so they are excluded from per-account
+files — and the format string's `{extra[name]}` can never raise KeyError.
 
-1. `setup()` previously used a single `log_level` for both the console
-   and the file sinks, and `Settings.log_level` defaults to "DEBUG" â€”
-   so out of the box, every DEBUG-level call anywhere in the codebase
-   was terminal-visible. `setup()` now takes an independent
-   `terminal_level` (default "INFO") for the console sink; `log_level`
-   continues to control the file sinks only, so full DEBUG detail is
-   still captured on disk for post-incident review.
+Sinks: file sinks use `enqueue=True` (file I/O on a background thread, so
+slow Android storage can never stall the event loop) and `delay=True`
+(the file is opened on first write; avoids permission errors right after
+mkdir and rotation collisions with antivirus/indexers on Windows).
 
-2. `add_account_handler()`'s per-account filter used to accept a
-   record if `str(account_index) in record["extra"]["name"]` â€” a
-   substring test. For accounts whose indices share a digit (e.g. `1`
-   and `21`), this let one account's log lines leak into another
-   account's file, undermining this project's per-account isolation
-   invariant. The filter now requires BOTH `"name" in record["extra"]`
-   (i.e. the record came from `get_logger()` â€” this project's own
-   code) AND `record["extra"].get("account") == account_index`
-   exactly. `account` is set via `logger.contextualize(account=...)`,
-   entered once per account in `composition_root.start_account()`
-   (and, for extra safety, again around `AccountReconnector.run()`)
-   â€” see those files for where the context is actually bound; nothing
-   in this module sets it.
-
-   Hotfix note: the first cut of this filter checked `account` alone,
-   dropping the `"name"` precondition entirely. That broke under real
-   multi-account load: `InterceptHandler.emit()` below forwards
-   third-party stdlib logging â€” including Telethon's own very verbose
-   internal protocol chatter, one line per RPC call â€” to the bare
-   loguru `logger` without ever binding `name`. Because that forwarding
-   happens *inside* `logger.contextualize(account=idx)`, those records
-   still picked up `account=idx` from the ambient context despite never
-   going through `get_logger()`, matched the account-only filter, and
-   then crashed loguru's own formatter with `KeyError: 'name'` (the
-   format string below requires `{extra[name]}`) â€” visible as a wall of
-   "Logging error in Loguru Handler #N" tracebacks on stderr rather
-   than a clean crash. Requiring `"name"` again restores the
-   third-party-exclusion guarantee this project always relied on, while
-   keeping the exact-equality fix for the original leak.
-
-3. `enqueue=True` is now set on both file sinks. Without it, each
-   `logger.add(...)` file sink writes synchronously on the calling
-   coroutine's thread; `enqueue=True` moves that write onto a
-   background thread via an internal queue, so file I/O on
-   storage-constrained/slower Android storage can never stall the
-   event loop that the reconnector's 3-second probes also run on.
-   Console sinks are unaffected â€” they were never the bottleneck and
-   ordering relative to the terminal is more useful preserved exactly
-   as emitted.
-â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•â•
+Structured lifecycle events (core/structured_logging.py) are written as a
+readable `key=value` message into the normal sinks. When the environment
+variable TELEWEAVE_LIFECYCLE_JSONL is truthy they are additionally written
+as one JSON object per line to `lifecycle.jsonl` next to the main log.
+════════════════════════════════════════════════════════════════
 """
 from __future__ import annotations
 
+import inspect
 import logging
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any
 
 from loguru import logger
 
-# Delay file open until first write (all platforms)
-# - Termux/Linux: avoids permission errors where fs may not be ready
-#   immediately after mkdir
-# - Windows: avoids rotation collisions with antivirus/indexer
-# For production Windows, consider external log rotation
-# (logrotate via WSL, or NSSM service wrapper).
 
-# â”€â”€ Telethon Noise Filter â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ── Secret redaction ─────────────────────────────────────────────────────────
+#
+# Telethon's StringSession is "1" + urlsafe-base64 (alphabet A-Z a-z 0-9 - _,
+# NOT + /). The pattern therefore accepts both alphabets; the previous
+# "+/=" only class stopped at the first "-" or "_" and left (almost) every
+# real session string unredacted. "=" is deliberately allowed right before
+# the string (``session=1AbC…``) — it is only excluded from the *inside*
+# lookbehind of larger alphanumeric tokens.
+
+_SECRET_PATTERNS: list[tuple[str, str]] = [
+    # API hash: exactly 32 hex chars (boundaries keep longer hex digests,
+    # e.g. the 64-char SHA-256 key fingerprint, intact).
+    (r"(?<![0-9a-fA-F])[0-9a-fA-F]{32}(?![0-9a-fA-F])", "[REDACTED_API_HASH]"),
+    # StringSession: "1" + ≥150 chars of base64/urlsafe-base64 (real ones ≈ 350).
+    (r"(?<![A-Za-z0-9_\-+/])1[A-Za-z0-9_\-+/=]{150,}", "[REDACTED_STRINGSESSION]"),
+    # Phone number in E.164 format
+    (r"\+[1-9][0-9]{6,14}", "[REDACTED_PHONE]"),
+    # key=value / key: value / JSON "key": "value" forms
+    (r"password[\"']?\s*[=:]\s*[\"']?[^\s\"',}]+", "password=[REDACTED]"),
+    (r"(?<![A-Za-z0-9_])token[\"']?\s*[=:]\s*[\"']?[^\s\"',}]+", "token=[REDACTED]"),
+    # Login codes are 4-8 digits; "status_code=200"/"error_code: 400" are NOT codes.
+    (r"(?<![A-Za-z0-9_])code[\"']?\s*[=:]\s*[\"']?\d{4,8}", "code=[REDACTED]"),
+]
+
+_COMPILED_SECRET_PATTERNS = [(re.compile(p, re.IGNORECASE), r) for p, r in _SECRET_PATTERNS]
+
+
+def redact_secrets(message: str) -> str:
+    """Redact known secret patterns (API hash, session string, phone, password, token, code)."""
+    if not isinstance(message, str) or not message:
+        return message
+    for pattern, replacement in _COMPILED_SECRET_PATTERNS:
+        message = pattern.sub(replacement, message)
+    return message
+
+
+def mask_phone(phone: str | None) -> str:
+    """Mask a phone number for logs/messages: ``+989123456789`` → ``+98*******89``."""
+    if not phone:
+        return ""
+    p = str(phone).strip()
+    if len(p) <= 6:
+        return "***"
+    return p[:3] + "*" * (len(p) - 5) + p[-2:]
+
+
+def _redact_patcher(record: dict) -> None:
+    """Loguru patcher: redact the message and the arguments of a logged exception.
+
+    Never raises — logging must not break the code that logs.
+    """
+    try:
+        record["message"] = redact_secrets(record["message"])
+        exc = record.get("exception")
+        value = getattr(exc, "value", None) if exc is not None else None
+        if value is not None and getattr(value, "args", None):
+            new_args = tuple(redact_secrets(a) if isinstance(a, str) else a for a in value.args)
+            if new_args != value.args:
+                value.args = new_args
+    except Exception:
+        pass
+
+
+# ── Telethon Noise Filter ────────────────────────────────────────────────────
 
 class _TelethonNoiseFilter(logging.Filter):
     """
     Suppresses recurring Telethon-internal messages that fire during every
     network disconnect but carry no actionable information.
 
-    These messages originate inside Telethon's own connection layer as it
-    races against the reconnector â€” they describe Telethon's *internal*
-    attempt to recover (which we've disabled via ``auto_reconnect=False``
-    and ``connection_retries=0``), not anything going wrong in our code.
+    These describe Telethon's *internal* attempt to recover (which we've
+    disabled via ``auto_reconnect=False``), not anything wrong in our code.
 
-    Filtered substrings (all from ``telethon.network``):
-    â€¢ "Automatic reconnection failed"   â€” Telethon's own retry counter
-    â€¢ "exception in shielded future"    â€” asyncio shield tear-down noise
-    â€¢ "Future exception was never retrieved" â€” dropped asyncio.Task warning
+    Filtered substrings:
+    • "Automatic reconnection failed"   — Telethon's own retry counter
+    • "exception in shielded future"    — asyncio shield tear-down noise
+    • "Future exception was never retrieved" — dropped asyncio.Task warning
+    • "Server resent the older message" — noise during reconnect races
 
-    Intentionally NOT filtered: anything else from ``telethon.network`` at
-    WARNING+, so genuinely new failure modes still surface.
+    Anything else passes, so genuinely new failure modes still surface.
 
-    Applied narrowly to the ``telethon.network`` logger only â€” not to
-    ``InterceptHandler`` globally, which would risk swallowing unrelated
-    ERROR-level messages that happen to share a substring.
+    Python applies a *logger's* filters only to records logged directly on
+    that logger — not to records from its child loggers (telethon.network.*).
+    The filter is therefore attached to the InterceptHandler (see setup());
+    ``name_prefix`` restricts it to Telethon's loggers there so unrelated
+    messages sharing a substring are never swallowed. ``name_prefix=None``
+    (the default) applies the substring test to every record.
     """
 
     _NOISE_SUBSTRINGS: tuple[str, ...] = (
         "Automatic reconnection failed",
         "exception in shielded future",
         "Future exception was never retrieved",
-        "Server resent the older message",  # B-JL-06: Telethon noise during reconnect races
+        "Server resent the older message",
     )
 
+    def __init__(self, name: str = "", name_prefix: str | None = None) -> None:
+        super().__init__(name)
+        self._name_prefix = name_prefix
+
     def filter(self, record: logging.LogRecord) -> bool:
+        if self._name_prefix and not record.name.startswith(self._name_prefix):
+            return True
         msg = record.getMessage()
         return not any(noise in msg for noise in self._NOISE_SUBSTRINGS)
 
 
-# â”€â”€ Intercept Handler â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ── Terminal / file noise policy ─────────────────────────────────────────────
 
-# ── Terminal Noise Suppression (B-JL-05) ─────────────────────────────────────────
-
-# Suppress these patterns from terminal output only; still written to file logs.
+# Suppressed from terminal output only (still written to file logs).
 _TERMINAL_NOISE_PATTERNS: tuple[str, ...] = (
     "Server resent the older message",
 )
 
-# v3.2.10: Patterns to demote from INFO to DEBUG in terminal (still INFO in files)
-# These are Telethon's internal WebSocket connection logs that flood the terminal.
-# v3.2.12: Matching made case-insensitive; added "Disconnected from wss://" variant.
-# v3.2.16: Added SSL close-notify noise during controlled probe disconnects on Windows.
+# Demoted from INFO to DEBUG for intercepted logs: Telethon's internal
+# WebSocket connection chatter that floods the terminal. Matching is
+# case-insensitive.
 _TERMINAL_DEMOTE_PATTERNS: tuple[str, ...] = (
     "connecting to wss://",
     "connection to wss://",
     " complete!",
     "disconnecting from wss://",
     "disconnected from wss://",
-    "getting difference for channel",
-    "got difference for channel",
-    "getting difference for account",
-    "got difference for account",
     "application data after close notify",
 )
 
-# v3.2.15+: Patterns to SUPPRESS entirely from file logs (Telethon protocol spam)
-# These are extremely verbose DEBUG-level protocol messages that provide no value
-# in production and cause log rotation spam on Windows.
-# Matching is case-insensitive.
+# Suppressed entirely from console AND file logs: extremely verbose Telethon
+# protocol messages with no operational value (they cause log-rotation
+# spam on Windows). Matching is case-insensitive.
 _FILE_SUPPRESS_PATTERNS: tuple[str, ...] = (
     "assigned msg_id",
     "getting difference for channel",
@@ -177,30 +195,30 @@ _FILE_SUPPRESS_PATTERNS: tuple[str, ...] = (
 
 
 def _is_terminal_noise(message: str) -> bool:
-    """B-JL-05: Check if a message should be suppressed from terminal output."""
+    """Check if a message should be suppressed from terminal output."""
     return any(pattern in message for pattern in _TERMINAL_NOISE_PATTERNS)
 
 
 def _should_demote_to_debug(message: str) -> bool:
-    """v3.2.10: Check if a message should be demoted from INFO to DEBUG for terminal.
-    v3.2.12: Case-insensitive matching."""
+    """Check if a message should be demoted from INFO to DEBUG (case-insensitive)."""
     lowered = message.lower()
     return any(pattern in lowered for pattern in _TERMINAL_DEMOTE_PATTERNS)
 
 
 def _should_suppress_in_file(message: str) -> bool:
-    """v3.2.15+: Check if a message should be suppressed entirely from file logs.
-    These are extremely verbose Telethon protocol messages that provide no
-    operational value and cause log rotation spam on Windows."""
+    """Check if a message should be suppressed entirely (case-insensitive)."""
     lowered = message.lower()
     return any(pattern in lowered for pattern in _FILE_SUPPRESS_PATTERNS)
+
+
+# ── Intercept Handler ────────────────────────────────────────────────────────
 
 class InterceptHandler(logging.Handler):
     """
     Redirect ALL standard logging (telethon, aiohttp, urllib3, etc.) to loguru.
 
-    This solves the problem of telethon logs appearing without timestamp/level
-    by routing them through loguru's formatter.
+    This routes third-party logs through loguru's formatter so they get a
+    timestamp/level and the central redaction.
     """
 
     def emit(self, record: logging.LogRecord) -> None:
@@ -210,39 +228,31 @@ class InterceptHandler(logging.Handler):
         except ValueError:
             level = record.levelno
 
-        # v3.2.10: Demote specific Telethon WebSocket connection logs from
-        # INFO to DEBUG for terminal (file logs keep original level).
+        # Demote specific Telethon WebSocket connection logs from INFO to DEBUG.
         message = record.getMessage()
-        if _should_demote_to_debug(message) and level == "INFO":
+        if level == "INFO" and _should_demote_to_debug(message):
             level = "DEBUG"
 
-        # Find the frame that actually issued the log call, skipping over
-        # logging internals. Guard against f_back being None (top of stack)
-        # and normalise the filename so that .pyc and .py both match.
-        frame = logging.currentframe()
-        depth = 0
-        logging_file = logging.__file__.rstrip("co")  # strip .pyc â†’ .py
-        while frame is not None:
-            filename = frame.f_code.co_filename.rstrip("co")
-            if filename == logging_file:
-                frame = frame.f_back
-                depth += 1
-                continue
-            break
+        # Find the frame that actually issued the log call. Starting from
+        # inspect.currentframe() (this method's own frame) and walking back
+        # over the stdlib-logging frames is the loguru-documented recipe.
+        # (logging.currentframe() cannot be used: on Python ≥ 3.11 it returns
+        # THIS frame, so every intercepted record was attributed to this
+        # module instead of the real logger name.)
+        frame, depth = inspect.currentframe(), 0
+        logging_file = logging.__file__
+        while frame is not None and (depth == 0 or frame.f_code.co_filename == logging_file):
+            frame = frame.f_back
+            depth += 1
 
-        logger.opt(depth=depth, exception=record.exc_info).log(
-            level, message
-        )
+        logger.opt(depth=depth, exception=record.exc_info).log(level, message)
 
 
-# â”€â”€ AccountLogger: %-style compatible wrapper â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ── AccountLogger: %-style compatible wrapper ────────────────────────────────
 
 class AccountLogger:
     """
     Logger wrapper that supports %-style formatting like standard logging.
-
-    This solves the problem of `log.info("text %s", arg)` not being formatted
-    by loguru (which expects `{}` style).
 
     Usage (both styles work):
         log.info("User %d logged in", user_id)      # %-style OK
@@ -264,7 +274,7 @@ class AccountLogger:
             return msg % args
         except (TypeError, ValueError):
             # Fallback: concatenate
-            return msg + " " + " ".join(str(a) for a in args)
+            return str(msg) + " " + " ".join(str(a) for a in args)
 
     def debug(self, msg: str, *args: Any, **kwargs: Any) -> None:
         self._logger.opt(depth=1).debug(self._format(msg, args), **kwargs)
@@ -275,18 +285,25 @@ class AccountLogger:
     def warning(self, msg: str, *args: Any, **kwargs: Any) -> None:
         self._logger.opt(depth=1).warning(self._format(msg, args), **kwargs)
 
+    def warn(self, msg: str, *args: Any, **kwargs: Any) -> None:
+        """stdlib-compatible alias of :meth:`warning`."""
+        self._logger.opt(depth=1).warning(self._format(msg, args), **kwargs)
+
     def error(self, msg: str, *args: Any, **kwargs: Any) -> None:
         self._logger.opt(depth=1).error(self._format(msg, args), **kwargs)
 
     def exception(self, msg: str, *args: Any, **kwargs: Any) -> None:
         # opt(depth=1) keeps the caller's frame; exception=True captures
-        # sys.exc_info() automatically â€” same as loguru's own .exception().
+        # sys.exc_info() automatically — same as loguru's own .exception().
         self._logger.opt(depth=1, exception=True).error(
             self._format(msg, args), **kwargs
         )
 
     def critical(self, msg: str, *args: Any, **kwargs: Any) -> None:
         self._logger.opt(depth=1).critical(self._format(msg, args), **kwargs)
+
+    def trace(self, msg: str, *args: Any, **kwargs: Any) -> None:
+        self._logger.opt(depth=1).trace(self._format(msg, args), **kwargs)
 
     def success(self, msg: str, *args: Any, **kwargs: Any) -> None:
         """Loguru's SUCCESS level (between INFO and WARNING)."""
@@ -297,14 +314,41 @@ class AccountLogger:
         self._logger.opt(depth=1).log(level, self._format(msg, args), **kwargs)
 
 
-# â”€â”€ Global state â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ── Global state ─────────────────────────────────────────────────────────────
 # See module docstring for why this stays module-level instead of DI'd.
 
 _configured = False
 _account_handlers: dict[int, int] = {}
 
+_FILE_TIME_FMT = "{time:YYYY-MM-DD HH:mm:ss}"
 
-# â”€â”€ Setup â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+
+def _file_format(record: dict) -> str:
+    """One file sink serves both app logs (bound ``name``) and intercepted
+    third-party logs (no ``name``); the format is chosen per record.
+
+    (Two sinks on the same path would each rotate/compress the same file
+    independently — a race, and on Windows a PermissionError.)
+    """
+    if "name" in record["extra"]:
+        return _FILE_TIME_FMT + " | {level: <8} | {extra[name]} | {message}\n{exception}"
+    return _FILE_TIME_FMT + " | {level: <8} | {name} | {message}\n{exception}"
+
+
+def _env_truthy(key: str) -> bool:
+    return os.environ.get(key, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _env_level(key: str, default: int) -> int:
+    """Read a stdlib logging level name from the environment (e.g. ``DEBUG``)."""
+    raw = os.environ.get(key, "").strip().upper()
+    if not raw:
+        return default
+    level = logging.getLevelName(raw)
+    return level if isinstance(level, int) else default
+
+
+# ── Setup ────────────────────────────────────────────────────────────────────
 
 def setup(
     log_level: str = "DEBUG",
@@ -315,54 +359,66 @@ def setup(
     Initialize the root logger with console + optional file output.
 
     This function:
-    1. Removes default loguru handler
+    1. Removes the default loguru handler
     2. Installs InterceptHandler to capture ALL standard logging
-    3. Silences noisy loggers (telethon.network, telethon.crypto)
-    4. Adds colored console output
-    5. Optionally adds rotating file output
+    3. Quiets noisy third-party loggers at their source
+    4. Installs the central secret-redaction patcher
+    5. Adds colored console output
+    6. Optionally adds rotating file output
+
+    Must be called before ``add_account_handler()`` (it resets all sinks).
+    Calling it again is a no-op; a second call with different arguments
+    logs a warning instead of silently ignoring them.
 
     Args:
-        log_level: Level for the FILE sinks (main.log and every
-            per-account file). Defaults to "DEBUG" so full detail is
-            always captured on disk regardless of what the terminal
-            shows. Normally sourced from ``Settings.log_level``.
+        log_level: Level for the FILE sinks (main log and every per-account
+            file). Defaults to "DEBUG" so full detail is always captured on
+            disk regardless of what the terminal shows.
         log_file: Path to the main rotating log file, or ``None`` to
             skip file logging entirely (console only).
-        terminal_level: Level for the app-log console sink only
-            (v3.1.9). Defaults to "INFO" â€” this is what actually
-            determines what scrolls past in a live terminal; kept
-            independent of ``log_level`` so raising file verbosity for
-            diagnostics never floods the terminal, and vice versa.
-            The third-party/intercepted-log console sink below is
-            unaffected by this parameter â€” it stays hardcoded to
-            WARNING+ as before.
+        terminal_level: Level for the console sinks only. Defaults to
+            "INFO"; independent of ``log_level`` so raising file verbosity
+            for diagnostics never floods the terminal.
+
+    Environment:
+        TELETHON_LOG_LEVEL          level of the "telethon" logger tree (default INFO)
+        TELETHON_NETWORK_LOG_LEVEL  level of "telethon.network" (default: same)
+        TELEWEAVE_LIFECYCLE_JSONL   write lifecycle events as JSON lines too
     """
     global _configured
 
     if _configured:
+        logger.bind(name=__name__).debug(
+            "logging_setup.setup() called again — ignored (already configured)"
+        )
         return
 
-    # Remove default loguru handler
+    # Remove the default loguru handler (and any sink added earlier; the
+    # account-handler bookkeeping would then point at removed ids).
     logger.remove()
+    _account_handlers.clear()
 
-    # â”€â”€ Intercept ALL standard logging (telethon, etc.) â”€â”€
-    logging.basicConfig(handlers=[InterceptHandler()], level=0, force=True)
+    # Central redaction for every record from every source.
+    logger.configure(patcher=_redact_patcher)
 
-    # Silence noisy loggers (still captured, just at higher level)
-    # telethon.network is set to INFO so our keepalive logs (which use
-    # loggers['Userbot.core.connection_ws'] -> child of base logger)
-    # can appear. telethon.crypto stays at WARNING.
-    logging.getLogger("telethon.network").setLevel(logging.INFO)
+    # ── Intercept ALL standard logging (telethon, etc.) ──
+    intercept = InterceptHandler()
+    # Handler-level filter: unlike a logger-level filter it also sees the
+    # records of child loggers (telethon.network.mtprotosender, …).
+    intercept.addFilter(_TelethonNoiseFilter(name_prefix="telethon"))
+    logging.basicConfig(handlers=[intercept], level=0, force=True)
+
+    # Quiet third-party loggers at the SOURCE: a record dropped by its
+    # logger's level is never built, formatted or pattern-matched (the old
+    # root level 0 made every Telethon DEBUG record travel the whole
+    # pipeline only to be thrown away).
+    telethon_level = _env_level("TELETHON_LOG_LEVEL", logging.INFO)
+    logging.getLogger("telethon").setLevel(telethon_level)
+    logging.getLogger("telethon.network").setLevel(_env_level("TELETHON_NETWORK_LOG_LEVEL", telethon_level))
     logging.getLogger("telethon.crypto").setLevel(logging.WARNING)
     logging.getLogger("asyncio").setLevel(logging.WARNING)
 
-    # Apply the noise filter narrowly to telethon.network â€” the only logger
-    # that emits the three recurring disconnect-noise substrings. Scoped here
-    # rather than inside InterceptHandler so the filter is visible as explicit
-    # policy and only affects the one noisy source.
-    logging.getLogger("telethon.network").addFilter(_TelethonNoiseFilter())
-
-    # â”€â”€ Console handler for our app logs (with 'name' binding) â”€â”€
+    # ── Console handler for our app logs (with 'name' binding) ──
     logger.add(
         sys.stderr,
         format=(
@@ -378,11 +434,10 @@ def setup(
         filter=lambda record: "name" in record["extra"] and not _should_suppress_in_file(record["message"]),
     )
 
-    # â”€â”€ Console handler for intercepted logs (telethon, etc.) â”€â”€
-    # v3.2.10: Respect terminal_level so external library connection logs
-    # (e.g., "Connecting to wss://...", "Connection to ... complete!") only
-    # appear in terminal when DEBUG is enabled, matching the main app sink.
-    # v3.2.15+: Also suppress verbose Telethon protocol spam entirely.
+    # ── Console handler for intercepted logs (telethon, etc.) ──
+    # Respects terminal_level so external library connection logs only
+    # appear in the terminal when DEBUG is enabled; verbose protocol spam
+    # is suppressed entirely.
     logger.add(
         sys.stderr,
         format=(
@@ -395,58 +450,55 @@ def setup(
         colorize=True,
         backtrace=False,
         diagnose=False,
-        filter=lambda record: "name" not in record["extra"] and not _is_terminal_noise(record["message"]) and not _should_suppress_in_file(record["message"]),
+        filter=lambda record: (
+            "name" not in record["extra"]
+            and not _is_terminal_noise(record["message"])
+            and not _should_suppress_in_file(record["message"])
+        ),
     )
 
-    # â”€â”€ File handler (main log) â”€â”€
+    # ── File handler (main log) ──
     if log_file:
         log_path = Path(log_file)
         log_path.parent.mkdir(parents=True, exist_ok=True)
 
-        # Main app logs (with 'name' in extra)
+        # ONE sink for app logs and intercepted third-party logs.
         logger.add(
             str(log_path),
-            format="{time:YYYY-MM-DD HH:mm:ss} | {level: <8} | {extra[name]} | {message}",
+            format=_file_format,
             level=log_level.upper(),
-            rotation="50 MB",  # Larger rotation = fewer rotations = less Windows lock contention
+            rotation="50 MB",  # larger rotation = fewer rotations = less Windows lock contention
             retention="7 days",
             compression="zip",
             encoding="utf-8",
             backtrace=False,
             diagnose=False,
-            filter=lambda record: "name" in record["extra"] and not _should_suppress_in_file(record["message"]),
-            # v3.1.9: offload file I/O to a background thread so it
-            # can never block the event loop (see module docstring).
+            filter=lambda record: not _should_suppress_in_file(record["message"]),
             enqueue=True,
-            # v3.2.15+: Delay file open until first write (all platforms)
-            # avoids permission errors on Termux/Linux where fs may not be ready
-            # immediately after mkdir, and reduces rotation collisions on Windows.
             delay=True,
         )
 
-        # Third-party/intercepted logs (no 'name' in extra) — written to same
-        # file at original level (INFO+), not demoted. Separate filter keeps
-        # the main app format clean while preserving full detail for external
-        # libraries like Telethon.
-        logger.add(
-            str(log_path),
-            format="{time:YYYY-MM-DD HH:mm:ss} | {level: <8} | {name} | {message}",
-            level=log_level.upper(),
-            rotation="50 MB",  # Larger rotation = fewer rotations = less Windows lock contention
-            retention="7 days",
-            compression="zip",
-            encoding="utf-8",
-            backtrace=False,
-            diagnose=False,
-            filter=lambda record: "name" not in record["extra"] and not _should_suppress_in_file(record["message"]),
-            enqueue=True,
-            delay=True,
-        )
+        # Optional machine-readable lifecycle events (one JSON object per line).
+        if _env_truthy("TELEWEAVE_LIFECYCLE_JSONL"):
+            logger.add(
+                str(log_path.with_name("lifecycle.jsonl")),
+                format="{extra[lifecycle_json]}",
+                level="INFO",
+                rotation="20 MB",
+                retention="7 days",
+                compression="zip",
+                encoding="utf-8",
+                backtrace=False,
+                diagnose=False,
+                filter=lambda record: "lifecycle_json" in record["extra"],
+                enqueue=True,
+                delay=True,
+            )
 
     _configured = True
 
 
-# â”€â”€ Per-account logging â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ── Per-account logging ──────────────────────────────────────────────────────
 
 def add_account_handler(
     account_index: int,
@@ -456,65 +508,20 @@ def add_account_handler(
     """
     Add a per-account log file handler.
 
-    Each account gets its own rotating log file.
+    Each account gets its own rotating log file. A handler that already
+    exists for this account index is REPLACED (the previous sink is
+    released first), so a changed log path or a re-added account never
+    keeps writing to a stale file.
 
-    v3.2.2 (B-24): a handler that already exists for this account index is
-    now REPLACED rather than silently kept. The old code returned early on
-    an already-registered index, which meant an account whose log path
-    changed (or which was removed and re-added) kept writing to its OLD
-    log file â€” the new path was never opened, and the old sink stayed
-    registered forever. `remove_account_handler()` existed for exactly this
-    but had ZERO call sites, so the old sink was never actually released.
-    The replacement closes the stale sink before adding the new one, which
-    also means `remove_account_handler()` now has a real caller.
+    Call after ``setup()``.
     """
     if account_index in _account_handlers:
-        # Release the previous sink for this account before installing the
-        # new one â€” otherwise the old file keeps being written to.
         remove_account_handler(account_index)
 
     log_path = Path(log_file)
     log_path.parent.mkdir(parents=True, exist_ok=True)
 
-    # v3.1.9, revised: exact-equality on `account`, replacing the original
-    # substring test (`str(_idx) in record["extra"]["name"]`) which could
-    # match an unrelated account whose index happened to contain this
-    # one's digit(s) as a substring (e.g. account 1 matching account 21's
-    # records) â€” a real cross-account log leak.
-    #
-    # IMPORTANT (v3.1.9 hotfix): the first cut of this filter dropped the
-    # `"name" in record["extra"]` precondition entirely, checking only
-    # `account`. That broke in practice: `InterceptHandler.emit()` (this
-    # module, above) forwards third-party stdlib logging â€” including
-    # Telethon's own very verbose internal protocol chatter ("Assigned
-    # msg_id=â€¦", "Getting difference for account updates", one line per
-    # RPC call) â€” straight to the bare loguru `logger`, without ever
-    # binding a `name` key. Because that forwarding happens *inside*
-    # `logger.contextualize(account=idx)` (entered in
-    # composition_root.start_account() / AccountReconnector.run()),
-    # loguru's context machinery still merges `account=idx` into those
-    # records' `extra` even though nothing explicitly bound it. Those
-    # records then matched this filter on `account` alone, reached this
-    # sink, and crashed loguru's own formatter with `KeyError: 'name'`
-    # (the format string below requires `{extra[name]}`) â€” loguru catches
-    # that internally and prints a wall of "Logging error in Loguru
-    # Handler #N" tracebacks to stderr instead of crashing the process,
-    # which is what a "Logging error in Loguru Handler" spam under real
-    # multi-account load turned out to look like.
-    #
-    # Fixed by requiring BOTH: `name` present (so only records that went
-    # through `get_logger()` â€” i.e. this project's own code â€” are ever
-    # candidates) AND an exact `account` match (closing the original
-    # substring-leak bug without reopening this one). Third-party/
-    # intercepted records are excluded from every per-account file exactly
-    # as they always were before v3.1.9 â€” this restores that guarantee
-    # rather than changing it.
-    #
-    # Use a default-argument capture to avoid the late-binding closure
-    # pitfall: if this function is ever called in a loop, all lambdas
-    # would share the same `account_index` cell and end up with the
-    # last iteration's value. The default-argument form binds the
-    # value at definition time.
+    # Default-argument capture avoids the late-binding closure pitfall.
     def _account_filter(record: dict, _idx: int = account_index) -> bool:
         return (
             "name" in record["extra"]
@@ -531,17 +538,19 @@ def add_account_handler(
         compression="zip",
         encoding="utf-8",
         filter=_account_filter,
-        # v3.1.9: see the main file sink above — same non-blocking
-        # rationale applies per-account.
+        # Exception tracebacks must never print variable values: `diagnose`
+        # defaults to True in loguru and would write api_hash, session
+        # strings and 2FA passwords found in local variables into this file.
+        backtrace=False,
+        diagnose=False,
         enqueue=True,
-        # v3.2.15+: Delay file open until first write (all platforms)
         delay=True,
     )
 
     _account_handlers[account_index] = handler_id
 
 
-# â”€â”€ Logger factory â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ── Logger factory ───────────────────────────────────────────────────────────
 
 def get_logger(name: str) -> AccountLogger:
     """
@@ -556,24 +565,30 @@ def get_logger(name: str) -> AccountLogger:
     return AccountLogger(name)
 
 
-# â”€â”€ Utilities â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ── Utilities ────────────────────────────────────────────────────────────────
 
 def remove_account_handler(account_index: int) -> None:
-    """Remove the log handler for a specific account."""
-    if account_index in _account_handlers:
-        handler_id = _account_handlers.pop(account_index)
+    """Remove the log handler for a specific account (no-op if already gone)."""
+    handler_id = _account_handlers.pop(account_index, None)
+    if handler_id is None:
+        return
+    try:
         logger.remove(handler_id)
+    except ValueError:
+        # Already removed (e.g. by a global logger.remove()).
+        pass
 
 
-# â”€â”€ Public API â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ── Public API ───────────────────────────────────────────────────────────────
 
 __all__ = [
     "setup",
     "add_account_handler",
     "get_logger",
     "remove_account_handler",
+    "redact_secrets",
+    "mask_phone",
     "AccountLogger",
     "InterceptHandler",
     "_TelethonNoiseFilter",
 ]
-

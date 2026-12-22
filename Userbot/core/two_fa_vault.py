@@ -3,6 +3,19 @@ Userbot/core/two_fa_vault.py
 ════════════════════════════════════════════════════════════════
 TwoFaVault — Encrypted 2FA password storage for session rotation.
 
+⚠ STATUS: DEPRECATED / NOT WIRED IN. Nothing in core/ imports this module:
+the session rotator reads the 2FA password from ``AccountConfig.two_fa``
+(account.json, plaintext — the project's accepted storage model), and
+SessionsDoc has no ``two_fa`` field. Do not rely on this module for
+protecting secrets:
+- wrap_passphrase() derives its key from the session string, which is
+  stored in the same sessions.json — whoever can read that file can unwrap
+  the passphrase, so it offers obscurity, not protection.
+- The PBKDF2 salt is derived from the (guessable) account index and the
+  iteration count is below current recommendations.
+It is kept only so existing imports elsewhere keep working; remove it once
+nothing outside core/ references it.
+
 Uses AES-256-GCM (authenticated encryption) with a per-account master key
 derived from a passphrase via PBKDF2-HMAC-SHA256 (100,000 iterations).
 
@@ -26,7 +39,6 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import os
 import secrets
 from typing import Optional
 
@@ -194,7 +206,9 @@ class TwoFaVault:
         We check the SessionsDoc for an existing two_fa blob to know if
         a passphrase was previously configured.
         """
-        return sessions_doc is not None and sessions_doc.two_fa is not None
+        # SessionsDoc has no ``two_fa`` attribute (the vault is not integrated),
+        # so tolerate its absence instead of raising AttributeError.
+        return sessions_doc is not None and getattr(sessions_doc, "two_fa", None) is not None
 
     def clear(self) -> None:
         """
@@ -206,7 +220,6 @@ class TwoFaVault:
     @staticmethod
     def _derive_session_key(session_string: str, account_index: int) -> bytes:
         """Derive encryption key from active session string (for encrypting passphrase)."""
-        import hashlib
         seed = f"{account_index}:{session_string}:teleweave-passphrase-wrap".encode()
         return hashlib.sha256(seed).digest()[:KEY_SIZE]
 

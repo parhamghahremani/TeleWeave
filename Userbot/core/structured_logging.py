@@ -1,26 +1,44 @@
 """
 Userbot/core/structured_logging.py
 ════════════════════════════════════════════════════════════════
-Structured JSON logging for lifecycle events and incident diagnosis.
+Structured lifecycle logging for incident diagnosis.
 
-Phase 6 (F-15, F-16): Standard lifecycle log schema with secret redaction.
+Standard lifecycle event schema (connect / disconnect / health / standby /
+failover / new-auth / rotation / auth-key failures) with secret redaction.
+
+Output: every event is written to the normal log sinks as ONE readable
+line (``LIFECYCLE connect_success account=1 slot=active …``) AND carries
+its full field set as loguru ``extra`` data. When
+TELEWEAVE_LIFECYCLE_JSONL is set (see core/logging_setup.py) each event
+is also appended to ``lifecycle.jsonl`` as a single JSON object.
+
+`ConnectionState` below is THE connection-state enum of the project:
+core/connection_manager.py and core/reconnector.py import it (they used
+to define their own, with different value types).
+
+Secret redaction lives in core/logging_setup.py (one central place, also
+applied by a loguru patcher to every record); it is re-exported here.
+Logging never raises: a failure while emitting an event is swallowed so
+that diagnostics can never break the connection logic they describe.
+════════════════════════════════════════════════════════════════
 """
 from __future__ import annotations
 
 import json
-import logging
 import os
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Optional
 
-from Userbot.core.logging_setup import get_logger
+from Userbot.core.logging_setup import get_logger, mask_phone, redact_secrets
 
 log = get_logger(__name__)
 
-# Global installation ID (non-secret, generated once per process)
+# Identifier of this process run (non-secret). It is regenerated on every
+# start — it correlates the events of ONE run, it is not a persistent
+# installation id.
 _INSTALLATION_ID: str = uuid.uuid4().hex[:16]
 
 # Current process ID
@@ -97,7 +115,7 @@ class SessionSlot(str, Enum):
 
 
 class ConnectionState(str, Enum):
-    """Connection state names (matches ConnectionManager)."""
+    """Connection state names — the single definition used by ConnectionManager, AccountReconnector and the logs."""
 
     IDLE = "IDLE"
     RESERVED = "RESERVED"
@@ -125,43 +143,10 @@ class LifecycleContext:
 
     def with_fingerprint(self, fingerprint: str) -> "LifecycleContext":
         """Return a new context with fingerprint added."""
-        return LifecycleContext(
-            account_index=self.account_index,
-            client_instance_id=self.client_instance_id,
-            session_slot=self.session_slot,
-            transport_mode=self.transport_mode,
-            dc_id=self.dc_id,
-            auth_key_fingerprint=fingerprint,
-            relay_connection_id=self.relay_connection_id,
-            operation_id=self.operation_id,
-        )
+        return replace(self, auth_key_fingerprint=fingerprint)
 
 
-# Secret patterns for redaction
-_SECRET_PATTERNS = [
-    # API hash: 32 hex chars
-    (r"[0-9a-fA-F]{32}", "[REDACTED_API_HASH]"),
-    # StringSession: starts with 1 (Telethon v1) or other base64-like patterns
-    (r"1[A-Za-z0-9+/=]{200,}", "[REDACTED_STRINGSESSION]"),
-    # Phone number in E.164 format
-    (r"\+[1-9][0-9]{6,14}", "[REDACTED_PHONE]"),
-    # Generic passwords/tokens in logs
-    (r"password[=:]\s*\S+", "password=[REDACTED]"),
-    (r"token[=:]\s*\S+", "token=[REDACTED]"),
-    (r"code[=:]\s*\S+", "code=[REDACTED]"),
-]
-
-# Compile patterns for efficiency
-import re
-
-_COMPILED_SECRET_PATTERNS = [(re.compile(p, re.IGNORECASE), r) for p, r in _SECRET_PATTERNS]
-
-
-def redact_secrets(message: str) -> str:
-    """Redact known secret patterns from a message."""
-    for pattern, replacement in _COMPILED_SECRET_PATTERNS:
-        message = pattern.sub(replacement, message)
-    return message
+# Secret redaction: see core/logging_setup.py (redact_secrets is re-exported).
 
 
 def sanitize_exception_message(exc: BaseException) -> str:
@@ -231,10 +216,33 @@ def log_lifecycle_event(
                 sanitized_extra[k] = v
         entry.update(sanitized_extra)
 
-    # Log as JSON to structured log (use ERROR level for structured events to ensure capture)
-    # Use loguru's bind to add structured data without it being treated as message
-    structured_logger = log._logger.bind(**entry)
-    structured_logger.opt(depth=1).info("LIFECYCLE_EVENT")
+    try:
+        message = _format_event_message(entry)
+        bound = log._logger.bind(lifecycle_json=json.dumps(entry, ensure_ascii=False, default=str), **entry)
+        # depth=1: attribute the record to the caller of log_lifecycle_event.
+        bound.opt(depth=1).info(message)
+    except Exception:
+        # Diagnostics must never break the operation being diagnosed.
+        pass
+
+
+_MESSAGE_KEYS = (
+    "account_index", "session_slot", "transport_mode", "dc_id",
+    "state_before", "state_after", "duration_ms", "close_code",
+    "exception_type", "exception_message",
+)
+
+
+def _format_event_message(entry: dict[str, Any]) -> str:
+    """One readable line for the normal sinks (full data stays in ``extra``)."""
+    parts = [f"LIFECYCLE {entry.get('event', '?')}"]
+    for key in _MESSAGE_KEYS:
+        value = entry.get(key)
+        if value is None:
+            continue
+        label = {"account_index": "account", "session_slot": "slot", "transport_mode": "transport"}.get(key, key)
+        parts.append(f"{label}={value}")
+    return redact_secrets(" ".join(parts))
 
 
 def create_lifecycle_context(
@@ -293,13 +301,14 @@ def log_connect_failed(
     exc: BaseException,
     duration_ms: int,
     state_before: ConnectionState = ConnectionState.CONNECTING,
+    state_after: ConnectionState = ConnectionState.CLOSE_UNKNOWN,
 ) -> None:
-    """Log failed connection."""
+    """Log failed connection (``state_after`` is what the cleanup actually reached)."""
     log_lifecycle_event(
         LifecycleEvent.CONNECT_FAILED,
         context,
         state_before=state_before,
-        state_after=ConnectionState.CLOSE_UNKNOWN,
+        state_after=state_after,
         duration_ms=duration_ms,
         exception=exc,
     )
@@ -500,7 +509,7 @@ def log_new_auth_lease_created(
     log_lifecycle_event(
         LifecycleEvent.NEW_AUTH_LEASE_CREATED,
         context,
-        extra={"phone": redact_secrets(phone)},
+        extra={"phone": mask_phone(phone)},
     )
 
 

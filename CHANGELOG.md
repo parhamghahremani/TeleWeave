@@ -134,6 +134,58 @@ Format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/) an
 - An unusable `sessions.json` is kept as `sessions.json.invalid` rather than deleted.
 - `core/reconnector.py`, `core/session_rotator.py` and `core/connection_manager.py` still read their own environment variables directly (unchanged).
 
+### 🔧 Fixed — Core connection & session stack (review pass; version stays 3.2.16)
+
+**Security / logging** (`logging_setup.py`, `structured_logging.py`)
+- **Session strings were not redacted.** Telethon `StringSession` is urlsafe-base64 (`-`/`_`); the old pattern stopped at the first `-`/`_` and left (almost) every real session string readable in logs and exception text. Redaction is now central (loguru patcher on **every** record and on exception arguments), also fixes JSON-style `"password": "x"`, `status_code=200` no longer treated as a login code, 64-hex fingerprints no longer mangled.
+- **Per-account log files no longer print variable values** (`diagnose=False`, `backtrace=False`; loguru defaults leaked `api_hash`/session/2FA from locals into tracebacks).
+- `InterceptHandler` attributed every Telethon record to `Userbot.core.logging_setup` on Python ≥ 3.11 (wrong frame depth) — fixed. The Telethon noise filter is now attached to the handler (a logger-level filter never saw `telethon.network.*` child loggers). One file sink instead of two on the same path (rotation race / Windows `PermissionError`). Telethon loggers are limited at the source (`TELETHON_LOG_LEVEL`, default `INFO`) instead of building every DEBUG record only to discard it.
+- Structured lifecycle events were written as the bare message `LIFECYCLE_EVENT` with all data lost (no sink printed `extra`). They are now one readable line (`LIFECYCLE connect_success account=1 slot=active …`); optional JSON-lines file via `TELEWEAVE_LIFECYCLE_JSONL=1`. Emitting an event can no longer raise (a logging error used to abort a healthy connection). `log_connect_failed` reports the real resulting state; phone numbers are masked.
+- Removed the BOM and the mojibake (`â•â•`, `â€”`) from `logging_setup.py`.
+
+**Concurrency & data safety** (`session_store.py`, `creation_breaker.py`)
+- `SessionStore`: every write now takes the store's own lock (a supplied `coord_lock` is an additional outer lock; previously it *replaced* the store lock). Reads are lock-free with a `(mtime_ns, size)` cache key taken before the read. All disk I/O runs in a worker thread (no event-loop stalls from `fsync` on phone storage). Temp files are created `0600` with `O_EXCL` (no window with wider permissions), `O_BINARY` on Windows, `os.replace` retried on Windows `PermissionError`, directory-fd leak fixed, stale `*.tmp.*` files cleaned.
+- `sessions.json.bak` (0600) is kept whenever the session **strings** change; new `restore_backup()`, `clear_standby()`, public `replace_doc()`; `set_active`/`set_standby` refuse a string equal to the other slot; `swap_roles(previous_status=…)`.
+- A damaged `breaker` section no longer makes the whole `sessions.json` unusable — it is reset with a warning; damaged session slots are still rejected (fail closed).
+- `CreationBreaker`: new `attempt()` context manager (atomic reservation, always released — also on cancellation), `block_for()` (persisted FloodWait block), `next_allowed_in()`. Fixes: concurrent creators could exceed the quota; a half-open probe whose owner vanished blocked creation forever (lease timeout added); the breaker now opens until the **oldest** creation leaves the window (was: 24 h after the latest); `get_state()` returns a copy (the cached document used to change behind its back); unparsable/naive timestamps handled fail-closed; invalid `SESSION_MAX_CREATIONS_24H` no longer crashes startup. Removed the unused `record_success()`.
+
+**Connections** (`connection_manager.py`, `connection_ws.py`, `connection_selector.py`, `domain_normalizer.py`, `reconnector.py`, `exceptions.py`)
+- One `ConnectionState` enum (was three, with different value types); manager/reconnector import the one in `structured_logging`.
+- Typed refusals `DuplicateKeyError`, `CloseUnknownError`, `KeyQuarantinedError`, `AuthorizationLostError` (all `RuntimeError` subclasses with unchanged message text); the reconnector routes by type and keeps message matching only as a fallback for plain `RuntimeError`.
+- Health check could overwrite `QUARANTINED` with `DEGRADED` (letting `reconnect_active` reopen a key that was quarantined on purpose) and could never bring `DEGRADED` back to `CONNECTED` — fixed.
+- `connect_active`/`reconnect_active`/`connect_standby`: single shared open path, single cleanup (the "not authorized" path disconnected and logged twice), `connect()` bounded by `ACTIVE_CONNECT_TIMEOUT` (default 45 s), DC id known before connecting, `connect_standby` also refuses `DISCONNECTING`, `get_me() → None` handled.
+- `probe_standby` no longer holds the per-key lock for minutes (`STANDBY_PROBE_TOTAL_TIMEOUT`, default 75 s). `quarantine()` also marks keys that have no registration; new `clear_quarantine()`. `shutdown_all()`/`shutdown_account()` disconnect in parallel and refuse new connects while running. Provisional leases expire after 1 h; phone masked in lease logs. Durations use `time.monotonic()`.
+- **WebSocket**: a failed/cancelled handshake leaked the TLS socket — fixed; frame size capped (16 MiB, control frames ≤ 125 B); `write()` on a closed stream raises `ConnectionError` instead of dropping data; `LimitOverrunError` handled; receive buffer uses an offset (no memmove per read); keepalive only writes (no `drain()` contention) and is clamped to ≥ 1 s; one cached connection class per Worker domain; duplicate `_connect` override and duplicate `import os` removed.
+- **Probe target follows the route actually used**: socks5 probes the proxy (not Telegram's blocked IP), direct probes the DC the client is really connected to (`session.server_address`), cf as before. The reconnector's DNS step no longer depends on `google.com` in socks5/cf mode.
+- `domain_normalizer`: strict hostname validation; invalid input yields `""`/`None` instead of being passed through and dialed as a hostname; the Worker domain is no longer re-normalized in `connection_selector`.
+- `reconnector`: if re-attaching module handlers fails the client was left connected but "deaf" with no retry — now retried, logged `CRITICAL`, and re-attempted on every healthy check. Removed an unreachable `except` block (~25 lines) and other dead code; recovery-hook invocation de-duplicated; env tunables are read when used (honours `.env`); every long wait is interruptible by `stop()`; public `client` property.
+
+**Session rotation** (`session_rotator.py`, `telegram_client.py`)
+- **The breaker could be bypassed**: when the quota was full but the state was not `open` (e.g. `closed`, or a probe in flight) a standby was created anyway. Creation now runs inside `breaker.attempt()` and never proceeds while blocked; a FloodWait blocks the breaker for the requested time (persisted).
+- Emergency re-login used the private `_atomic_write`, bypassed the store lock/cache and reset `rotation_count` to 0 — now `replace_doc()` with the rotation history preserved. The two ~90-line login implementations are one. Login-code retrieval polls gently (≈ 5× fewer RPCs), pauses on FloodWait and prefers the number next to the word "code"; phone numbers are masked in errors; temporary clients are always disconnected with a timeout. `get_me() → None` is treated as an authorization problem (was a misclassified `AttributeError`); unexpected probe errors no longer abort account start. New `stop()` for the background creation task. `_coordination_lock` is no longer passed (it serialized unrelated accounts).
+- `telegram_client`: `TELEGRAM_*` tunables are read when a client is built (they were frozen at import, before `.env` was loaded); damaged session strings of any kind (`struct.error` included) fall back loudly; `_override_session_string` is per-instance.
+
+**Operations** (`health_monitor.py`, `process_lock.py`, `registry.py`, `watcher.py`, `context.py`, `two_fa_vault.py`)
+- `health.json`: `update()` never raises (a full disk could abort a failover), unchanged snapshots are not rewritten (30 s heartbeat), no `fsync` for observability data, I/O off the event loop.
+- `process_lock`: the error message told users to **delete the lock file** — that lets a second instance start (AUTH_KEY_DUPLICATED). Corrected. A file system without lock support (e.g. `/sdcard` on Termux) was reported as "another instance is running"; it now degrades to a PID check with a warning.
+- `registry`: reads are locked (the watchdog thread read while the loop thread mutated → "dictionary changed size during iteration"); `find()` added.
+- `watcher`: handlers can no longer end the observer thread with an exception; debounce; phone masked; `null` phone no longer becomes `"None"`; an OS that refuses to watch (inotify limit) disables watching instead of aborting startup.
+- `two_fa_vault`: documented as DEPRECATED / not wired in (its key is derivable from `sessions.json`); `has_passphrase` no longer raises `AttributeError`.
+
+### ⚠️ Behaviour changes — core review pass
+- `normalize_worker_domain()` returns `""` for invalid input (was: the raw text).
+- `probe_host_port()` in socks5 mode returns the proxy host/port (was: Telegram DC2).
+- CreationBreaker opens until `oldest + window`; `record_success()` removed.
+- `SessionStore` now always takes its own lock; `set_active`/`set_standby` raise `ValueError` for a duplicate string.
+- `connect_standby` also refuses a key in `DISCONNECTING`; `run_active_health_check` also checks `DEGRADED`.
+- Telethon's own loggers are `INFO` by default; set `TELETHON_NETWORK_LOG_LEVEL=DEBUG` to see WebSocket keepalive/ping debug lines again.
+- Structured lifecycle events appear as one readable line in the normal log (previously an uninformative `LIFECYCLE_EVENT`).
+
+### ➕ Added — core review pass
+- New environment variables: `ACTIVE_CONNECT_TIMEOUT`, `ACTIVE_AUTH_CHECK_TIMEOUT`, `STANDBY_PROBE_TOTAL_TIMEOUT`, `TELETHON_LOG_LEVEL`, `TELETHON_NETWORK_LOG_LEVEL`, `TELEWEAVE_LIFECYCLE_JSONL`.
+- New APIs: `CreationBreaker.attempt()/block_for()/next_allowed_in()`, `SessionStore.replace_doc()/clear_standby()/restore_backup()`, `SessionConnectionManager.clear_quarantine()`, `SessionRotator.stop()`, `AccountReconnector.client`, `AccountLoaderRegistry.find()`, `mask_phone()`, typed lifecycle exceptions.
+- `tests/test_core_review_fixes.py`: 28 regression tests (each fails on the previous code).
+
 ### 🔧 Fixed — Helpers (`Userbot/helpers/utils.py`)
 - **`read_json_file` never raises**: Non-UTF-8 files (e.g. UTF-16 / ANSI saved by Notepad) now return `(None, exc)` instead of raising `UnicodeDecodeError`; UTF-8 BOM files are read normally.
 - **`truncate(text, n)` counts the ellipsis**: Result is at most `n` characters (was `n+1`); `n <= 0` returns `""`.

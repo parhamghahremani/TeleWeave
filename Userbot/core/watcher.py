@@ -1,7 +1,7 @@
 """
 Userbot/core/watcher.py
 ════════════════════════════════════════════════════════════════
-File Watcher — Runtime Configuration Reload
+File Watcher — configuration change reporting
 
 Monitors configuration files for changes and reports them in the logs.
 
@@ -9,10 +9,8 @@ Watched files:
 - accounts/N/account.json — a changed phone number is logged (audit trail)
 - accounts/ directory     — a new account folder is detected and logged
 
-v3.1.10: this module OBSERVES and LOGS — it does not apply either change to
-the running bot; both need a restart to take effect. Earlier text here (and
-in README.md) said phone changes "apply instantly" and that new accounts
-"trigger startup"; neither was ever true of the code below:
+This module OBSERVES and LOGS — it does not apply either change to the
+running bot; both need a restart to take effect.
 AccountJsonHandler._reload_account() only compares and logs, and
 AccountsDirHandler.on_created() never invokes start_account_cb (its
 docstring explains why that is not a one-line fix).
@@ -22,32 +20,34 @@ This watcher is independent of any specific account. It is set up ONCE
 in the composition root BEFORE any accounts start, so it works
 regardless of which account (if any) successfully connects.
 
-Note:
-This version uses direct connection only (no proxy support).
-For network restriction bypass, use a system-level VPN
-(WireGuard, OpenVPN, V2Ray) on Termux or Windows.
+Robustness: watchdog calls the handlers on its own observer thread. An
+exception that escapes a handler can end that thread and silently stop all
+watching, so every handler body is guarded. Phone numbers are masked in the
+logs; repeated events for one save (editors fire several) are debounced.
 
 Public API:
     setup_watchers(accounts_dir, account_registry, start_account_cb=None) → Observer | None
         Returns the started Observer instance so the caller can stop it
         cleanly on shutdown via observer.stop() / observer.join().
         (start_account_cb is accepted but not invoked — see AccountsDirHandler.)
+        Returns None when watchdog is missing or the OS refuses to watch
+        (e.g. inotify limit / unsupported storage on Termux): the bot continues
+        without file watching.
 
-DI note: the original watcher reached for the module-level `config.ACCOUNTS`
-/ `config.ACCOUNTS_DIR` globals directly. Both handlers below now take the
-accounts directory and the (live, mutable) AccountRegistry as constructor
-arguments instead — supplied once by the composition root, exactly like
-everything else in core/.
+DI note: both handlers take the accounts directory and the (live, mutable)
+AccountRegistry as constructor arguments, supplied once by the composition
+root, exactly like everything else in core/.
 ════════════════════════════════════════════════════════════════
 """
 from __future__ import annotations
 
 import json
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from Userbot.core.logging_setup import get_logger
+from Userbot.core.logging_setup import get_logger, mask_phone
 from Userbot.core.registry import AccountRegistry
 
 try:
@@ -77,45 +77,59 @@ class AccountJsonHandler(FileSystemEventHandler):
 
     When an account.json file is modified:
     • Re-reads the file
-    • Logs phone number changes for audit purposes
+    • Logs phone number changes for audit purposes (number masked)
 
     Note: The admin system has been removed. All accounts are equal and
     owned by the user. No permission tracking is needed.
     """
 
+    #: Events for the same file closer together than this are one save.
+    DEBOUNCE_S = 1.0
+
     def __init__(self, accounts_dir: Path, account_registry: AccountRegistry) -> None:
         super().__init__()
-        # v3.2.2 (B-25): `self._accounts_dir` was assigned here and never
-        # read — the handler derives the account index from the event path
-        # itself. The parameter is kept (it is part of the public
-        # constructor signature) but no longer stored.
+        # The parameter is part of the public constructor signature but the
+        # handler derives the account index from the event path itself.
         self._account_registry = account_registry
+        self._last_handled: dict[Path, float] = {}
 
     def on_modified(self, event) -> None:
-        if event.is_directory:
-            return
-
-        path = Path(event.src_path)
-        if path.name != "account.json":
-            return
-
-        # Extract account index from path: accounts/N/account.json
         try:
-            idx = int(path.parent.name)
-        except (ValueError, AttributeError):
-            return
+            if event.is_directory:
+                return
 
-        self._reload_account(idx, path)
+            path = Path(event.src_path)
+            if path.name != "account.json":
+                return
+
+            # Extract account index from path: accounts/N/account.json
+            try:
+                idx = int(path.parent.name)
+            except (ValueError, AttributeError):
+                return
+
+            now = time.monotonic()
+            if now - self._last_handled.get(path, 0.0) < self.DEBOUNCE_S:
+                return
+            self._last_handled[path] = now
+
+            self._reload_account(idx, path)
+        except Exception as exc:  # never let an exception end the observer thread
+            log.warning("account.json watcher error: %s", exc)
 
     def _reload_account(self, idx: int, path: Path) -> None:
-        """Re-read and apply changes from a modified account.json."""
+        """Re-read a modified account.json and log what changed (nothing is applied)."""
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError) as exc:
+        except (json.JSONDecodeError, OSError, UnicodeDecodeError) as exc:
             log.warning("Failed to read modified account.json #%d: %s", idx, exc)
             return
+        if not isinstance(raw, dict):
+            log.warning("Modified account.json #%d is not a JSON object — ignored", idx)
+            return
 
-        new_phone = str(raw.get("phone", "")).strip()
+        phone_raw = raw.get("phone")
+        new_phone = str(phone_raw).strip() if phone_raw is not None else ""  # null must not become "None"
 
         # Find the account in the live account registry
         account = self._account_registry.get(idx)
@@ -127,7 +141,7 @@ class AccountJsonHandler(FileSystemEventHandler):
         if new_phone and new_phone != account.phone:
             log.info(
                 "Account #%d phone changed: %s → %s (restart required for full effect)",
-                idx, account.phone or "N/A", new_phone,
+                idx, mask_phone(account.phone) or "N/A", mask_phone(new_phone),
             )
         else:
             log.debug("Account #%d configuration reloaded from disk.", idx)
@@ -172,6 +186,12 @@ class AccountsDirHandler(FileSystemEventHandler):
         self._known_accounts = {acc.index for acc in account_registry.all()}
 
     def on_created(self, event) -> None:
+        try:
+            self._on_created(event)
+        except Exception as exc:  # never let an exception end the observer thread
+            log.warning("accounts/ watcher error: %s", exc)
+
+    def _on_created(self, event) -> None:
         if not event.is_directory:
             return
 
@@ -264,16 +284,23 @@ def setup_watchers(
         return None
 
     observer = _Observer()
+    try:
+        # Watch accounts/ directory for account.json changes
+        accounts_handler = AccountJsonHandler(accounts_dir, account_registry)
+        observer.schedule(accounts_handler, str(accounts_dir), recursive=True)
 
-    # Watch accounts/ directory for account.json changes
-    accounts_handler = AccountJsonHandler(accounts_dir, account_registry)
-    observer.schedule(accounts_handler, str(accounts_dir), recursive=True)
+        # Watch accounts/ directory for new account folders
+        dir_handler = AccountsDirHandler(account_registry, start_account_cb)
+        observer.schedule(dir_handler, str(accounts_dir), recursive=False)
 
-    # Watch accounts/ directory for new account folders
-    dir_handler = AccountsDirHandler(account_registry, start_account_cb)
-    observer.schedule(dir_handler, str(accounts_dir), recursive=False)
-
-    observer.start()
+        observer.start()
+    except Exception as exc:  # OSError: inotify watch/instance limit, unsupported storage, missing dir…
+        log.warning("File watchers disabled — the OS refused to watch %s: %s", accounts_dir, exc)
+        try:
+            observer.stop()
+        except Exception:
+            pass
+        return None
 
     log.info(
         "File watchers configured: accounts/ directory (account.json + new accounts)."

@@ -1,193 +1,50 @@
 """
 Userbot/core/reconnector.py
 ════════════════════════════════════════════════════════════════
-Account Reconnector — Per-Account Connection Recovery (Direct Only)
+AccountReconnector — per-account connection supervision.
 
-Uses tenacity for smart retry with exponential backoff.
-Uses loguru for structured logging with context.
-Includes DNS + Telegram endpoint test to distinguish outages.
+A single sequential loop per account that:
+  1. checks the current client (is_connected() + a cheap GetStateRequest),
+  2. classifies a failure (classify_exception → FailureClass) and applies the
+     rule for that class (RPC timeout vs transport loss vs auth loss vs FloodWait),
+  3. on loss: detects the network state (DNS + the endpoint THIS connection
+     mode dials), backs off accordingly and rebuilds the client through the
+     SessionConnectionManager (one owner per authorization key),
+  4. re-registers all module handlers on the new client (without that the
+     bot would be connected but "deaf"),
+  5. on authorization loss: calls the recovery hook (SessionRotator — failover
+     to the standby session) and otherwise waits with an escalating backoff.
 
-Each account runs its own reconnect loop that:
-- Monitors connection health via lightweight API calls
-- Detects internet availability via DNS lookup
-- Detects Telegram availability via endpoint test
-- Rebuilds client with direct connection after failures
-- Uses tenacity's exponential backoff for recovery attempts
-- RE-REGISTERS all module handlers on new client after rebuild
+Fast reconnect: a background watcher awaits Telethon's ``client.disconnected``
+future so a drop is noticed instantly; backoff waits are interruptible by a
+cheap TCP probe (never a Telegram API call, so zero FloodWait risk).
 
-Network State Detection:
-- ONLINE        — Internet works, can reach Telegram
-- NO_INTERNET   — No connectivity at all (DNS fails)
-- TELEGRAM_DOWN — Internet works but Telegram unreachable
-- UNKNOWN       — Couldn't determine state
+Connection lifecycle states are the project-wide ConnectionState enum
+(core/structured_logging.py); ``ConnectionLifecycleState`` is kept as an alias.
 
-Adaptive Backoff Strategy (via tenacity):
-- NO_INTERNET:  Exponential (1s → 2s → 4s → ... → 300s max)
-- TELEGRAM_DOWN: Longer waits (60s → 90s → ... → 300s max)
-- ONLINE:       Tenacity retry with exponential (1s → 60s, 5 attempts)
-- FloodWait:    Wait the exact requested time + buffer
+Environment (read when needed, so values from .env are honoured):
+    FAST_RECONNECT_ENABLED                default: true
+    FAST_RECONNECT_HEALTHY_INTERVAL       default: 30   (seconds)
+    FAST_RECONNECT_MIN_DEGRADED_INTERVAL  default: 5    (seconds)
+    FAST_RECONNECT_PROBE_INTERVAL         default: 3    (seconds)
+    FAST_RECONNECT_CF_HEALTHY_INTERVAL    default: 10   (cf mode)
+    FAST_RECONNECT_CF_MIN_DEGRADED_INTERVAL default: 3  (cf mode)
+    AUTH_FAILURE_BACKOFF_START / _MAX     default: 600 / 1800 (seconds)
 
-Adaptive Health Check:
-- 30s interval when healthy (low overhead)
-- 5-15s interval when degraded (faster recovery detection)
-
-Public API:
-    AccountReconnector(account_client, loader) → reconnector instance
-        .run()          → start the reconnect loop (async)
-        .stop()         → stop the loop
-        .is_connected() → check current connection status
-
-v3.0.11 note: connection-state transitions were previously published as
-`ConnectionStateChanged` events through an application-scoped `EventBus`
-(core/events.py, now removed). A full-repo audit found zero subscribers
-anywhere in the codebase — the *original* pre-refactor mechanism this
-replaced (`notify_connection_change()` / `register_connection_callback()`)
-had zero real subscribers too. Two independent implementations of the same
-notification in a row with no consumer is a strong signal it isn't needed
-yet, so the bus was removed rather than carried forward unused. Every
-trigger point below is unchanged — `_notify()` now logs the transition
-directly via this reconnector's own contextual logger instead of
-publishing it. If a real consumer shows up later (e.g. a live per-account
-status view), it's easy to reintroduce a bus purpose-built for whatever
-that feature actually needs.
-
-────────────────────────────────────────────────────────────────
-v3.1.1 — Fast Reconnect (instant detection, interruptible backoff)
-────────────────────────────────────────────────────────────────
-Prior to this version, both halves of reconnection were pure polling:
-
-- Detecting a drop could take up to _HEALTHY_INTERVAL (30s) — the loop
-  only noticed a dead connection on its next scheduled check.
-- Detecting that the network had come *back* was worse: once inside a
-  NO_INTERNET/TELEGRAM_DOWN backoff, the wait was a plain
-  `asyncio.sleep(backoff)` with no early exit — even if connectivity
-  returned 1 second into a 256-second sleep, nothing woke the loop up
-  until the full sleep elapsed. This was the "dead zone" reported in
-  the v3.1.1 investigation.
-
-Two additive mechanisms fix this without touching the backoff *ceilings*,
-the 2-consecutive-failures escalation threshold, FloodWait handling, or
-`loader.reattach()` — all of which were already correct:
-
-1. Instant disconnect detection — `_watch_disconnected()` awaits
-   Telethon's own `client.disconnected` Future (resolves the instant the
-   sender detects a dead socket — no polling involved) and sets
-   `self._disconnect_event`. The healthy-interval sleep in
-   `_reconnect_cycle()` now races a plain timer against that event via
-   `_interruptible_healthy_wait()`, so a drop interrupts the wait
-   immediately instead of waiting up to 30s. The watcher is (re)started
-   every time a client is (re)built, so it always tracks the *current*
-   client.
-
-2. Interruptible backoff — `_interruptible_backoff()` replaces the three
-   plain `asyncio.sleep(backoff)` calls (in `_handle_no_internet()`,
-   `_handle_telegram_down()`, and `_handle_online()`'s `RetryError`
-   fallback) with a wait that periodically probes connectivity via a
-   cheap raw TCP connect (identical to the TCP-connect step of
-   `detect_network_state()`, deliberately NOT a Telegram API call, so it
-   carries zero FloodWait risk) and returns the instant the probe
-   succeeds. The backoff ceiling itself is untouched — this only ever
-   *shortens* the wait, never lengthens it, so behavior during a
-   genuinely prolonged outage is unchanged.
-
-Both mechanisms are gated by `FAST_RECONNECT_ENABLED` (default: on) and
-their intervals are configurable via environment variables, so v3.1.0's
-pure-polling behavior can be restored with a single setting if the fast
-path misbehaves on a given device:
-
-    FAST_RECONNECT_ENABLED             default: true
-    FAST_RECONNECT_HEALTHY_INTERVAL    default: 30   (seconds)
-    FAST_RECONNECT_PROBE_INTERVAL      default: 3    (seconds)
-
-These are read directly from the environment by this module (see
-`_env_bool()` / `_env_float()` below) rather than routed through
-`config/models.py`'s `Settings` object — this keeps the feature fully
-functional via plain environment variables / `.env` with no changes
-required to `config/loader.py` or `app/composition_root.py`. Matching
-fields were added to `Settings` for discoverability/documentation
-alongside the other env-configurable values there; see that file's
-docstring for the note on why they are not (yet) wired through it.
-
-A `_recovering` guard was also added around `_recover_connection()`. In
-the current code this is defense-in-depth rather than a fix for an
-observed bug — `_reconnect_cycle()` only ever calls `_recover_connection()`
-from within its own single sequential loop iteration, so there was no
-actual concurrent-invocation path even before this version. The guard
-protects against that changing in the future (e.g. if the disconnect
-watcher is ever wired to trigger recovery directly instead of merely
-signalling the loop) without changing any currently-observable behavior.
-
-────────────────────────────────────────────────────────────────
-v3.1.9 — Logging fix (per-account attribution + file persistence)
-────────────────────────────────────────────────────────────────
-Prior to this version, `self._log` here was a raw `loguru.logger.bind(...)`
-call with no `name` key in its bound `extra`. `core/logging_setup.py`'s
-file sinks (both `main.log` and every per-account file) require
-`"name" in record["extra"]` to accept a record at all — so almost every
-log call in this file (all of `run()`, `_recover_connection()`, the
-NO_INTERNET / TELEGRAM_DOWN / ONLINE handlers, `_attempt_connect()`'s
-success path, etc.) was silently dropped from every log file, and only
-ever reached the console at WARNING+, indistinguishable there from
-genuine third-party library noise. Reconnection is the single most
-important thing to have a durable, on-disk record of for a Termux
-deployment nobody is watching live — this was a significant,
-unintentional loss of observability.
-
-Fixed by switching `self._log` to `logging_setup.get_logger()` (this
-project's own factory, used everywhere else) and wrapping `run()` in
-`logger.contextualize(account=self._cfg.index)` for its entire lifetime.
-The manual `"[Account{}] "` text this file used to prepend to every
-message is removed — the bound logger name and the `contextualize()`
-context now carry that information structurally instead of as a string
-the reader has to parse out, and `add_account_handler()`'s per-account
-file filter checks `record["extra"]["account"] == idx` exactly rather
-than a fragile substring test. See CHANGELOG v3.1.9 for the fuller
-before/after picture, including the multi-account log-file-leak bug
-this also fixes.
-
-────────────────────────────────────────────────────────────────
-v3.1.10 — Permanent authorization loss is no longer retried every ~10 s
-────────────────────────────────────────────────────────────────
-When a reconnect finds the session no longer authorized (revoked from
-another device, logged out, account deactivated), `_attempt_connect()`
-raises — deliberately outside tenacity's retry types, because retrying
-cannot help. But nothing downstream treated that exception specially: it
-travelled up to `run()`'s catch-all, which logged a full traceback and
-slept a flat 5 s, and the next cycle rebuilt the client and failed the
-same way. Adding up one lap's fixed waits (2 s SQLite wait + 1 s cleanup
-wait + the 5 s sleep, plus the network probe and the connect/auth round
-trips) that is a full connection attempt about every 8-10 s, forever —
-hundreds an hour, each with a traceback — for an account nobody may be
-watching. On Termux that is needless battery, network and log-file churn,
-plus a steady stream of connections with a dead auth key toward Telegram.
-
-It was easy to hit because the health check's own dead-session branch
-(`except errors.AuthKeyError`, sleep 300 s) only covers AUTH_KEY_DUPLICATED
-(RPC code 406). The usual permanent failures — SESSION_REVOKED,
-AUTH_KEY_UNREGISTERED, USER_DEACTIVATED[_BAN] — are `UnauthorizedError`
-(401), a different base class, so they fall through to the generic branch,
-escalate to `_recover_connection()`, and end up in this loop.
-
-Fix: `_attempt_connect()` now raises `_AuthorizationLost` (a RuntimeError
-subclass, so anything that caught RuntimeError is unaffected) and `run()`
-answers it with one clear ERROR line and an escalating wait — 10 min,
-20 min, then every 30 min — reset as soon as a reconnect succeeds. It is a
-backoff rather than a permanent stop on purpose: Telethon's
-`is_user_authorized()` returns False for ANY RPC error (a transient
-FloodWait included), so "not authorized" is not always permanent, and an
-account that is re-logged-in externally is picked up on the next check
-without a restart.
+The version-by-version history of this module lives in CHANGELOG.md.
 ════════════════════════════════════════════════════════════════
 """
 from __future__ import annotations
 
 import asyncio
 import os
-import socket
+import ipaddress
 import logging
+import socket
 import sqlite3
+import time
 from enum import Enum, auto
-from typing import TYPE_CHECKING, Awaitable, Callable, Optional
+from typing import TYPE_CHECKING, Awaitable, Callable
 
 from loguru import logger as _loguru_core
 from telethon import errors
@@ -202,7 +59,14 @@ from tenacity import (
 )
 
 from Userbot.core.logging_setup import get_logger
-from Userbot.core.connection_manager import AuthorizationLostError, get_connection_manager
+from Userbot.core.connection_manager import get_connection_manager
+from Userbot.core.exceptions import (
+    AuthorizationLostError,
+    CloseUnknownError,
+    DuplicateKeyError,
+    KeyQuarantinedError,
+)
+from Userbot.core.structured_logging import ConnectionState
 from Userbot.helpers.utils import flood_seconds
 
 if TYPE_CHECKING:
@@ -220,10 +84,12 @@ from Userbot.core.session_rotator import RecoveryResult
 RecoveryHook = Callable[[BaseException], Awaitable[RecoveryResult]]
 
 
-# ── Fast-reconnect environment configuration (v3.1.1) ────────────────────────
+# ── Fast-reconnect environment configuration ──────────────────────────────────
 #
-# Read once at import time, same pattern as the pre-existing module-level
-# constants below.
+# The module-level constants below are the DEFAULTS (evaluated at import, which
+# happens before .env is loaded; a test may monkeypatch them). The accessor
+# functions after them re-read the environment when a value is actually used,
+# so settings that live only in .env take effect.
 
 def _env_float(key: str, default: float) -> float:
     """Read *key* from the environment as a float, or *default* on any error."""
@@ -271,27 +137,34 @@ _CF_HEALTHY_INTERVAL: float = _env_float("FAST_RECONNECT_CF_HEALTHY_INTERVAL", 1
 _CF_MIN_DEGRADED_INTERVAL: float = _env_float("FAST_RECONNECT_CF_MIN_DEGRADED_INTERVAL", 3.0)
 
 
+def _fast_reconnect_enabled() -> bool:
+    return _env_bool("FAST_RECONNECT_ENABLED", _FAST_RECONNECT_ENABLED)
+
+
+def _probe_interval() -> float:
+    return _env_float("FAST_RECONNECT_PROBE_INTERVAL", _PROBE_INTERVAL)
+
+
+def _intervals(is_cf: bool) -> tuple[float, float]:
+    """(healthy_interval, min_degraded_interval) for the connection mode in effect now."""
+    if is_cf:
+        return (_env_float("FAST_RECONNECT_CF_HEALTHY_INTERVAL", _CF_HEALTHY_INTERVAL),
+                _env_float("FAST_RECONNECT_CF_MIN_DEGRADED_INTERVAL", _CF_MIN_DEGRADED_INTERVAL))
+    return (_env_float("FAST_RECONNECT_HEALTHY_INTERVAL", _HEALTHY_INTERVAL),
+            _env_float("FAST_RECONNECT_MIN_DEGRADED_INTERVAL", _MIN_DEGRADED_INTERVAL))
+
+
+def _auth_backoff_bounds() -> tuple[float, float]:
+    return (_env_float("AUTH_FAILURE_BACKOFF_START", _AUTH_FAILURE_BACKOFF_START),
+            _env_float("AUTH_FAILURE_BACKOFF_MAX", _AUTH_FAILURE_BACKOFF_MAX))
+
+
 # ── Connection Lifecycle State Machine (Phase 1: F-01, F-10, F-11) ────────────
 
-class ConnectionLifecycleState(Enum):
-    """
-    Explicit connection lifecycle states for fail-closed reconnect behavior.
-
-    Transitions:
-    IDLE -> CONNECTING -> CONNECTED
-    CONNECTED -> DEGRADED -> CONNECTED (recovery)
-    CONNECTED -> DISCONNECTING -> CLOSED (clean close)
-    DISCONNECTING -> CLOSE_UNKNOWN (timeout/error/cancellation; retain Client ref)
-    Any -> QUARANTINED (AUTH_KEY_DUPLICATED / confirmed invalid auth; never auto-retry)
-    """
-    IDLE = auto()
-    CONNECTING = auto()
-    CONNECTED = auto()
-    DEGRADED = auto()
-    DISCONNECTING = auto()
-    CLOSED = auto()
-    CLOSE_UNKNOWN = auto()
-    QUARANTINED = auto()
+#: The connection lifecycle state machine is the shared ConnectionState enum
+#: (IDLE → CONNECTING → CONNECTED ⇄ DEGRADED; → DISCONNECTING → CLOSED /
+#: CLOSE_UNKNOWN; any → QUARANTINED). This alias keeps the old name importable.
+ConnectionLifecycleState = ConnectionState
 
 
 # ── Authorization loss (v3.1.10) ─────────────────────────────────────────────
@@ -305,16 +178,11 @@ class ConnectionLifecycleState(Enum):
 _AUTH_FAILURE_BACKOFF_START: float = _env_float("AUTH_FAILURE_BACKOFF_START", 600.0)
 _AUTH_FAILURE_BACKOFF_MAX: float = _env_float("AUTH_FAILURE_BACKOFF_MAX", 1800.0)
 
-class _AuthorizationLost(RuntimeError):
-    """
-    A reconnect connected fine, but the session is no longer authorized.
-
-    Raised by `_attempt_connect()` and handled by `run()`'s escalating wait.
-    A RuntimeError subclass so anything that already caught the bare
-    RuntimeError this replaced keeps working; not one of tenacity's retry
-    types, so `_attempt_connect()`'s @retry never retries it. See the
-    module docstring's "v3.1.10" section.
-    """
+#: A reconnect connected fine, but the session is no longer authorized.
+#: One type (core/exceptions.py) shared with the ConnectionManager; a RuntimeError
+#: subclass, not one of tenacity's retry types, so `_attempt_connect()`'s @retry
+#: never retries it and run() answers it with the recovery hook / escalating wait.
+_AuthorizationLost = AuthorizationLostError
 
 
 # ── Error Classification (Phase 3: F-02, F-11) ────────────────────────────────
@@ -383,10 +251,6 @@ def classify_exception(exc: BaseException) -> FailureClass:
         # EOF mid-frame = transport dropped
         return FailureClass.TRANSPORT_LOST
 
-    if isinstance(exc, asyncio.TimeoutError):
-        # RPC timeout — does NOT prove transport death
-        return FailureClass.RPC_REQUEST_FAILED
-
     if isinstance(exc, tl_errors.PersistentTimestampOutdatedError):
         return FailureClass.RPC_REQUEST_FAILED  # Session issue, not transport
 
@@ -404,61 +268,72 @@ class NetworkState(Enum):
     UNKNOWN = auto()       # Couldn't determine
 
 
-#: Known Telegram DC IP used by the pre-3.2.7 probes — kept as the
-#: direct/socks5-mode probe target, and as the fallback whenever a
-#: connection mode is somehow missing. v3.2.7: the actual per-mode probe
-#: target is decided by core/connection_selector.probe_host_port() —
-#: a mode that dials a different endpoint must probe that endpoint,
-#: not this one, or the reconnector misclassifies reachable-as-down.
-_TELEGRAM_PROBE_HOST: str = "149.154.167.50"
-_TELEGRAM_PROBE_PORT: int = 443
+def _dns_check_host(conn: ConnectionSettings | None, probe_host: str | None) -> str | None:
+    """Which hostname the DNS step should resolve (None = skip the DNS step).
+
+    Direct mode keeps the classic "can we resolve a well-known name" test. In
+    socks5/cf modes the question is whether the route THIS client uses is
+    reachable: resolving google.com says nothing about that (it is often
+    blocked/poisoned exactly where these modes are needed) and used to push the
+    reconnector into long NO_INTERNET backoffs while the proxy/Worker worked.
+    There the endpoint's own name is resolved; an IP literal needs no DNS.
+    """
+    if conn is not None and (conn.is_cf() or conn.is_socks5()):
+        if not probe_host:
+            return None
+        try:
+            ipaddress.ip_address(probe_host)
+            return None
+        except ValueError:
+            return probe_host
+    return "google.com"
 
 
 async def detect_network_state(
     conn: ConnectionSettings | None = None,
     dc_id: int = 2,
     timeout: float = 3.0,
+    direct_host: str | None = None,
 ) -> NetworkState:
     """
-    Detect current network state by testing DNS resolution + Telegram endpoint.
+    Detect current network state by testing DNS resolution + the endpoint
+    the current connection mode actually dials.
 
     Strategy:
-    1. DNS lookup for google.com (fast, 1-2s)
+    1. Resolve a hostname (google.com in direct mode; the Worker/proxy host in
+       cf/socks5 mode — see _dns_check_host)
     2. If DNS fails → NO_INTERNET
-    3. If DNS succeeds, try Telegram DC endpoint
-    4. If Telegram fails → TELEGRAM_DOWN
+    3. If DNS succeeds, try the mode's endpoint (TCP connect)
+    4. If that fails → TELEGRAM_DOWN
     5. If both succeed → ONLINE
 
-    v3.2.7: *conn* (the system-wide ConnectionSettings) selects which
-    endpoint step 2 dials via connection_selector.probe_host_port().
-    None → direct mode's Telegram DC IP, the pre-3.2.7 behavior, so every
-    pre-existing call of this module-level function keeps working.
-
-    v3.2.15: Added dc_id parameter for CF mode dynamic probe target.
+    *conn* (the system-wide ConnectionSettings) selects the endpoint via
+    connection_selector.probe_host_port(); None → direct mode's Telegram DC IP
+    (the pre-3.2.7 behavior). *direct_host* optionally names the DC the client
+    is really connected to (``client.session.server_address``).
 
     Returns:
         NetworkState enum value
     """
+    host, port = _probe_target(conn, dc_id, direct_host)
+
     # Step 1: DNS test — use get_running_loop() (Python 3.10+ safe)
-    try:
-        loop = asyncio.get_running_loop()
-        await asyncio.wait_for(
-            loop.getaddrinfo("google.com", 443, family=socket.AF_INET),
-            timeout=timeout,
-        )
-    except (TimeoutError, socket.gaierror, OSError):
-        return NetworkState.NO_INTERNET
-    except Exception:
-        return NetworkState.UNKNOWN
+    dns_host = _dns_check_host(conn, host)
+    if dns_host:
+        try:
+            loop = asyncio.get_running_loop()
+            await asyncio.wait_for(
+                loop.getaddrinfo(dns_host, 443, family=socket.AF_INET),
+                timeout=timeout,
+            )
+        except (TimeoutError, socket.gaierror, OSError):
+            return NetworkState.NO_INTERNET
+        except Exception:
+            return NetworkState.UNKNOWN
 
-    # Step 2: endpoint test (lightweight TCP connect) — target depends
-    # on the connection mode (v3.2.7).
-    # v3.2.15 (Phase 3): Use dynamic DC ID for CF mode
-    host, port = _probe_target(conn, dc_id)
-
-    # Step 2b: probe target selection can itself fail in an unimplemented
-    # mode (cf before Phase 3) — treat that as UNKNOWN, not as an outage,
-    # so the reconnector doesn't spin on a config problem.
+    # Step 2: endpoint test (lightweight TCP connect) — target depends on the
+    # connection mode. A mode whose target cannot be resolved yields host None:
+    # UNKNOWN, not an outage, so the reconnector doesn't spin on a config problem.
     if host is None:
         return NetworkState.UNKNOWN
 
@@ -476,21 +351,23 @@ async def detect_network_state(
         return NetworkState.UNKNOWN
 
 
-def _probe_target(conn: ConnectionSettings | None, dc_id: int = 2) -> tuple[str | None, int]:
+def _probe_target(
+    conn: ConnectionSettings | None, dc_id: int = 2, direct_host: str | None = None
+) -> tuple[str | None, int]:
     """
     Resolve the probe (host, port) for *conn* without ever raising.
 
-    Direct/socks5 → Telegram's DC IP (unchanged). cf → the WebSocket
-    endpoint the client actually dials (Phase 3). A mode that cannot be
-    resolved yet (unimplemented cf, or a selector RuntimeError on a
-    hand-mangled connection.json) yields (None, 0) — callers treat None
-    as "can't classify" rather than as an outage.
-
-    v3.2.15 (Phase 3): Uses dynamic DC ID for CF mode.
+    Direct → the DC the client is connected to (*direct_host*) or DC2's IP;
+    socks5 → the proxy; cf → the WebSocket endpoint the client actually dials.
+    A mode that cannot be resolved (a selector error on a hand-mangled
+    connection.json) yields (None, 0) — callers treat None as "can't
+    classify" rather than as an outage.
     """
     from Userbot.core.connection_selector import probe_host_port
 
     try:
+        if direct_host:
+            return probe_host_port(conn, dc_id, direct_host)
         return probe_host_port(conn, dc_id)
     except Exception:
         return (None, 0)
@@ -500,6 +377,7 @@ async def _cheap_probe_online(
     conn: ConnectionSettings | None = None,
     dc_id: int = 2,
     timeout: float = 3.0,
+    direct_host: str | None = None,
 ) -> bool:
     """
     v3.1.1 — Cheap connectivity probe used only inside interruptible backoff
@@ -524,8 +402,7 @@ async def _cheap_probe_online(
     Returns:
         True if the TCP connect succeeded, False otherwise.
     """
-    # v3.2.15 (Phase 3): Use dynamic DC ID for CF mode
-    host, port = _probe_target(conn, dc_id)
+    host, port = _probe_target(conn, dc_id, direct_host)
     if host is None:
         return False
     try:
@@ -619,6 +496,12 @@ class AccountReconnector:
         # already logged directly ("Network state detected: %s"), which is
         # where a diagnostic reader actually looks. Removed.
         self._consecutive_failures = 0
+        # Set by stop(): wakes every interruptible wait so shutdown is not
+        # delayed by a long backoff/auth-loss sleep.
+        self._stop_event: asyncio.Event = asyncio.Event()
+        # False while the module handlers could not be re-attached to the current
+        # client (see _reattach_handlers); the next healthy check retries.
+        self._handlers_ok: bool = True
 
         # Phase 2 (F-04): Connection manager for lifecycle
         self._connection_manager = get_connection_manager()
@@ -673,9 +556,88 @@ class AccountReconnector:
         # it stays correct regardless of what this string contains.
         self._log = get_logger(f"reconnector.account{self._cfg.index}")
 
+    @property
+    def client(self):
+        """The account's current client (public read access for collaborators such as SessionRotator)."""
+        return self._ac.client
+
     def _notify(self, connected: bool) -> None:
         """Log a connection-state transition for this account."""
         self._log.info("Connection state changed: connected=%s", connected)
+
+    def _direct_host(self) -> str | None:
+        """The DC address the current client is really connected to, or None if unknown."""
+        host = getattr(getattr(self._ac.client, "session", None), "server_address", None)
+        return host if isinstance(host, str) and host else None
+
+    def _probe_kwargs(self) -> dict:
+        """Extra probe arguments — only passed when known, so the plain call shape is unchanged otherwise."""
+        host = self._direct_host()
+        return {"direct_host": host} if host else {}
+
+    async def _sleep(self, seconds: float) -> None:
+        """asyncio.sleep() that ends early when stop() is called.
+
+        Exceptions from the sleep itself (including cancellation) propagate unchanged.
+        """
+        sleep_task = asyncio.ensure_future(asyncio.sleep(seconds))
+        stop_task = asyncio.ensure_future(self._stop_event.wait())
+        try:
+            done, _pending = await asyncio.wait({sleep_task, stop_task}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for t in (sleep_task, stop_task):
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(sleep_task, stop_task, return_exceptions=True)
+        if sleep_task in done:
+            sleep_task.result()  # re-raise anything the sleep itself raised
+
+    async def _try_recovery_hook(self, original_exc: BaseException, why: str):
+        """Invoke the recovery hook (SessionRotator) once and report its verdict.
+
+        Returns the RecoveryResult, or None when there is no hook or it raised.
+        (This block used to be copied into run(), _handle_online() and
+        _attempt_connect().)
+        """
+        if self._recovery_hook is None:
+            return None
+        self._log.info("%s — invoking recovery hook for failover", why)
+        try:
+            result = await self._recovery_hook(original_exc)
+        except Exception as hook_exc:
+            self._log.exception("Recovery hook raised: %s", hook_exc)
+            return None
+        if result == RecoveryResult.RECOVERED:
+            self._log.info("Recovery hook succeeded — session rotated via failover")
+        elif result == RecoveryResult.UNRECOVERABLE:
+            self._log.error("Recovery hook reports unrecoverable — session dead")
+        else:  # DEFER
+            self._log.debug("Recovery hook deferred — letting backoff handle it")
+        return result
+
+    async def _reattach_handlers(self, client) -> bool:
+        """Re-register all module handlers on *client*, retrying a few times.
+
+        If this fails for good the client is connected but "deaf" (answers no
+        commands); that must be loud and must be retried — the next healthy
+        check calls this again while ``_handlers_ok`` is False.
+        """
+        attempts = 3
+        for attempt in range(1, attempts + 1):
+            try:
+                self._loader.reattach(client)
+                self._handlers_ok = True
+                return True
+            except Exception as exc:
+                self._log.error("Re-attaching module handlers failed (attempt %d/%d): %s", attempt, attempts, exc)
+                if attempt < attempts:
+                    await asyncio.sleep(1.0 * attempt)
+        self._handlers_ok = False
+        self._log.critical(
+            "Could not re-attach module handlers — the account is connected but will NOT answer "
+            "commands until this succeeds (retrying on every health check)."
+        )
+        return False
 
     async def run(self) -> None:
         """
@@ -694,7 +656,8 @@ class AccountReconnector:
         name string.
         """
         self._running = True
-        # Signal reconnector running to HealthMonitor
+        self._stop_event.clear()
+        # Signal reconnector running to HealthMonitor (update() never raises)
         if self._health_monitor:
             await self._health_monitor.set_reconnector_state(0, True)
 
@@ -702,10 +665,9 @@ class AccountReconnector:
             self._log.info("Reconnector started.")
             self._log.debug("Reconnector.run() started for account %d", self._cfg.index)
 
-            # v3.1.1: if a client already exists (composition_root connects
-            # the initial client before starting the reconnector), start
-            # watching it for an instant disconnect signal right away
-            # rather than only after the first rebuild.
+            # If a client already exists (composition_root connects the initial
+            # client before starting the reconnector), start watching it for an
+            # instant disconnect signal right away.
             if self._ac.client is not None:
                 self._log.debug("Starting disconnect watcher for account %d", self._cfg.index)
                 self._start_disconnect_watcher(self._ac.client)
@@ -725,49 +687,30 @@ class AccountReconnector:
                     self._log.info("Reconnector cancelled.")
                     break
                 except _AuthorizationLost as exc:
-                    # v3.1.10: a dead session is not a transient error — see
-                    # the module docstring. One clear line (no traceback: the
-                    # cause is known) and a long, escalating wait, instead of
-                    # falling into the catch-all's flat 5 s retry below.
-                    #
-                    # v3.2.15 (Phase 0): auth-loss log spam fix —
-                    # * First occurrence logs at ERROR (actionable signal).
-                    # * Subsequent re-checks log at DEBUG (noise reduction).
-                    # * We do NOT attempt to rebuild/reconnect here — the session
-                    #   is known dead, and dialing would only generate
-                    #   AuthKeyDuplicatedError / 406 on top. We just wait.
-                    #
-                    # v3.2.15 (Phase 2): If recovery hook available, try failover via hook
-                    # for ALL auth loss kinds (not just AuthKeyDuplicatedError).
-                    # The hook will classify and handle appropriately (e.g., BANNED → UNRECOVERABLE).
-                    if self._recovery_hook is not None:
-                        self._log.info("Authorization lost (kind=%s) — invoking recovery hook for failover",
-                                       type(exc.__cause__).__name__ if exc.__cause__ else "UNKNOWN")
-                        try:
-                            result = await self._recovery_hook(exc.__cause__ if exc.__cause__ else exc)
-                            if result == RecoveryResult.RECOVERED:
-                                self._log.info("Recovery hook succeeded — session rotated via failover")
-                                # The recovery hook already updated the AccountClient's session string
-                                # Reset auth failure counters and continue
-                                self._auth_failures = 0
-                                self._auth_loss_logged = False
-                                self._lifecycle_state = ConnectionLifecycleState.IDLE
-                                if self._health_monitor:
-                                    await self._health_monitor.update()
-                                continue
-                            elif result == RecoveryResult.UNRECOVERABLE:
-                                self._log.error("Recovery hook reports unrecoverable — session dead")
-                                # Fall through to normal auth loss handling
-                            else:  # DEFER
-                                self._log.debug("Recovery hook deferred — letting backoff handle it")
-                        except Exception as hook_exc:
-                            self._log.exception("Recovery hook raised: %s", hook_exc)
+                    # A dead session is not a transient error: ask the recovery hook
+                    # (failover to the standby) for ALL auth-loss kinds — the hook
+                    # classifies (e.g. BANNED → UNRECOVERABLE). Otherwise wait with an
+                    # escalating backoff instead of falling into the catch-all's flat
+                    # 5 s retry; we do NOT dial again meanwhile (the session is known
+                    # dead and dialing only adds AuthKeyDuplicatedError on top).
+                    # First occurrence logs at ERROR, re-checks at DEBUG (no log spam).
+                    original = exc.__cause__ if exc.__cause__ else exc
+                    result = await self._try_recovery_hook(
+                        original, f"Authorization lost (kind={type(exc.__cause__).__name__ if exc.__cause__ else 'UNKNOWN'})"
+                    )
+                    if result == RecoveryResult.RECOVERED:
+                        # The hook already updated the AccountClient's session string:
+                        # reset auth failure counters and run the next cycle.
+                        self._auth_failures = 0
+                        self._auth_loss_logged = False
+                        self._lifecycle_state = ConnectionLifecycleState.IDLE
+                        if self._health_monitor:
+                            await self._health_monitor.update()
+                        continue
 
                     self._auth_failures += 1
-                    delay = min(
-                        _AUTH_FAILURE_BACKOFF_START * 2 ** (self._auth_failures - 1),
-                        _AUTH_FAILURE_BACKOFF_MAX,
-                    )
+                    backoff_start, backoff_max = _auth_backoff_bounds()
+                    delay = min(backoff_start * 2 ** (self._auth_failures - 1), backoff_max)
                     if not self._auth_loss_logged:
                         self._log.error(
                             "%s Re-checking in %d min (attempt %d) — or restart "
@@ -782,13 +725,13 @@ class AccountReconnector:
                             int(delay // 60), self._auth_failures,
                         )
                     try:
-                        await asyncio.sleep(delay)
+                        await self._sleep(delay)
                     except asyncio.CancelledError:
                         self._log.info("Reconnector cancelled.")
                         break
                 except Exception as exc:
                     self._log.exception("Reconnector cycle error: %s", exc)
-                    await asyncio.sleep(5)
+                    await self._sleep(5)
 
             self._cancel_disconnect_watcher()
             self._log.info("Reconnector stopped.")
@@ -799,6 +742,7 @@ class AccountReconnector:
     async def stop(self) -> None:
         """Signal the reconnect loop to stop and clean up resources."""
         self._running = False
+        self._stop_event.set()  # wake any backoff/auth-loss wait immediately
 
         # Cancel disconnect watcher
         self._cancel_disconnect_watcher()
@@ -863,7 +807,7 @@ class AccountReconnector:
         cleanly; either way, a resolution means "this client is no longer
         connected", which is all `_disconnect_event` needs to communicate.
         """
-        if not _FAST_RECONNECT_ENABLED:
+        if not _fast_reconnect_enabled():
             return
         try:
             await client.disconnected
@@ -886,30 +830,25 @@ class AccountReconnector:
         Falls back to a plain `asyncio.sleep(interval)` when
         `FAST_RECONNECT_ENABLED` is false.
         """
-        # v3.2.9: Select interval based on connection mode
-        if self._conn is not None and self._conn.is_cf():
-            healthy_interval = _CF_HEALTHY_INTERVAL
-            min_degraded = _CF_MIN_DEGRADED_INTERVAL
-        else:
-            healthy_interval = _HEALTHY_INTERVAL
-            min_degraded = _MIN_DEGRADED_INTERVAL
+        healthy_interval, _min_degraded = _intervals(self._conn is not None and self._conn.is_cf())
 
-        if not _FAST_RECONNECT_ENABLED:
+        if not _fast_reconnect_enabled():
             await asyncio.sleep(healthy_interval)
             return
 
         sleep_task = asyncio.ensure_future(asyncio.sleep(healthy_interval))
         event_task = asyncio.ensure_future(self._disconnect_event.wait())
+        stop_task = asyncio.ensure_future(self._stop_event.wait())
         try:
             done, _pending = await asyncio.wait(
-                {sleep_task, event_task}, return_when=asyncio.FIRST_COMPLETED
+                {sleep_task, event_task, stop_task}, return_when=asyncio.FIRST_COMPLETED
             )
         finally:
-            for t in (sleep_task, event_task):
+            for t in (sleep_task, event_task, stop_task):
                 if not t.done():
                     t.cancel()
             # Swallow cancellation of whichever task didn't win the race.
-            await asyncio.gather(sleep_task, event_task, return_exceptions=True)
+            await asyncio.gather(sleep_task, event_task, stop_task, return_exceptions=True)
 
         if event_task in done:
             self._log.info(
@@ -936,18 +875,19 @@ class AccountReconnector:
                 caller (_handle_no_internet / _handle_telegram_down / the
                 RetryError fallback in _handle_online) — unchanged formulas.
         """
-        if not _FAST_RECONNECT_ENABLED or backoff_seconds <= _PROBE_INTERVAL:
+        probe_interval = _probe_interval()
+        if not _fast_reconnect_enabled() or backoff_seconds <= probe_interval:
             await asyncio.sleep(backoff_seconds)
             return
 
         elapsed = 0.0
         while elapsed < backoff_seconds:
-            step = min(_PROBE_INTERVAL, backoff_seconds - elapsed)
+            step = min(probe_interval, backoff_seconds - elapsed)
             await asyncio.sleep(step)
             elapsed += step
-            if elapsed >= backoff_seconds:
+            if elapsed >= backoff_seconds or self._stop_event.is_set():
                 return
-            if await _cheap_probe_online(self._conn, self._dc_id):
+            if await _cheap_probe_online(self._conn, self._dc_id, **self._probe_kwargs()):
                 self._log.info(
                     "Connectivity probe succeeded during backoff — waking "
                     "early (%.1fs of %.1fs skipped).",
@@ -986,6 +926,10 @@ class AccountReconnector:
         try:
             await asyncio.wait_for(client(GetStateRequest()), timeout=10.0)
 
+            # Handlers that could not be re-attached after the last reconnect are retried here
+            if not self._handlers_ok:
+                await self._reattach_handlers(client)
+
             # Connection is healthy — reset failure counters, use long interval
             self._consecutive_failures = 0
             self._rpc_failures = 0
@@ -997,7 +941,7 @@ class AccountReconnector:
             # Phase 3 (F-02): Classify the failure
             failure_class = classify_exception(exc)
             self._last_failure_class = failure_class
-            self._last_failure_time = asyncio.get_event_loop().time()
+            self._last_failure_time = time.monotonic()
 
             self._log.warning(
                 "Verification failed: class=%s, exc=%s",
@@ -1010,7 +954,7 @@ class AccountReconnector:
                 if isinstance(exc, errors.FloodError):
                     wait = flood_seconds(exc)
                     self._log.warning("FloodWait %ss — waiting (no rebuild).", wait)
-                    await asyncio.sleep(wait + 5)
+                    await self._sleep(wait + 5)
                 return
 
             if failure_class == FailureClass.AUTH_KEY_DUPLICATED:
@@ -1068,8 +1012,7 @@ class AccountReconnector:
         # Step 3: Decide recovery action based on classified failures
         # Only trigger recovery for confirmed transport loss or mixed signals
         should_recover = (
-            self._transport_failures >= 1 or  # Confirmed transport loss
-            (self._rpc_failures >= 2 and self._transport_failures >= 1) or  # Mixed signals
+            self._transport_failures >= 1 or  # Confirmed transport loss (also covers mixed RPC+transport signals)
             self._consecutive_failures >= 3  # Fallback: too many failures
         )
 
@@ -1081,19 +1024,14 @@ class AccountReconnector:
             await self._recover_connection()
         else:
             # Minor issue — adaptive shorter interval
-            if self._conn is not None and self._conn.is_cf():
-                min_degraded = _CF_MIN_DEGRADED_INTERVAL
-                healthy_interval = _CF_HEALTHY_INTERVAL
-            else:
-                min_degraded = _MIN_DEGRADED_INTERVAL
-                healthy_interval = _HEALTHY_INTERVAL
+            healthy_interval, min_degraded = _intervals(self._conn is not None and self._conn.is_cf())
 
             interval = max(
                 min_degraded,
                 healthy_interval / (self._consecutive_failures + 1),
             )
             self._log.debug("Minor issue — re-checking in %.1fs.", interval)
-            await asyncio.sleep(interval)
+            await self._sleep(interval)
 
     async def _recover_connection(self) -> None:
         """
@@ -1130,7 +1068,7 @@ class AccountReconnector:
             self._log.info("Starting connection recovery...")
 
             # Detect network state (v3.2.7: probes honor the connection mode)
-            state = await detect_network_state(self._conn, self._dc_id)
+            state = await detect_network_state(self._conn, self._dc_id, **self._probe_kwargs())
 
             self._log.info("Network state detected: %s", state.name)
 
@@ -1194,48 +1132,29 @@ class AccountReconnector:
             # Wait before next cycle
             # v3.1.1: interruptible — see _handle_no_internet() above.
             await self._interruptible_backoff(min(30 * self._consecutive_failures, 300))
+        except _AuthorizationLost:
+            # run() invokes the recovery hook and applies the escalating wait.
+            raise
+        except CloseUnknownError as exc:
+            self._log.warning("Reconnect blocked: %s", exc)
+            # A lifecycle block, not a network failure: no failure-counter increment.
+            await self._interruptible_backoff(60.0)
+        except KeyQuarantinedError as exc:
+            self._log.error("Authorization key quarantined: %s", exc)
+            # Handled by run()'s _AuthorizationLost path (recovery hook / escalating wait)
+            raise _AuthorizationLost(str(exc)) from exc
         except RuntimeError as exc:
-            if isinstance(exc, _AuthorizationLost):
-                raise  # run() invokes the recovery hook and applies the escalating wait
-            # Phase 1 (F-01, F-11): Handle CLOSE_UNKNOWN / QUARANTINED from lifecycle
+            # Plain RuntimeErrors from other sources (older code paths, test doubles):
+            # route by message as before.
             error_msg = str(exc)
             if "CLOSE_UNKNOWN" in error_msg:
                 self._log.warning("Reconnect blocked: %s", exc)
-                # Don't increment failure counters — this is a lifecycle block, not a network failure
-                # Wait before next cycle with interruptible backoff
                 await self._interruptible_backoff(60.0)
             elif "QUARANTINED" in error_msg:
                 self._log.error("Authorization key quarantined: %s", exc)
-                # This will be handled by run()'s _AuthorizationLost path
                 raise _AuthorizationLost(error_msg) from exc
             else:
                 raise
-        except _AuthorizationLost as exc:
-            # Authorization loss during retry — try recovery hook if available
-            # Pass the original cause (AuthKeyError) to the hook for proper classification
-            original_exc = exc.__cause__ if exc.__cause__ else exc
-            if self._recovery_hook is not None:
-                self._log.info("Authorization lost during retry (kind=%s) — invoking recovery hook",
-                               type(original_exc).__name__)
-                try:
-                    result = await self._recovery_hook(original_exc)
-                    if result == RecoveryResult.RECOVERED:
-                        self._log.info("Recovery hook succeeded — session rotated, rebuilding client with new session")
-                        # Force rebuild with new session string from recovery hook
-                        # The recovery hook already updated the AccountClient's session string
-                        await self._rebuild_client_with_retry()
-                        if self._health_monitor:
-                            await self._health_monitor.update()
-                        return
-                    elif result == RecoveryResult.UNRECOVERABLE:
-                        self._log.error("Recovery hook reports unrecoverable — session dead")
-                        # Fall through to normal auth loss handling (escalating wait)
-                    else:  # DEFER
-                        self._log.debug("Recovery hook deferred — letting backoff handle it")
-                except Exception as hook_exc:
-                    self._log.exception("Recovery hook raised: %s", hook_exc)
-            # If no hook or hook didn't recover, re-raise for run() to handle
-            raise
 
     async def _rebuild_client_with_retry(self) -> None:
         """
@@ -1305,7 +1224,7 @@ class AccountReconnector:
                 except Exception as exc:
                     self._log.warning("Failed to update DC ID: %s", exc)
 
-            self._loader.reattach(new_client)
+            await self._reattach_handlers(new_client)
             self._start_disconnect_watcher(new_client)
 
             async with self._lifecycle_lock:
@@ -1327,9 +1246,17 @@ class AccountReconnector:
             # Typed signal: routes to the recovery hook in run() instead of the flat 5 s retry
             self._notify(connected=False)
             raise _AuthorizationLost(f"[Account{self._cfg.index}] {exc}") from exc
+        except CloseUnknownError as exc:
+            self._log.warning("Reconnect blocked by ConnectionManager: %s", exc)
+            await self._interruptible_backoff(60.0)
+        except KeyQuarantinedError as exc:
+            self._log.error("Authorization key quarantined by ConnectionManager: %s", exc)
+            raise _AuthorizationLost(str(exc)) from exc
+        except DuplicateKeyError as exc:
+            self._log.error("Duplicate connection blocked: %s", exc)
+            raise _AuthorizationLost(f"Duplicate connection blocked: {exc}") from exc
         except RuntimeError as exc:
-            if isinstance(exc, _AuthorizationLost):
-                raise
+            # Plain RuntimeErrors (older code paths, test doubles): route by message as before.
             error_msg = str(exc)
             if "CLOSE_UNKNOWN" in error_msg:
                 self._log.warning("Reconnect blocked by ConnectionManager: %s", exc)
@@ -1364,7 +1291,7 @@ class AccountReconnector:
                     raise
                 wait = min(flood_seconds(exc) + 1, 300)
                 self._log.warning("FloodWait %ss during reconnect (attempt %d/%d)", wait, attempt, max_attempts)
-                await asyncio.sleep(wait)
+                await self._sleep(wait)
             except (ConnectionError, OSError, asyncio.TimeoutError, sqlite3.OperationalError,
                     asyncio.IncompleteReadError) as exc:
                 if attempt >= max_attempts:
@@ -1424,7 +1351,7 @@ class AccountReconnector:
                     "Disconnect status UNKNOWN — retaining Client reference, "
                     "blocking same-key reconnect (state=CLOSE_UNKNOWN)"
                 )
-                raise RuntimeError(
+                raise CloseUnknownError(
                     f"[Account{self._cfg.index}] Disconnect unconfirmed (CLOSE_UNKNOWN). "
                     "Old Client retained. Reconnect blocked until closure confirmed."
                 )
@@ -1509,12 +1436,12 @@ class AccountReconnector:
         # Phase 1 (F-11): Verify we're not in a blocked state
         async with self._lifecycle_lock:
             if self._lifecycle_state == ConnectionLifecycleState.CLOSE_UNKNOWN:
-                raise RuntimeError(
+                raise CloseUnknownError(
                     f"[Account{self._cfg.index}] Cannot connect: previous attempt CLOSE_UNKNOWN. "
                     "Manual intervention required."
                 )
             if self._lifecycle_state == ConnectionLifecycleState.QUARANTINED:
-                raise RuntimeError(
+                raise KeyQuarantinedError(
                     f"[Account{self._cfg.index}] Cannot connect: authorization key quarantined. "
                     "New login required."
                 )
@@ -1553,7 +1480,7 @@ class AccountReconnector:
                     self._log.warning("[Account%d] Failed to update DC ID: %s", self._cfg.index, exc)
 
             # Re-register all module handlers on the new client
-            self._loader.reattach(new_client)
+            await self._reattach_handlers(new_client)
 
             # v3.1.1: (re)start the instant-disconnect watcher on the new
             # client — it must always track whichever client is current.
@@ -1587,26 +1514,14 @@ class AccountReconnector:
             except Exception:
                 pass
 
-            # For ALL AuthKeyError types, try recovery hook if available
-            # The hook will classify and handle appropriately (e.g., BANNED → UNRECOVERABLE)
-            if self._recovery_hook is not None:
-                self._log.info("AuthKeyError detected (%s) — invoking recovery hook for failover",
-                               type(exc).__name__)
-                try:
-                    result = await self._recovery_hook(exc)
-                    if result == RecoveryResult.RECOVERED:
-                        self._log.info("Recovery hook succeeded — session rotated via failover")
-                        # The recovery hook already updated the AccountClient's session string
-                        # Force rebuild with new session string from recovery hook
-                        await self._rebuild_client_with_retry()
-                        return
-                    elif result == RecoveryResult.UNRECOVERABLE:
-                        self._log.error("Recovery hook reports unrecoverable — session dead")
-                        # Fall through to normal auth loss handling
-                    else:  # DEFER
-                        self._log.debug("Recovery hook deferred — letting backoff handle it")
-                except Exception as hook_exc:
-                    self._log.exception("Recovery hook raised: %s", hook_exc)
+            # For ALL AuthKeyError types, try the recovery hook if available.
+            # The hook classifies and handles appropriately (e.g., BANNED → UNRECOVERABLE).
+            result = await self._try_recovery_hook(exc, f"AuthKeyError detected ({type(exc).__name__})")
+            if result == RecoveryResult.RECOVERED:
+                # The hook already updated the AccountClient's session string:
+                # force a rebuild with the new session.
+                await self._rebuild_client_with_retry()
+                return
 
             # For all AuthKeyError (if hook failed/unavailable)
             # convert to _AuthorizationLost so run() applies escalating backoff

@@ -31,11 +31,13 @@ Public API:
         .cfg            → AccountConfig
         .conn           → ConnectionSettings
 
-NOTE: the original core/client.py re-implemented its own VERSION file
-reader (`_read_version()`) with a fallback ("1.9.1") that had already
-drifted from userbot/__init__.py's fallback ("2.0.0") by the time of
-this refactor. That duplicate has been removed — SYSTEM_VERSION/
-APP_VERSION now import the single canonical `userbot.__version__`.
+Tuning environment variables (TELEGRAM_FLOOD_SLEEP_THRESHOLD,
+TELEGRAM_REQUEST_RETRIES, TELEGRAM_RETRY_DELAY, TELEGRAM_REQUEST_TIMEOUT,
+TELEGRAM_DEVICE_MODEL) are read when a client is BUILT, not only at import:
+this module is imported before the .env file has been loaded, so values
+that exist only in .env used to be ignored. The module-level constants
+below remain the defaults (and are what a test can monkeypatch).
+SYSTEM_VERSION/APP_VERSION import the single canonical `Userbot.__version__`.
 ════════════════════════════════════════════════════════════════
 """
 from __future__ import annotations
@@ -79,6 +81,22 @@ def _env_str(key: str, default: str) -> str:
 log = get_logger(__name__)
 
 
+def _is_valid_string_session(value) -> bool:
+    """True if *value* parses as a Telethon StringSession.
+
+    Telethon's decoder raises assorted types for a damaged string
+    (ValueError, binascii.Error, struct.error …), so any exception means
+    "not a usable string session".
+    """
+    if not value or not isinstance(value, str):
+        return False
+    try:
+        StringSession(value)
+        return True
+    except Exception:
+        return False
+
+
 # ── Client tuning constants ──────────────────────────────────────────────────
 
 #: Telethon sleeps and retries automatically when Telegram answers FLOOD_WAIT
@@ -109,6 +127,17 @@ APP_VERSION: str = _BOT_VERSION
 
 #: Fetch missed updates on reconnect.
 CATCH_UP: bool = True
+
+
+def _tuning() -> dict:
+    """Effective tuning values: environment (read NOW) over the module defaults above."""
+    return {
+        "flood_sleep_threshold": _env_float("TELEGRAM_FLOOD_SLEEP_THRESHOLD", FLOOD_SLEEP_THRESHOLD),
+        "request_retries":       _env_int("TELEGRAM_REQUEST_RETRIES", REQUEST_RETRIES),
+        "retry_delay":           _env_float("TELEGRAM_RETRY_DELAY", RETRY_DELAY),
+        "timeout":               _env_float("TELEGRAM_REQUEST_TIMEOUT", REQUEST_TIMEOUT),
+        "device_model":          _env_str("TELEGRAM_DEVICE_MODEL", DEVICE_MODEL),
+    }
 
 
 # ── Connection info builder ──────────────────────────────────────────────────
@@ -142,17 +171,21 @@ def _build_connection_kwargs(
     # sessions.json is the single source of truth for sessions (v3.2.15+)
     # If session_string is set in AccountConfig, it's a valid StringSession (no heuristics needed)
     session_source = session_override or cfg.session_string or ""
-    is_string_session = bool(session_source)
-    if is_string_session:
+    if session_source:
         try:
             session = StringSession(session_source)
-        except (ValueError, TypeError) as exc:
-            # Invalid string session (corrupted sessions.json) - fall back to file session
-            log.warning("Invalid string session, falling back to file session: %s", exc)
-            is_string_session = False
+        except Exception as exc:
+            # Invalid string session (corrupted sessions.json): fall back to the
+            # file session — which, if it does not exist, is an EMPTY session
+            # that will need a new login. Say so loudly.
+            log.error(
+                "[Account%d] Invalid string session (%s) — falling back to file session %s; "
+                "a new login may be required", cfg.index, type(exc).__name__, cfg.session_path,
+            )
             session = cfg.session_path
     else:
         session = cfg.session_path
+    tuning = _tuning()
     kwargs = {
         "session":               session,
         "api_id":                cfg.api_id,
@@ -162,11 +195,11 @@ def _build_connection_kwargs(
         # corrupted packet on an unreliable link is detected rather than
         # silently mis-parsed. account_management/cli.py's short-lived
         # login/verify clients use Abridged — see the comment there.
-        "flood_sleep_threshold": FLOOD_SLEEP_THRESHOLD,
-        "request_retries":       REQUEST_RETRIES,
-        "retry_delay":           RETRY_DELAY,
-        "timeout":               REQUEST_TIMEOUT,
-        "device_model":          DEVICE_MODEL,
+        "flood_sleep_threshold": tuning["flood_sleep_threshold"],
+        "request_retries":       tuning["request_retries"],
+        "retry_delay":           tuning["retry_delay"],
+        "timeout":               tuning["timeout"],
+        "device_model":          tuning["device_model"],
         "system_version":        SYSTEM_VERSION,
         "app_version":           APP_VERSION,
         "catch_up":              CATCH_UP,
@@ -221,6 +254,9 @@ class AccountClient:
         # Session identity used by build(); allows build_async() to connect the
         # exact same object so handlers registered before connect remain attached.
         self._built_session_string: str | None = None
+        # Pending session override set by SessionRotator after a failover; stays
+        # pending until a build succeeds (see _commit_session).
+        self._override_session_string: str | None = None
         # Connection manager for lifecycle (Phase 2)
         self._connection_manager = get_connection_manager()
 
@@ -234,11 +270,7 @@ class AccountClient:
         """True if *session_str* is a valid StringSession (not a file path)."""
         if not session_str or session_str == self.cfg.session_path:
             return False
-        try:
-            StringSession(session_str)
-            return True
-        except (ValueError, TypeError):
-            return False
+        return _is_valid_string_session(session_str)
 
     async def _connect_file_session(self) -> TelegramClient:
         """Connect a legacy file-session client (no auth-key fingerprint available)."""
@@ -395,8 +427,6 @@ class AccountClient:
 
     # ── Session rotation support (v3.2.15+) ──────────────────────────────────
 
-    _override_session_string: str | None = None
-
     def use_session_string(self, session_string: str) -> None:
         """
         Override the session string for the next build/rebuild.
@@ -446,12 +476,11 @@ class AccountClient:
             return self._current_session_string
         session_string = self.cfg.session_string
         if session_string:
-            try:
-                StringSession(session_string)
+            if _is_valid_string_session(session_string):
                 return session_string
-            except (ValueError, TypeError):
-                log.warning("[Account%d] Invalid session_string in config, falling back to file session", self.cfg.index)
-                return self.cfg.session_path
+            log.error("[Account%d] Invalid session_string in config, falling back to file session — "
+                      "a new login may be required", self.cfg.index)
+            return self.cfg.session_path
         return self.cfg.session_path
 
     async def get_user_dc_id(self) -> int:
@@ -484,12 +513,6 @@ class AccountClient:
 
         log.warning("[Account%d] Could not detect DC ID, using fallback DC 2", self.cfg.index)
         return 2
-
-
-# v3.2.2 (B-22): `build_temp_client()` was removed. It had ZERO call sites
-# anywhere in the project — its docstring's "e.g. admin ID resolution at
-# startup" described a feature that no longer exists (the admin system was
-# removed long before the DI refactor).
 
 
 # ── Public API ───────────────────────────────────────────────────────────────

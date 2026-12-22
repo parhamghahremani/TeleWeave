@@ -6,46 +6,44 @@ SessionRotator — failover + automated standby creation.
 This is the ADR-3 recovery hook injected into AccountReconnector.
 Rotation is MANDATORY for all accounts (v3.2.15+) — always constructed.
 
-Phases:
-  Phase 1 (current): recover() with manual standby, ensure_standby() called at start
-  Phase 2+: _create_standby() automated with breaker/vault
+  recover()         — failover to the standby session on auth loss
+                      (emergency re-login when no usable standby exists)
+  ensure_standby()  — called at account start: verify/create the standby
+  _create_standby() — automated standby creation, gated by CreationBreaker
+
+Locking: every SessionStore call is serialized by the store's own per-account
+lock; this class no longer passes the process-wide coordination lock (it made
+unrelated accounts wait for each other's disk writes).
 """
 
 from __future__ import annotations
 
 import asyncio
-import logging
 import os
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 from typing import TYPE_CHECKING, Optional
 
-from telethon import TelegramClient
 from telethon.sessions import StringSession
-from telethon.tl.functions.auth import (
-    AcceptLoginTokenRequest,
-    SendCodeRequest,
-    SignInRequest,
-    SignUpRequest,
-)
-from telethon.tl.functions.messages import GetDialogsRequest, GetHistoryRequest
-from telethon.tl.types import CodeSettings, PeerUser, InputPeerUser
+from telethon.tl.functions.auth import SendCodeRequest, SignInRequest
+from telethon.tl.types import CodeSettings
 
-from Userbot.core.logging_setup import get_logger
+from Userbot.core.logging_setup import get_logger, mask_phone
 from Userbot.core.session_store import SessionStore, SessionsDoc, SessionSlot
 from Userbot.core.health_monitor import HealthMonitor
 from Userbot.core.connection_manager import get_connection_manager, fingerprint_from_string_session
+from Userbot.core.exceptions import CreationBlockedError
 
 if TYPE_CHECKING:
-    from Userbot.config.models import AccountConfig, RotationSettings
+    from Userbot.config.models import AccountConfig
     from Userbot.core.telegram_client import AccountClient
     from Userbot.core.reconnector import AccountReconnector
 
 from Userbot.core.creation_breaker import CreationBreaker
-from Userbot.core.session_store import _coordination_lock
+
 
 # ── Environment helpers ────────────────────────────────────────────────────────
 def _env_float(key: str, default: float) -> float:
@@ -68,8 +66,13 @@ def _env_int(key: str, default: int) -> int:
 
 log = get_logger(__name__)
 
-#: Minimum seconds between emergency (breaker-bypass) session creations per account.
+#: Default minimum seconds between emergency (breaker-bypass) session creations per account.
 _EMERGENCY_COOLDOWN_S: float = _env_float("SESSION_EMERGENCY_COOLDOWN", 900.0)
+
+
+def _emergency_cooldown() -> float:
+    """Cooldown in effect NOW (environment read at call time, module default otherwise)."""
+    return _env_float("SESSION_EMERGENCY_COOLDOWN", _EMERGENCY_COOLDOWN_S)
 
 
 def _is_fresh(msg, not_before: float | None) -> bool:
@@ -83,6 +86,18 @@ def _is_fresh(msg, not_before: float | None) -> bool:
         return date.timestamp() >= not_before
     except Exception:
         return False
+
+
+#: A login code is five digits; prefer the number next to the word "code"
+#: (so another 5-digit number in a service message is not mistaken for it).
+_CODE_WITH_CONTEXT = re.compile(r"(?i)(?:login code|code|کد)[^\d]{0,30}(\d{5})\b")
+_CODE_ANY = re.compile(r"\b(\d{5})\b")
+
+
+def _extract_code(text: str) -> str | None:
+    """Pull the 5-digit login code out of a service message (None if absent)."""
+    m = _CODE_WITH_CONTEXT.search(text) or _CODE_ANY.search(text)
+    return m.group(1) if m else None
 
 
 class AuthLossKind(Enum):
@@ -108,13 +123,14 @@ class SessionRotatorConfig:
     Rotation is MANDATORY for all accounts (enabled by default, non-configurable).
     The 'enabled' field was removed in v3.2.15 — rotation is always on.
 
-    All values can be overridden via environment variables:
+    Defaults are read from the environment when the config is CREATED (not at
+    import time, which precedes loading .env):
     - SESSION_MAX_CREATIONS_24H: Circuit breaker limit for automated standby creation (default: 2)
     - SESSION_CODE_TIMEOUT: Timeout for automated login code extraction (seconds, default: 90)
     """
-    max_creations_per_24h: int = _env_int("SESSION_MAX_CREATIONS_24H", 2)
-    probe_interval_s: int = _env_int("SESSION_PROBE_INTERVAL", 0)  # Deprecated - standby is COLD
-    code_timeout_s: float = _env_float("SESSION_CODE_TIMEOUT", 90.0)
+    max_creations_per_24h: int = field(default_factory=lambda: _env_int("SESSION_MAX_CREATIONS_24H", 2))
+    probe_interval_s: int = field(default_factory=lambda: _env_int("SESSION_PROBE_INTERVAL", 0))  # Deprecated - standby is COLD
+    code_timeout_s: float = field(default_factory=lambda: _env_float("SESSION_CODE_TIMEOUT", 90.0))
 
 
 class SessionRotator:
@@ -157,15 +173,31 @@ class SessionRotator:
 
     def _get_active_client(self):
         """Get the best available active client for code retrieval.
-        Priority: 1. Active session's client (_ac.client) 2. Reconnector's client (_reconnector._ac.client)
+
+        Priority: 1. the account client (``_ac.client``)
+                  2. the reconnector's client (may be newer right after a failover)
         """
-        # Try active session's client first
-        if self._ac.client and self._ac.client.is_connected():
-            return self._ac.client
-        # Fallback to reconnector's client (may have newer session after failover)
-        if self._reconnector and self._reconnector._ac.client and self._reconnector._ac.client.is_connected():
-            return self._reconnector._ac.client
+        client = self._ac.client
+        if client and client.is_connected():
+            return client
+        if self._reconnector is not None:
+            rc = getattr(self._reconnector, "client", None)
+            if rc is None:  # older reconnector without the public property
+                rc = getattr(getattr(self._reconnector, "_ac", None), "client", None)
+            if rc and rc.is_connected():
+                return rc
         return None
+
+    async def stop(self) -> None:
+        """Cancel and await the background standby-creation task (call on shutdown)."""
+        task = self._standby_creation_task
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
+        self._standby_creation_task = None
 
     # ── Hook API (called by AccountReconnector) ──────────────────────────────
 
@@ -182,8 +214,7 @@ class SessionRotator:
         5. Otherwise emergency creation (breaker bypass, cooldown-limited).
 
         Lock discipline: process -> storage -> network. Network work happens
-        before the storage lock is taken; store calls receive the coordination
-        lock explicitly (coord_lock=...) so the store acquires it itself.
+        before any store call; each store call takes the store's own lock.
         """
         kind = self._classify(exc)
         log.info("[Account%d] SessionRotator.recover: kind=%s", self._cfg.index, kind.name)
@@ -225,7 +256,7 @@ class SessionRotator:
             return await self._promote_standby(kind, "after probe")
 
         log.error("[Account%d] Standby session probe failed", self._cfg.index)
-        await self._store.mark("standby", "failed", coord_lock=_coordination_lock)
+        await self._store.mark("standby", "failed")
         return await self._emergency_create_standby()
 
     @staticmethod
@@ -255,7 +286,7 @@ class SessionRotator:
     async def _promote_standby(self, kind: AuthLossKind, why: str) -> RecoveryResult:
         """Swap roles in the store (store takes the coordination lock itself)."""
         async with self._lock:
-            new_doc = await self._store.swap_roles(reason=kind.name, coord_lock=_coordination_lock)
+            new_doc = await self._store.swap_roles(reason=kind.name)
             self._ac.use_session_string(new_doc.active.string)
             if self._health_monitor:
                 await self._health_monitor.update()
@@ -272,9 +303,10 @@ class SessionRotator:
         login code from — otherwise the code could never be retrieved.
         """
         now = time.monotonic()
-        if self._last_emergency and (now - self._last_emergency) < _EMERGENCY_COOLDOWN_S:
+        cooldown = _emergency_cooldown()
+        if self._last_emergency and (now - self._last_emergency) < cooldown:
             log.warning("[Account%d] Emergency creation skipped — cooldown (%.0fs left)",
-                        self._cfg.index, _EMERGENCY_COOLDOWN_S - (now - self._last_emergency))
+                        self._cfg.index, cooldown - (now - self._last_emergency))
             return RecoveryResult.UNRECOVERABLE
         if self._get_active_client() is None:
             log.error("[Account%d] Emergency creation impossible: no connected client to read the login "
@@ -292,20 +324,21 @@ class SessionRotator:
                 return RecoveryResult.UNRECOVERABLE
 
             now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            previous = await self._store.load()
             new_doc = SessionsDoc(
                 schema=1,
                 active=SessionSlot(slot="A", string=session_string, created_at=now_iso, status="healthy", last_probe_ok=now_iso),
                 standby=None,
-                rotation_count=0,
+                # An emergency re-login IS a rotation: keep the history instead of resetting it to 0.
+                rotation_count=(previous.rotation_count + 1) if previous else 1,
                 last_rotation=now_iso,
                 breaker=self._breaker.get_state(),
             )
-            async with _coordination_lock:
-                await self._store._atomic_write(new_doc)
+            await self._store.replace_doc(new_doc)
             self._ac.use_session_string(session_string)
 
             await self._breaker.record_creation()
-            await self._store.save_breaker(self._breaker.get_state(), coord_lock=_coordination_lock)
+            await self._store.save_breaker(self._breaker.get_state())
 
             if self._health_monitor:
                 await self._health_monitor.update()
@@ -318,81 +351,10 @@ class SessionRotator:
 
     async def _create_session_via_telethon_bypass(self, two_fa_password: str | None) -> str:
         """
-        Create a new StringSession bypassing breaker checks.
-        Same as _create_session_via_telethon but without breaker gating.
+        Create a new StringSession bypassing breaker checks (emergency path).
+        Same login flow as _create_session_via_telethon, using the configured code timeout.
         """
-        from telethon import TelegramClient
-        from telethon.network.connection import ConnectionTcpAbridged
-        from telethon import errors as tl_errors
-        from Userbot.config.loader import load_connection_settings
-        from Userbot.config.models import Paths
-        from Userbot.core.connection_selector import connection_mode_kwargs
-
-        session = StringSession()
-        conn = load_connection_settings(Paths.from_base(self._cfg.account_dir.parent.parent))
-
-        kwargs = {"connection": ConnectionTcpAbridged}
-        kwargs.update(connection_mode_kwargs(conn, default_connection=ConnectionTcpAbridged))
-
-        client = TelegramClient(
-            session,
-            self._cfg.api_id,
-            self._cfg.api_hash,
-            **kwargs,
-        )
-
-        try:
-            await asyncio.wait_for(client.connect(), timeout=30.0)
-
-            sent_at = time.time() - 5.0  # clock-skew margin; only codes newer than this are accepted
-            sent_code = await asyncio.wait_for(
-                client(SendCodeRequest(
-                    phone_number=self._cfg.phone,
-                    api_id=self._cfg.api_id,
-                    api_hash=self._cfg.api_hash,
-                    settings=CodeSettings(allow_flashcall=False, current_number=False),
-                )),
-                timeout=self._rot_config.code_timeout_s,
-            )
-
-            phone_code_hash = sent_code.phone_code_hash
-            log.info(f"[Account{self._cfg.index}] Emergency: Code sent, type={sent_code.type}, hash={phone_code_hash[:8]}...")
-
-            # Try to retrieve code via Active Session (ONLY strategy)
-            code = await self._retrieve_code(timeout=self._rot_config.code_timeout_s, not_before=sent_at)
-
-            if code is None:
-                raise RuntimeError(
-                    f"Automated code retrieval failed (active session not available or timeout). "
-                    f"Code sent to {self._cfg.phone} via Telegram (42777). "
-                    f"Use CLI 'Re-login' (option 2) for manual creation with code entry."
-                )
-
-            try:
-                await asyncio.wait_for(
-                    client(SignInRequest(
-                        phone_number=self._cfg.phone,
-                        phone_code_hash=phone_code_hash,
-                        phone_code=code,
-                    )),
-                    timeout=self._rot_config.code_timeout_s,
-                )
-            except tl_errors.SessionPasswordNeededError:
-                if two_fa_password:
-                    log.info(f"[Account{self._cfg.index}] Emergency: Using 2FA password for sign in")
-                    await asyncio.wait_for(
-                        client.sign_in(password=two_fa_password),
-                        timeout=self._rot_config.code_timeout_s,
-                    )
-                else:
-                    raise RuntimeError("2FA required but no password available")
-
-            session_string = StringSession.save(client.session)
-            return session_string
-
-        finally:
-            if client.is_connected():
-                await client.disconnect()
+        return await self._login_new_session(two_fa_password, self._rot_config.code_timeout_s, label="Emergency: ")
 
     # ── Standby Management ───────────────────────────────────────────────────
 
@@ -414,7 +376,7 @@ class SessionRotator:
         # Rotation is ALWAYS enabled (mandatory v3.2.15+) — no enabled check needed
 
         # Network checks below run WITHOUT the storage lock (lock order: process -> storage -> network,
-        # never storage across network); each store call takes _coordination_lock itself.
+        # never storage across network); each store call takes the store's own lock.
         doc = await self._store.load()
         if doc is None:
             log.warning("[Account%d] No sessions.json yet; standby creation deferred", self._cfg.index)
@@ -432,8 +394,13 @@ class SessionRotator:
         active_degraded = False
         if self._ac.client and self._ac.client.is_connected():
             try:
-                me = await self._ac.client.get_me()
-                if self._cached_user_id and me.id != self._cached_user_id:
+                me = await asyncio.wait_for(self._ac.client.get_me(), timeout=15.0)
+                if me is None:
+                    # get_me() returns None when the session is not authorized — a real
+                    # auth problem, not a transient error (it used to surface as AttributeError
+                    # and be misclassified as "degraded").
+                    log.warning("[Account%d] Active session is not authorized (get_me() returned None)", self._cfg.index)
+                elif self._cached_user_id and me.id != self._cached_user_id:
                     log.warning("[Account%d] Active session belongs to different user!", self._cfg.index)
                 else:
                     self._cached_user_id = me.id
@@ -460,16 +427,16 @@ class SessionRotator:
         if not active_healthy:
             if active_degraded:
                 # Mark as DEGRADED (not FAILED) — reconnector will recover
-                await self._store.mark("active", "unprobed", coord_lock=_coordination_lock)  # unprobed = unknown/needs check
+                await self._store.mark("active", "unprobed")  # unprobed = unknown/needs check
                 return False
             else:
                 # Explicitly different user — this is a real auth problem
                 log.warning("[Account%d] Active session is not authorized; cannot create standby until active is fixed (manual re-login)", self._cfg.index)
-                await self._store.mark("active", "failed", coord_lock=_coordination_lock)
+                await self._store.mark("active", "failed")
                 return False
 
-        # Active is healthy - mark it as such (coord_lock=_coordination_lock since _coordination_lock already held)
-        await self._store.mark("active", "healthy", coord_lock=_coordination_lock)
+        # Active is healthy - mark it as such
+        await self._store.mark("active", "healthy")
 
         # If standby exists, verify it's a DIFFERENT session from active AND healthy
         if doc.standby is not None:
@@ -479,10 +446,10 @@ class SessionRotator:
 
             if not active_fingerprint or not standby_fingerprint:
                 log.warning("[Account%d] Could not compute fingerprints for comparison", self._cfg.index)
-                await self._store.mark("standby", "failed", coord_lock=_coordination_lock)
+                await self._store.mark("standby", "failed")
             elif standby_fingerprint == active_fingerprint:
                 log.warning("[Account%d] Standby is same as active session (same auth key) — not a valid backup", self._cfg.index)
-                await self._store.mark("standby", "failed", coord_lock=_coordination_lock)
+                await self._store.mark("standby", "failed")
                 # Fall through to create new standby
             else:
                 # Probe the standby via ConnectionManager (handles fingerprint check + connection)
@@ -498,17 +465,19 @@ class SessionRotator:
                     )
                     if healthy:
                         # Mark as healthy in sessions.json
-                        await self._store.mark("standby", "healthy", coord_lock=_coordination_lock)
+                        await self._store.mark("standby", "healthy")
                         log.info("[Account%d] Standby session verified healthy (fingerprint=%s)", self._cfg.index, probed_fp[:16] if probed_fp else "unknown")
                         if self._health_monitor:
                             await self._health_monitor.update()
                         return True
                     else:
                         log.warning("[Account%d] Standby session probe failed, marking as failed", self._cfg.index)
-                        await self._store.mark("standby", "failed", coord_lock=_coordination_lock)
-                except RuntimeError as exc:
-                    log.warning("[Account%d] Standby probe rejected by ConnectionManager: %s", self._cfg.index, exc)
-                    await self._store.mark("standby", "failed", coord_lock=_coordination_lock)
+                        await self._store.mark("standby", "failed")
+                except Exception as exc:
+                    # RuntimeError = rejected by the manager; anything else = unexpected —
+                    # neither may abort account startup.
+                    log.warning("[Account%d] Standby probe rejected/failed: %s", self._cfg.index, exc)
+                    await self._store.mark("standby", "failed")
 
         # No standby, same as active, or unhealthy — schedule creation
         log.info("[Account%d] No healthy standby session; scheduling creation", self._cfg.index)
@@ -575,45 +544,36 @@ class SessionRotator:
             self._standby_creation_task = None
 
 
+    async def _persist_breaker(self) -> None:
+        """Save the breaker state; a storage error must not mask the real outcome."""
+        try:
+            await self._store.save_breaker(self._breaker.get_state())
+        except Exception as exc:
+            log.warning("[Account%d] Could not persist breaker state: %s", self._cfg.index, exc)
+
     async def _create_standby(self, code_timeout_override: float | None = None) -> str:
         """
         Automated standby creation with breaker, 2FA (v3.2.15+).
 
         Algorithm:
-        1. Check breaker — if open, wait for half-open probe window
+        1. Reserve a creation attempt from the breaker (``breaker.attempt()``):
+           if it is blocked, wait for the window to reopen — NEVER create anyway.
         2. Get 2FA password from config (plaintext in account.json)
         3. Create new session via Telethon with automated code retrieval (Active Session)
         4. Verify the new session works
-        5. Store as standby in SessionStore
-        6. Record creation in breaker
+        5. Leaving the attempt records the creation (or the failure) in the breaker
+        6. Store as standby in SessionStore, persist the breaker
         7. Update health monitor
 
         Args:
             code_timeout_override: Optional timeout override for background creation.
                                    If not provided, uses self._rot_config.code_timeout_s.
-        """
-        # Rotation is ALWAYS enabled (mandatory v3.2.15+) — no enabled check needed
 
+        Raises:
+            CreationBlockedError: the breaker still blocks creation after the wait.
+        """
         # Use override if provided, else config value
         code_timeout = code_timeout_override if code_timeout_override is not None else self._rot_config.code_timeout_s
-
-        # 1. Check breaker
-        can_create = await self._breaker.can_create()
-        if not can_create:
-            state = self._breaker.get_state()
-            if state.state == "open" and state.open_until:
-                wait_seconds = (
-                    datetime.fromisoformat(state.open_until.replace("Z", "+00:00")) - datetime.now(timezone.utc)
-                ).total_seconds()
-                log.info(
-                    "[Account%d] CreationBreaker OPEN — waiting %.0fs for half-open probe",
-                    self._cfg.index, wait_seconds,
-                )
-                await asyncio.sleep(max(1, wait_seconds))
-                # Re-check after wait
-                can_create = await self._breaker.can_create()
-                if not can_create:
-                    raise RuntimeError("Breaker still open after wait")
 
         # 2. Get 2FA password from config (plaintext storage for automation)
         two_fa_password = self._cfg.two_fa.password if self._cfg.two_fa else ""
@@ -622,98 +582,119 @@ class SessionRotator:
         else:
             log.warning("[Account%d] No 2FA password available - standby creation will fail if 2FA required", self._cfg.index)
 
-        # 3. Create new session via Telethon
-        log.info("[Account%d] Creating new standby session...", self._cfg.index)
+        for round_no in (1, 2):
+            try:
+                session_string = await self._attempt_standby_creation(two_fa_password, code_timeout)
+                break
+            except CreationBlockedError as blocked:
+                if round_no == 2 or blocked.wait_seconds <= 0:
+                    # Still blocked after waiting (or blocked by something that has no timer,
+                    # e.g. another attempt in flight): do not create.
+                    raise CreationBlockedError("Breaker still open after wait", blocked.wait_seconds) from None
+                log.info("[Account%d] CreationBreaker blocking — waiting %.0fs", self._cfg.index, blocked.wait_seconds)
+                await asyncio.sleep(max(1.0, blocked.wait_seconds) + 1.0)
+            except Exception as exc:
+                # The attempt context already recorded the failure; persist it, handle FloodWait.
+                await self._on_creation_failed(exc)
+                raise
 
-        try:
-            session_string = await self._create_session_via_telethon(two_fa_password, code_timeout)
-        except Exception as exc:
-            log.error("[Account%d] Failed to create session: %s", self._cfg.index, exc)
-            await self._breaker.record_failure()
-            await self._store.save_breaker(self._breaker.get_state(), coord_lock=_coordination_lock)
-            raise
+        # 6. Store as standby
+        await self._store.set_standby(session_string)
+        await self._store.mark("standby", "healthy")
+        await self._persist_breaker()
 
-        # 4. Verify the new session via ConnectionManager (Phase 2 F-04, F-05)
-        # Get active fingerprint for comparison
-        doc = await self._store.load()
-        active_fingerprint = fingerprint_from_string_session(doc.active.string) if doc and doc.active else ""
-
-        try:
-            if active_fingerprint:
-                healthy, _new_fp = await self._connection_manager.probe_standby(
-                    account_config=self._cfg,
-                    connection_settings=self._ac.conn,
-                    standby_session_string=session_string,
-                    active_fingerprint=active_fingerprint,
-                    expected_user_id=self._cached_user_id or None,
-                )
-            else:
-                # No active to compare against - generic probe path
-                healthy = await self._probe(session_string, expected_user_id=None, slot_label="new_standby")
-        except RuntimeError as exc:
-            log.error("[Account%d] New session probe rejected: %s", self._cfg.index, exc)
-            healthy = False
-        if not healthy:
-            log.error("[Account%d] New session probe failed", self._cfg.index)
-            await self._breaker.record_failure()  # recorded exactly once
-            await self._store.save_breaker(self._breaker.get_state(), coord_lock=_coordination_lock)
-            raise RuntimeError("New session probe failed")
-
-        # 5. Store as standby (coord_lock passed explicitly)
-        await self._store.set_standby(session_string, coord_lock=_coordination_lock)
-        await self._store.mark("standby", "healthy", coord_lock=_coordination_lock)
-
-        # 6. Record in breaker
-        await self._breaker.record_creation()
-
-        # 7. Save breaker state (coord_lock passed explicitly)
-        await self._store.save_breaker(self._breaker.get_state(), coord_lock=_coordination_lock)
-
-        # 8. Update health monitor
+        # 7. Update health monitor
         if self._health_monitor:
             await self._health_monitor.update()
 
         log.info("[Account%d] Standby session created and verified", self._cfg.index)
         return session_string
 
+    async def _attempt_standby_creation(self, two_fa_password: str, code_timeout: float) -> str:
+        """Create + verify a session inside ONE breaker attempt.
+
+        Leaving the block normally records a creation; any exception records a
+        failure exactly once; the reservation is always released.
+        """
+        async with self._breaker.attempt():
+            # 3. Create new session via Telethon
+            log.info("[Account%d] Creating new standby session...", self._cfg.index)
+            try:
+                session_string = await self._create_session_via_telethon(two_fa_password, code_timeout)
+            except Exception as exc:
+                log.error("[Account%d] Failed to create session: %s", self._cfg.index, exc)
+                raise
+
+            # 4. Verify the new session via ConnectionManager (Phase 2 F-04, F-05)
+            doc = await self._store.load()
+            active_fingerprint = fingerprint_from_string_session(doc.active.string) if doc and doc.active else ""
+            try:
+                if active_fingerprint:
+                    healthy, _new_fp = await self._connection_manager.probe_standby(
+                        account_config=self._cfg,
+                        connection_settings=self._ac.conn,
+                        standby_session_string=session_string,
+                        active_fingerprint=active_fingerprint,
+                        expected_user_id=self._cached_user_id or None,
+                    )
+                else:
+                    # No active to compare against - generic probe path
+                    healthy = await self._probe(session_string, expected_user_id=None, slot_label="new_standby")
+            except RuntimeError as exc:
+                log.error("[Account%d] New session probe rejected: %s", self._cfg.index, exc)
+                healthy = False
+            if not healthy:
+                log.error("[Account%d] New session probe failed", self._cfg.index)
+                raise RuntimeError("New session probe failed")
+            return session_string
+
+    async def _on_creation_failed(self, exc: BaseException) -> None:
+        """After a failed creation: honour Telegram's FloodWait, then persist the breaker."""
+        seconds = getattr(exc, "seconds", None)
+        if isinstance(seconds, (int, float)) and seconds > 0 and type(exc).__name__.startswith("Flood"):
+            # Telegram told us exactly how long to stay away from the code-sending API:
+            # keep the breaker open for that long (persisted, so a restart can't skip it).
+            await self._breaker.block_for(float(seconds) + 5.0, f"FloodWait {int(seconds)}s")
+        await self._persist_breaker()
+
     async def _create_session_via_telethon(self, two_fa_password: str | None, code_timeout: float | None = None) -> str:
         """
         Create a new StringSession using Telethon with automated code retrieval.
 
         Strategy (v3.2.15+):
-        1. Active Session only (reads from 42777 via existing healthy client)
+        1. Active Session only (reads the service chats via the existing healthy client)
         2. If automated retrieval fails, raise error for manual CLI creation
 
         Returns the StringSession string.
         """
-        # Use override if provided, else config value
         code_timeout = code_timeout if code_timeout is not None else self._rot_config.code_timeout_s
+        return await self._login_new_session(two_fa_password, code_timeout)
+
+    async def _login_new_session(self, two_fa_password: str | None, code_timeout: float, label: str = "") -> str:
+        """Shared login flow for standby creation and the emergency re-login.
+
+        (These were two ~90-line copies that differed only in the timeout.)
+        """
         from telethon import TelegramClient
         from telethon.network.connection import ConnectionTcpAbridged
         from telethon import errors as tl_errors
-        from Userbot.config.loader import load_connection_settings
-        from Userbot.config.models import Paths
         from Userbot.core.connection_selector import connection_mode_kwargs
 
+        # The same system-wide connection settings the account client uses (not a re-read from disk).
+        conn = getattr(self._ac, "conn", None)
+        if conn is None:
+            from Userbot.config.loader import load_connection_settings
+            from Userbot.config.models import Paths
+            conn = load_connection_settings(Paths.from_base(self._cfg.account_dir.parent.parent))
+
         # Use Abridged connection for login (same as cli.py)
-        session = StringSession()
-        conn = load_connection_settings(Paths.from_base(self._cfg.account_dir.parent.parent))
-
-        kwargs = {"connection": ConnectionTcpAbridged}
-        kwargs.update(connection_mode_kwargs(conn, default_connection=ConnectionTcpAbridged))
-
-        client = TelegramClient(
-            session,
-            self._cfg.api_id,
-            self._cfg.api_hash,
-            **kwargs,
-        )
+        kwargs = connection_mode_kwargs(conn, default_connection=ConnectionTcpAbridged)
+        client = TelegramClient(StringSession(), self._cfg.api_id, self._cfg.api_hash, **kwargs)
 
         try:
-            # Use 30s timeout like CLI for Cloudflare WebSocket connections
+            # 30s like the CLI, for Cloudflare WebSocket connections
             await asyncio.wait_for(client.connect(), timeout=30.0)
 
-            # Send code request
             sent_at = time.time() - 5.0  # clock-skew margin; only codes newer than this are accepted
             sent_code = await asyncio.wait_for(
                 client(SendCodeRequest(
@@ -726,18 +707,7 @@ class SessionRotator:
             )
 
             phone_code_hash = sent_code.phone_code_hash
-            log.info(f"[Account{self._cfg.index}] Code sent, type={sent_code.type}, hash={phone_code_hash[:8]}...")
-
-            # Debug: log the SentCodeType for troubleshooting
-            from telethon.tl.types.auth import SentCodeTypeApp, SentCodeTypeSms, SentCodeTypeFlashCall
-            if isinstance(sent_code.type, SentCodeTypeApp):
-                log.info(f"[Account{self._cfg.index}] Code sent via Telegram App (check 777000)")
-            elif isinstance(sent_code.type, SentCodeTypeSms):
-                log.info(f"[Account{self._cfg.index}] Code sent via SMS")
-            elif isinstance(sent_code.type, SentCodeTypeFlashCall):
-                log.info(f"[Account{self._cfg.index}] Code sent via Flash Call")
-            else:
-                log.info(f"[Account{self._cfg.index}] Code sent via unknown type: {type(sent_code.type).__name__}")
+            log.info("[Account%d] %sCode sent, type=%s", self._cfg.index, label, type(sent_code.type).__name__)
 
             # Try to retrieve code via Active Session (ONLY strategy)
             code = await self._retrieve_code(timeout=code_timeout, not_before=sent_at)
@@ -745,9 +715,9 @@ class SessionRotator:
             if code is None:
                 # Fallback: raise error for manual CLI creation
                 raise RuntimeError(
-                    f"Automated code retrieval failed (active session not available or timeout). "
-                    f"Code sent to {self._cfg.phone} via Telegram (42777). "
-                    f"Use CLI 'Re-login' (option 2) for manual creation with code entry."
+                    "Automated code retrieval failed (active session not available or timeout). "
+                    f"Code sent to {mask_phone(self._cfg.phone)} via Telegram. "
+                    "Use CLI 'Re-login' (option 2) for manual creation with code entry."
                 )
 
             # Sign in with the retrieved code
@@ -761,23 +731,24 @@ class SessionRotator:
                     timeout=code_timeout,
                 )
             except tl_errors.SessionPasswordNeededError:
-                # 2FA required - use the decrypted 2FA password from vault via high-level sign_in
                 if two_fa_password:
-                    log.info(f"[Account{self._cfg.index}] Using decrypted 2FA password for sign in")
+                    log.info("[Account%d] %sUsing configured 2FA password for sign in", self._cfg.index, label)
                     await asyncio.wait_for(
                         client.sign_in(password=two_fa_password),
                         timeout=code_timeout,
                     )
                 else:
-                    raise RuntimeError("2FA required but no password available (automated decryption failed or not configured)")
+                    raise RuntimeError("2FA required but no password available (not configured)")
 
-            # Get the string session
-            session_string = StringSession.save(client.session)
-            return session_string
+            return StringSession.save(client.session)
 
         finally:
-            if client.is_connected():
-                await client.disconnect()
+            # Always attempt a bounded disconnect — after a timed-out connect()
+            # is_connected() can be False while the transport is still half-open.
+            try:
+                await asyncio.wait_for(client.disconnect(), timeout=5.0)
+            except Exception:
+                pass
 
     async def _retrieve_code(self, timeout: float, not_before: float | None = None) -> str | None:
         """
@@ -795,67 +766,73 @@ class SessionRotator:
 
     async def _retrieve_code_via_active_session(self, timeout: float, not_before: float | None = None) -> str | None:
         """
-        Read login code directly from the ACTIVE session (already connected).
+        Read the login code directly from the ACTIVE session (already connected).
 
-        Uses the existing healthy client to fetch messages from Telegram code senders.
-        Checks both 42777 (Iran/region) and 777000 (global official) since
-        Telegram may send via SentCodeTypeApp (to 777000) or via SMS/42777.
-        Resolves entities first to get correct access_hash for service accounts.
+        Uses the existing healthy client to fetch messages from Telegram's code
+        senders: 42777 and 777000 (Telegram may send via SentCodeTypeApp or via
+        SMS/42777). Entities are resolved first to get the correct access_hash.
         No external bot, no SMS API needed.
 
-        Falls back to reconnector's client if active session's client is not available
-        (e.g., during failover when active session has just died).
+        Falls back to the reconnector's client if the account client is not
+        available (e.g. right after a failover).
+
+        Polling is gentle: the interval grows from 1.5 s to 4 s (the old fixed
+        1 s × 2 chats meant ~180 RPCs per attempt), and a FloodWait from
+        Telegram pauses polling for exactly the requested time.
 
         Returns the extracted code string, or None if not found.
         """
-        # Get best available client (active session or reconnector's client after failover)
         active_client = self._get_active_client()
         if not active_client:
-            log.debug(f"[Account{self._cfg.index}] No active client available for code retrieval")
+            log.debug("[Account%d] No active client available for code retrieval", self._cfg.index)
             return None
 
-        import re
-        code_pattern = re.compile(r'\b(\d{5})\b')
         start_time = time.time()
 
         # Resolve service account peers to get correct access_hash
-        # Service accounts (777000, 42777) need proper InputPeer from get_entity
         sender_peers = []
         for user_id in (42777, 777000):
             try:
                 entity = await active_client.get_entity(user_id)
                 sender_peers.append(entity)
-                log.debug(f"[Account{self._cfg.index}] Resolved service account {user_id}: {type(entity).__name__}")
+                log.debug("[Account%d] Resolved service account %s: %s", self._cfg.index, user_id, type(entity).__name__)
             except Exception as exc:
-                log.debug(f"[Account{self._cfg.index}] Failed to resolve service account {user_id}: {exc}")
+                log.debug("[Account%d] Failed to resolve service account %s: %s", self._cfg.index, user_id, exc)
 
         if not sender_peers:
-            log.warning(f"[Account{self._cfg.index}] No service accounts resolved for code retrieval")
+            log.warning("[Account%d] No service accounts resolved for code retrieval", self._cfg.index)
             return None
 
+        interval = 1.5
         try:
             while time.time() - start_time < timeout:
+                flood_pause = 0.0
                 for peer in sender_peers:
                     try:
                         messages = await active_client.get_messages(peer, limit=10)
                         for msg in messages:
-                            if hasattr(msg, 'message') and msg.message and _is_fresh(msg, not_before):
-                                match = code_pattern.search(msg.message)
-                                if match:
-                                    code = match.group(1)
-                                    log.info(f"[Account{self._cfg.index}] Retrieved code via active session from {peer.user_id if hasattr(peer, 'user_id') else peer} (code not logged)")
+                            if hasattr(msg, "message") and msg.message and _is_fresh(msg, not_before):
+                                code = _extract_code(msg.message)
+                                if code:
+                                    log.info("[Account%d] Retrieved code via active session from %s (code not logged)",
+                                             self._cfg.index, getattr(peer, "id", peer))
                                     return code
                     except Exception as exc:
-                        log.debug(f"[Account{self._cfg.index}] Failed to read from peer: {exc}")
+                        seconds = getattr(exc, "seconds", None)
+                        if type(exc).__name__.startswith("Flood") and isinstance(seconds, (int, float)):
+                            flood_pause = max(flood_pause, float(seconds))
+                        log.debug("[Account%d] Failed to read from peer: %s", self._cfg.index, exc)
                         continue
 
-                await asyncio.sleep(1)  # Poll every second
+                remaining = timeout - (time.time() - start_time)
+                await asyncio.sleep(max(0.0, min(max(interval, flood_pause), remaining)))
+                interval = min(interval * 1.3, 4.0)
 
-            log.warning(f"[Account{self._cfg.index}] Active session code retrieval timeout ({timeout}s)")
+            log.warning("[Account%d] Active session code retrieval timeout (%ss)", self._cfg.index, timeout)
             return None
 
         except Exception as exc:
-            log.warning(f"[Account{self._cfg.index}] Active session code read failed: {exc}")
+            log.warning("[Account%d] Active session code read failed: %s", self._cfg.index, exc)
             return None
 
     # ── Helpers ────────────────────────────────────────────────────────────────
@@ -872,9 +849,7 @@ class SessionRotator:
             return AuthLossKind.UNREGISTERED
         if isinstance(exc, (tl_errors.UserDeactivatedError, tl_errors.UserDeactivatedBanError, tl_errors.PhoneNumberBannedError)):
             return AuthLossKind.BANNED
-        if isinstance(exc, tl_errors.AuthKeyError):
-            return AuthLossKind.OTHER
-        return AuthLossKind.OTHER
+        return AuthLossKind.OTHER  # any other AuthKeyError / unauthorized condition
 
 
 __all__ = [
