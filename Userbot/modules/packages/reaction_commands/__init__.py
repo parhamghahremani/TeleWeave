@@ -1,10 +1,11 @@
 """
 Userbot/modules/packages/reaction_commands
-════════════════════════════════════════════════════════════════
+═════════════════════════════════════════════════════════════════
 Reaction commands — run a command by reacting to a message.
 
 Layout
 ------
+``commands.py`` supported commands, their validation, emoji normalising
 ``const.py``    the tunables (state caps, cooldown, heartbeat interval)
 ``scope.py``    reading and writing the persisted chat-scope set
 ``handlers.py`` the ReactionCommands class — the funnel and the commands
@@ -17,18 +18,12 @@ loader discovers the package through this ``__init__.py``.
 The metadata lives in ``info.py`` (data only, no imports), and is
 copied onto the class below — because ``help_handler.py`` and
 ``core/loader.py`` read it off the *instance*.
-════════════════════════════════════════════════════════════════
+═════════════════════════════════════════════════════════════════
 """
 from __future__ import annotations
 
 from Userbot.core.context import ModuleContext
 from Userbot.modules._infra.base import Module
-from Userbot.modules.packages.reaction_commands.const import (
-    _HEARTBEAT_INTERVAL_SECONDS,
-    _MAX_TRACKED_COOLDOWNS,
-    _MAX_TRACKED_MESSAGES,
-    _REACTION_COOLDOWN_SECONDS,
-)
 from Userbot.modules.packages.reaction_commands.handlers import ReactionCommands
 from Userbot.modules.packages.reaction_commands.info import (
     category,
@@ -61,8 +56,4 @@ __all__ = [
     "desc",
     "help_text",
     "help_extra",
-    "_HEARTBEAT_INTERVAL_SECONDS",
-    "_MAX_TRACKED_COOLDOWNS",
-    "_MAX_TRACKED_MESSAGES",
-    "_REACTION_COOLDOWN_SECONDS",
 ]

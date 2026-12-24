@@ -177,6 +177,28 @@ Hardened the `whois` command:
 - **`FLOOD_ERRORS`** (whole flood family) re-raised so rate limits surface as "please wait N seconds" instead of being swallowed (H9).
 - **Linked chat** read from the same `GetFullChannelRequest` response (no extra request).
 
+### 🔧 Fixed — `Userbot/modules/packages/reaction_commands/` (infra review pass on v3.2.16)
+
+Hardened the reaction-to-command funnel:
+
+- **`info` and `whois` on reaction**: the handler reads the target from `event.message.reply_to`. `MockEvent` (in `_infra/bridge.py`) now carries `reply_to`/`target` and exposes `get_reply_message()`, so `info` works and `whois` reports the reacted-to sender instead of the chat.
+- **Repeat run on `min` update**: `min=True` reaction-count updates are ignored.
+- **Repeated reaction survives restart**: state is persisted in `reaction_state.json` and stale (old-date) reactions are not re-run.
+- **Chats without a reactor list**: your reaction is detected via `chosen_order`; `_me_id` dependency removed.
+- **`❤️` and friends**: `U+FE0F` stripped on save, delete and compare so `❤️` matches `❤`.
+- **Corrupt `reactions.json` / `reaction_scope.json`**: a `.corrupt-<ts>` backup is taken before overwrite; failed save leaves in-memory state unchanged.
+- **`UpdateEditMessage` path**: raw message is not handed to handlers; it is always fetched via `get_messages`.
+- **Deleted target message**: instead of silent or wrong behavior, a warning is posted to Saved Messages.
+- **Valid commands only**: `clear`, `join`, `left`, `info`, `whois`; invalid input and custom emoji are rejected.
+- **Chat type checked only** when there is a new reaction from you.
+- **New file `commands.py`**: command table, validation and emoji normalization (`normalize_emoji`).
+- `handlers.py` reduced from ~1180 to ~655 lines (dead code, duplicate branches, inline history removed).
+- `scope.py` actually used now: `read_scope_file` returns `(scopes, error)`; `write_scope_file` returns `error | None`.
+- Constant exports removed from `__init__.py`; duplicate `metadata` removed from class.
+- `info.py` help text and `const.py` comments updated.
+
+Remaining limitation: if Telegram does not send a reaction date and the message is not in saved state (reaction predates this version), it may run once. Tests run against a fake client; real Telegram behavior, especially in channels, should be checked with a test account.
+
 ### 🔧 Fixed — `Userbot/modules/single/` (review pass on v3.2.16)
 
 Replaced `help_handler.py`, `system.py`, `module_manager.py`, their `_info.py` siblings, `Userbot/modules/_infra/base.py`, `Userbot/core/loader.py`, and `Userbot/core/registry.py` with a hardened review pass:

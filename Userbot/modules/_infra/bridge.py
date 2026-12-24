@@ -56,7 +56,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from telethon import TelegramClient, errors
-from telethon.tl.types import Message
+from telethon.tl.types import Message, MessageReplyHeader
 
 from Userbot.core.logging_setup import get_logger
 
@@ -68,6 +68,11 @@ class _MockMessage:
     """The parts of a real Message that handlers read directly."""
     id: int
     message: str
+    reply_to: MessageReplyHeader | None = None
+    target: Message | None = None
+
+    async def get_reply_message(self):
+        return self.target
 
 
 class MockEvent:
@@ -92,7 +97,15 @@ class MockEvent:
         # Required on purpose: a wrong True makes `clear` drop its
         # own-messages-only filter.
         self.is_private = is_private
-        self.message = _MockMessage(id=0, message=raw_text)
+        self.message = _MockMessage(
+            id=0,
+            message=raw_text,
+            reply_to=(
+                MessageReplyHeader(reply_to_msg_id=target_msg_id)
+                if target_msg is not None else None
+            ),
+            target=target_msg,
+        )
         self._progress_msg = None
 
     async def _send(self, text: str, *, reply_to: int | None = None, **kwargs):

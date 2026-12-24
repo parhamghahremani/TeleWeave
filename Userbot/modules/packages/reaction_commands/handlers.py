@@ -1,26 +1,32 @@
 """
 Userbot/modules/packages/reaction_commands/handlers.py
-════════════════════════════════════════════════════════════════
+═════════════════════════════════════════════════════════════════
 The ReactionCommands module class — the funnel and the commands.
 
-Implements the Funnel Architecture: each reaction update passes
-through a series of gates (post-startup readiness → environment
-filter → self-only filter → mapping filter → reaction-state check →
-per-trigger cooldown) before a command runs.
+A reaction update passes these gates before a command runs:
 
-v3.2.5: the scope handling moved to ``scope.py``, the tunables to
-``const.py``, and the help texts to ``info.py``.
-════════════════════════════════════════════════════════════════
+1. the module is ready (catch-up wave is over);
+2. the snapshot is complete (``min`` updates omit your own reaction);
+3. it contains a reaction of yours that was not there before;
+4. that reaction is recent and mapped to a command;
+5. the chat kind is in the active scope;
+6. the same trigger has not just fired (cooldown).
+
+The reaction state is persisted, so a restart does not run old
+reactions again.
+═════════════════════════════════════════════════════════════════
 """
 from __future__ import annotations
 
 import asyncio
+import shutil
 import time
+from datetime import datetime
 
 from telethon import TelegramClient, events
 from telethon import utils as telethon_utils
 from telethon.tl.types import (
-    Message,
+    MessageEntityCustomEmoji,
     MessageReactions,
     PeerChannel,
     PeerChat,
@@ -35,388 +41,229 @@ from Userbot.core.exceptions import LoaderNotFoundError
 from Userbot.helpers.utils import read_json_file, write_json_file_atomic
 from Userbot.modules._infra.base import Module
 from Userbot.modules._infra.bridge import MockEvent
+from Userbot.modules.packages.reaction_commands.commands import (
+    COMMANDS,
+    is_valid_command,
+    normalize_emoji,
+)
 from Userbot.modules.packages.reaction_commands.const import (
     _HEARTBEAT_INTERVAL_SECONDS,
     _MAX_TRACKED_COOLDOWNS,
     _MAX_TRACKED_MESSAGES,
     _REACTION_COOLDOWN_SECONDS,
+    _STALE_REACTION_MARGIN_SECONDS,
 )
 from Userbot.modules.packages.reaction_commands.scope import (
+    DEFAULT_SCOPES,
+    VALID_SCOPES,
     format_scope_lines,
+    read_scope_file,
+    write_scope_file,
 )
+
+_DEFAULT_REACTIONS = {"👌": "clear txt", "👍": "join"}
+_SAVE_FAILED = "❌ خطا در ذخیره تنظیمات."
+
+
+def _own_reactions(reactions: MessageReactions) -> dict[str, datetime | None]:
+    """
+    Your emoji reactions in a complete snapshot, with the time each was
+    added when Telegram includes it.
+
+    ``results[].chosen_order`` marks your own reactions even where the
+    list of reactors is hidden; ``recent_reactions[].my`` adds the date.
+    """
+    own: dict[str, datetime | None] = {}
+    for result in reactions.results or []:
+        if result.chosen_order is not None and isinstance(result.reaction, ReactionEmoji):
+            own[normalize_emoji(result.reaction.emoticon)] = None
+    for recent in reactions.recent_reactions or []:
+        if recent.my and isinstance(recent.reaction, ReactionEmoji):
+            own[normalize_emoji(recent.reaction.emoticon)] = recent.date
+    return own
+
 
 # ── Module ────────────────────────────────────────────────────────────────────
 
 class ReactionCommands(Module):
-    """Execute commands via emoji reactions (Funnel Architecture, zero polling)."""
+    """Execute commands via emoji reactions (no polling)."""
 
     name = "reaction_commands"
     category = "reaction"
     desc = "دستورات با ری‌اکشن"
 
-    # ── Dynamic scope (v3.0.8) ──────────────────────────────────────────────
-    # Replaces the old hardcoded ENABLE_FOR_BOTS/USERS/GROUPS/CHANNELS class
-    # attributes. Scope is now runtime-configurable via `.reaction_scope`
-    # and persisted per-account in reaction_scope.json — see
-    # _ensure_scope_file()/_load_scope()/_save_scope() and the module
-    # docstring's v3.0.8 fix notes.
-    #
-    # "group" deliberately covers BOTH legacy basic groups (PeerChat) and
-    # supergroups/megagroups (PeerChannel with megagroup=True) — see
-    # _classify_peer(). "channel" means broadcast channels only
-    # (PeerChannel with megagroup=False).
-    VALID_SCOPES: frozenset[str] = frozenset({"private", "bot", "group", "channel"})
-
-    #: Scope active on first run / if reaction_scope.json is missing.
-    #: Matches the pre-v3.0.8 hardcoded defaults exactly (ENABLE_FOR_BOTS
-    #: was the only one that defaulted to True), so upgrading an existing
-    #: install without reconfiguring changes nothing observable.
-    _DEFAULT_SCOPES: frozenset[str] = frozenset({"bot"})
-
     def __init__(self, context: ModuleContext) -> None:
         super().__init__(context)
         self._settings_file = self.cfg.settings_dir / "reactions.json"
-        self._reactions: dict[str, str] = {}
-        self._me_id: int | None = None
-
-        # ── Dynamic scope state (v3.0.8) ────────────────────────────────
         self._scope_settings_file = self.cfg.settings_dir / "reaction_scope.json"
-        self._active_scopes: set[str] = set(self._DEFAULT_SCOPES)
+        self._state_file = self.cfg.settings_dir / "reaction_state.json"
 
-        # channel_id -> is this PeerChannel a supergroup/megagroup (True)
-        # or a broadcast channel (False)? Populated on first sight per
-        # channel, same caching pattern as _peer_is_bot_cache below.
-        self._channel_megagroup_cache: dict[int, bool] = {}
+        self._reactions: dict[str, str] = {}
+        self._active_scopes: set[str] = set(DEFAULT_SCOPES)
+        # Files that exist but could not be read: backed up before overwriting.
+        self._unreadable: set = set()
 
-        # (chat_id, msg_id) -> currently-active self-reaction emojis, as of
-        # the most recently processed update. Replaces the old permanent
-        # "every emoji ever fired" set — see module docstring's "Reaction
-        # state tracking" section for the full rationale.
+        # (chat_id, msg_id) -> your reactions as of the last snapshot.
         self._active_reactions: dict[tuple[int, int], frozenset[str]] = {}
 
-        # v3.0.12 (Gate 5b): (chat_id, msg_id, emoji) -> time.monotonic()
-        # timestamp of the last time this exact trigger actually executed a
-        # command. See _REACTION_COOLDOWN_SECONDS above for the rationale.
-        # Deliberately in-memory only, same as _active_reactions — a restart
-        # clears the cooldown along with the rising-edge state, which is
-        # consistent with existing behavior rather than a new inconsistency.
+        # (chat_id, msg_id, emoji) -> time.monotonic() of the last execution.
         self._last_fired: dict[tuple[int, int, str], float] = {}
+        # Reactions added before this moment are never executed.
+        self._started_at = time.time()
 
-        # user_id -> is this peer a bot. Populated on first sight per user,
-        # avoiding a repeated client.get_entity() call for every reaction
-        # event from/about a user we've already classified.
+        self._channel_megagroup_cache: dict[int, bool] = {}
         self._peer_is_bot_cache: dict[int, bool] = {}
 
         self._client: TelegramClient | None = None
 
         # Post-Startup Flag: only process reactions after module is fully ready
         self._is_ready: bool = False
-
-        # v3.1.9: monotonic timestamp of the last time a reaction update
-        # actually reached _process_reaction_update() (regardless of
-        # whether it matched a configured mapping). Powers
-        # _format_liveness_line() — the on-demand liveness readout shown
-        # by the `reactions` / `.reactions` command — so "is this module
-        # still receiving traffic?" can be answered synchronously instead
-        # of only via the DEBUG-level heartbeat log (see
-        # _HEARTBEAT_INTERVAL_SECONDS above).
         self._last_event_at: float | None = None
 
-        # Track background tasks created in setup() so teardown() can
-        # cancel them on hot-reload, preventing a stale task from
-        # overwriting _me_id / _is_ready on a freshly-reloaded instance.
-        self._me_id_task: asyncio.Task | None = None
         self._ready_task: asyncio.Task | None = None
-
-        # v3.0.12: periodic "still alive" heartbeat task — see setup()/
-        # teardown() and _heartbeat_loop() below.
         self._heartbeat_task: asyncio.Task | None = None
 
     def setup(self, client: TelegramClient) -> None:
         self._client = client
 
-        # v3.0.12: each of these four calls used to run unwrapped, back to
-        # back — a single bad disk read (permissions glitch, transient I/O
-        # error, full disk, etc.) in any one of them would raise out of
-        # setup() entirely and skip the _add_handler() calls below it,
-        # silently leaving this module with no registered handlers at all
-        # (see loader.py's reattach()/_do_load() — a setup() exception is
-        # exactly the failure mode that produces a module that looks loaded
-        # but never receives another event). Wrapping each call
-        # individually means a bad settings/scope read degrades to
-        # "defaults for this run" instead of "module never wakes up".
-        try:
-            self._ensure_settings_file()
-        except Exception as exc:
-            self._log_error("ensure_settings_file failed during setup(): %s", exc)
-        try:
-            self._load_settings()
-        except Exception as exc:
-            self._log_error("load_settings failed during setup(): %s", exc)
-        try:
-            self._ensure_scope_file()
-        except Exception as exc:
-            self._log_error("ensure_scope_file failed during setup(): %s", exc)
-        try:
-            self._load_scope()
-        except Exception as exc:
-            self._log_error("load_scope failed during setup(): %s", exc)
+        # A failing file must not stop the handlers from being registered.
+        for load in (self._load_settings, self._load_scope, self._load_state):
+            try:
+                load()
+            except Exception as exc:
+                self._log_error("%s failed during setup(): %s", load.__name__, exc)
 
-        # Register command handler
         self._add_handler(client, events.NewMessage(outgoing=True), self._on_command)
-
-        # Method 1: UpdateMessageReactions (primary push route)
         self._add_handler(client, events.Raw(UpdateMessageReactions), self._on_reaction_update)
-
-        # Method 2: UpdateEditMessage (secondary push route)
         self._add_handler(client, events.Raw(UpdateEditMessage), self._on_edit_update)
 
-        # Cache self ID — task reference stored for teardown() cancellation.
-        self._me_id_task = asyncio.create_task(
-            self._cache_me_id(client), name=f"reaction_me_a{self.cfg.index}"
-        )
-
-        # Schedule readiness flag (after 3s to skip catch-up wave) —
-        # task reference stored for teardown() cancellation.
         self._ready_task = asyncio.create_task(
             self._set_ready(), name=f"reaction_ready_a{self.cfg.index}"
         )
-
-        # v3.0.12: periodic "still alive" heartbeat — see _heartbeat_loop().
         self._heartbeat_task = asyncio.create_task(
             self._heartbeat_loop(), name=f"reaction_heartbeat_a{self.cfg.index}"
         )
 
         self._log_info(
-            "ReactionCommands ready (Funnel Architecture). %d reactions configured. "
-            "Active scope: %s",
+            "ReactionCommands ready. %d reactions configured. Active scope: %s",
             len(self._reactions), sorted(self._active_scopes) or "none",
         )
 
     def teardown(self, client: TelegramClient) -> None:
-        if self._me_id_task is not None and not self._me_id_task.done():
-            self._me_id_task.cancel()
-        if self._ready_task is not None and not self._ready_task.done():
-            self._ready_task.cancel()
-        if self._heartbeat_task is not None and not self._heartbeat_task.done():
-            self._heartbeat_task.cancel()
-        self._me_id_task = None
-        self._ready_task = None
-        self._heartbeat_task = None
-
-        # v3.0.8: _active_reactions (Gate 5 dedup state), _peer_is_bot_cache
-        # and _channel_megagroup_cache are deliberately NOT cleared here.
-        # teardown() runs on every AccountReconnector.reattach() call, not
-        # just on a genuine hot-reload — and reattach() reuses this exact
-        # instance (core/loader.py reattach()'s own docstring: "module
-        # instances themselves are reused — no re-import needed"). Clearing
-        # these on a routine reconnect served no purpose and caused a real
-        # duplicate-fire bug: a reaction still present on a message across
-        # a disconnect would look like a brand-new rising edge once
-        # catch_up redelivered its state after reconnect. A genuine
-        # hot-reload gets a fresh instance (and therefore fresh, empty
-        # dicts from __init__) via create_module() regardless of what
-        # happens here, so this change only affects the reconnect path.
-        self._me_id = None
+        for task in (self._ready_task, self._heartbeat_task):
+            if task is not None and not task.done():
+                task.cancel()
+        self._ready_task = self._heartbeat_task = None
+        # teardown() also runs on reconnect, where this instance is reused:
+        # the reaction state and peer caches are deliberately kept.
         self._is_ready = False
         self._client = None
         super().teardown(client)
 
-    # ── Post-Startup Readiness ────────────────────────────────────────────
+    # ── Readiness and liveness ──────────────────────────────────────────────
 
     async def _set_ready(self) -> None:
-        """Wait for catch-up wave to pass, then enable processing."""
-        try:
-            await asyncio.sleep(3)
-        except asyncio.CancelledError:
-            return
+        """Wait for the catch-up wave to pass, then enable processing."""
+        await asyncio.sleep(3)
         self._is_ready = True
         self._log_info("Module marked as ready — processing new reactions.")
 
-    # ── Heartbeat (v3.0.12) ──────────────────────────────────────────────
-
     async def _heartbeat_loop(self) -> None:
-        """
-        Periodically log that this module is still alive and receiving
-        control.
-
-        Task 2B's silent-failure symptom ("no matter how many reactions are
-        added, no command is executed, and no log output appears — not even
-        a debug log") is only diagnosable from the outside if *something*
-        logs on a schedule regardless of whether any reaction ever arrives.
-        This loop is that something: if it stops appearing in the logs, the
-        module's own event loop / task scheduling has died (extremely
-        unlikely); if reactions stop working but this keeps appearing, the
-        problem is upstream (handlers not receiving updates) rather than
-        this module having gone entirely dark, which narrows debugging
-        immediately.
-
-        v3.1.9: demoted from INFO to DEBUG. At INFO this was a
-        terminal-visible line every 5 minutes regardless of any actual
-        activity — pure noise for anyone watching the console live. At
-        DEBUG it still fires on the exact same schedule and still reaches
-        this account's log file (file sinks stay at DEBUG; only the
-        terminal's default level changed — see logging_setup.setup()), so
-        nothing about the v3.0.12 file-based diagnostic story changes. For
-        a synchronous, on-demand version of the same fact that doesn't
-        require waiting for the interval or opening a log file, see the
-        `reactions` / `.reactions` command (_format_liveness_line()).
-        """
-        try:
-            while True:
-                await asyncio.sleep(_HEARTBEAT_INTERVAL_SECONDS)
-                self._log_debug(
-                    "alive — %d reactions configured, ready=%s",
-                    len(self._reactions), self._is_ready,
-                )
-        except asyncio.CancelledError:
-            return
-
-    # ── Liveness readout (v3.1.9) ────────────────────────────────────────
+        """Log periodically (DEBUG) so a silent module can be told apart."""
+        while True:
+            await asyncio.sleep(_HEARTBEAT_INTERVAL_SECONDS)
+            self._log_debug(
+                "alive — %d reactions configured, ready=%s",
+                len(self._reactions), self._is_ready,
+            )
 
     def _format_liveness_line(self) -> str:
-        """
-        On-demand liveness readout for the `reactions` / `.reactions`
-        command, shown regardless of whether any reactions are configured.
-
-        This is the synchronous counterpart to the DEBUG-level heartbeat
-        in _heartbeat_loop() above: instead of waiting up to
-        _HEARTBEAT_INTERVAL_SECONDS or opening the log file, a user can
-        run the command and immediately see whether this module is ready
-        and when it last actually processed a reaction update.
-        """
+        """Readiness and last processed update, shown by `reactions`."""
         state = "✅ آماده" if self._is_ready else "⏳ در حال آماده‌سازی"
         if self._last_event_at is None:
             recency = "هنوز هیچ ری‌اکشنی پردازش نشده"
         else:
-            elapsed = time.monotonic() - self._last_event_at
-            recency = f"{elapsed:.0f} ثانیه پیش"
+            recency = f"{time.monotonic() - self._last_event_at:.0f} ثانیه پیش"
         return f"🫀 **وضعیت ماژول:** {state} | **آخرین ری‌اکشن پردازش‌شده:** {recency}"
 
-    # ── Self ID cache ─────────────────────────────────────────────────────
-
-    async def _cache_me_id(self, client: TelegramClient) -> None:
-        try:
-            await asyncio.sleep(2)
-        except asyncio.CancelledError:
-            return
-        try:
-            if client.is_connected():
-                me = await client.get_me()
-                if me:
-                    self._me_id = me.id
-                    self._log_info("Cached self ID: %d", self._me_id)
-        except asyncio.CancelledError:
-            pass
-        except Exception as exc:
-            self._log_error("Failed to cache me_id: %s", exc)
-
-    # ── Environment Filter (Gate 2) ───────────────────────────────────────
-
-    def _check_environment_filter(self, chat_kind: str) -> bool:
-        """
-        Gate 2: Check if the environment (chat type) is enabled.
-
-        Returns True if the environment is ENABLED (should process).
-        Returns False if the environment is DISABLED (should drop).
-
-        v3.1.8 (G2, revised): this used to take a raw `peer_id` and call
-        `_classify_peer()` internally. Callers now classify the peer
-        themselves ONCE and pass the resulting `chat_kind` string in —
-        see _on_reaction_update_impl / _on_edit_update_impl below. That
-        single classification is then threaded all the way through
-        _process_reaction_update() to _execute_command_directly(), which
-        previously repeated the exact same classification a second time
-        (via telethon_utils.resolve_id() + another _classify_peer() call)
-        purely to build MockEvent's is_private/is_group/is_channel flags.
-        Both computations always produced the same cached result under
-        the current code — no confirmed bug was ever found here — but
-        having two independent computations of the same fact was the only
-        structural point in the whole reaction pipeline where a future
-        change to either one could make them diverge. Threading a single
-        classification through removes that possibility by construction
-        and costs one fewer function call per reaction. No longer async —
-        this method now does no I/O at all, just a set-membership check.
-        """
-        if not chat_kind:
-            return False  # Unknown peer type — drop
-        return chat_kind in self._active_scopes
-
-    # ── Settings I/O ──────────────────────────────────────────────────────
-
-    def _ensure_settings_file(self) -> None:
-        if not self._settings_file.exists():
-            default_reactions = {"👌": "clear txt", "👍": "join"}
-            err = write_json_file_atomic(self._settings_file, default_reactions, indent=2)
-            if err is not None:
-                self._log_error("Failed to create reactions.json: %s", err)
-            else:
-                self._log_info("Created default reactions.json")
+    # ── Files ───────────────────────────────────────────────────────────────
 
     def _load_settings(self) -> None:
+        if not self._settings_file.exists():
+            err = write_json_file_atomic(self._settings_file, _DEFAULT_REACTIONS, indent=2)
+            if err is not None:
+                self._log_error("Failed to create reactions.json: %s", err)
         data, err = read_json_file(self._settings_file)
         if err is not None:
             self._log_error("Failed to load reactions.json: %s", err)
-            self._reactions = {}
-            return
-        if data is None:
-            self._reactions = {}
-            return
-        self._reactions = {str(k): str(v) for k, v in data.items()}
+            self._unreadable.add(self._settings_file)
+        self._reactions = {
+            normalize_emoji(str(k)): str(v) for k, v in (data or {}).items()
+        }
         self._log_info("Loaded %d reaction mappings", len(self._reactions))
 
-    def _save_settings(self) -> bool:
-        """
-        Atomically persist settings to disk via a temp-file + rename, so a
-        crash mid-write can never leave a truncated reactions.json.
-        """
-        err = write_json_file_atomic(self._settings_file, self._reactions, indent=2)
+    def _load_scope(self) -> None:
+        scopes, error = read_scope_file(self._scope_settings_file)
+        if error is not None:
+            self._log_error("Failed to load reaction_scope.json: %s", error)
+            self._unreadable.add(self._scope_settings_file)
+        elif scopes is None:
+            err = write_scope_file(self._scope_settings_file, DEFAULT_SCOPES)
+            if err is not None:
+                self._log_error("Failed to create reaction_scope.json: %s", err)
+        self._active_scopes = set(DEFAULT_SCOPES) if scopes is None else scopes
+
+    def _backup_if_unreadable(self, path) -> bool:
+        """Keep a copy of a file we could not read before replacing it."""
+        if path not in self._unreadable:
+            return True
+        backup = path.with_name(f"{path.name}.corrupt-{int(time.time())}")
+        try:
+            if path.exists():
+                shutil.copy2(path, backup)
+                self._log_warning("Unreadable %s backed up as %s", path.name, backup.name)
+        except OSError as exc:
+            self._log_error("Cannot back up %s, not overwriting it: %s", path.name, exc)
+            return False
+        self._unreadable.discard(path)
+        return True
+
+    def _save_settings(self, reactions: dict[str, str]) -> bool:
+        """Persist *reactions*; memory changes only if the write succeeded."""
+        if not self._backup_if_unreadable(self._settings_file):
+            return False
+        err = write_json_file_atomic(self._settings_file, reactions, indent=2)
         if err is not None:
             self._log_error("Failed to save reactions.json: %s", err)
             return False
+        self._reactions = reactions
         return True
 
-    # ── Scope settings I/O (v3.0.8) ─────────────────────────────────────────
-
-    def _ensure_scope_file(self) -> None:
-        if not self._scope_settings_file.exists():
-            default_data = {"active_scopes": sorted(self._DEFAULT_SCOPES)}
-            err = write_json_file_atomic(self._scope_settings_file, default_data, indent=2)
-            if err is not None:
-                self._log_error("Failed to create reaction_scope.json: %s", err)
-            else:
-                self._log_info("Created default reaction_scope.json (scope: bot)")
-
-    def _load_scope(self) -> None:
-        data, err = read_json_file(self._scope_settings_file)
-        if err is not None:
-            self._log_error("Failed to load reaction_scope.json: %s", err)
-            self._active_scopes = set(self._DEFAULT_SCOPES)
-            return
-        if data is None:
-            self._active_scopes = set(self._DEFAULT_SCOPES)
-            return
-
-        raw_scopes = data.get("active_scopes", [])
-        if not isinstance(raw_scopes, list):
-            self._log_warning("reaction_scope.json: 'active_scopes' is not a list — using default.")
-            self._active_scopes = set(self._DEFAULT_SCOPES)
-            return
-
-        # Silently drop any value that isn't currently valid (e.g. a stale
-        # value from a future/older format) rather than failing to load —
-        # same defensive spirit as _load_settings' str()-coercion above.
-        self._active_scopes = {v for v in raw_scopes if v in self.VALID_SCOPES}
-        self._log_info("Loaded reaction scope: %s", sorted(self._active_scopes) or "none")
-
-    def _save_scope(self) -> bool:
-        """Atomically persist the active scope set (see _save_settings)."""
-        data = {"active_scopes": sorted(self._active_scopes)}
-        err = write_json_file_atomic(self._scope_settings_file, data, indent=2)
+    def _save_scope(self, scopes: set[str]) -> bool:
+        if not self._backup_if_unreadable(self._scope_settings_file):
+            return False
+        err = write_scope_file(self._scope_settings_file, scopes)
         if err is not None:
             self._log_error("Failed to save reaction_scope.json: %s", err)
             return False
+        self._active_scopes = scopes
         return True
+
+    def _load_state(self) -> None:
+        data, err = read_json_file(self._state_file)
+        if err is not None:
+            self._log_warning("Ignoring unreadable reaction_state.json: %s", err)
+            return
+        for raw_key, emojis in (data or {}).items():
+            chat_id, msg_id = raw_key.split(":")
+            # State already in memory (reconnect) is newer than the file.
+            self._active_reactions.setdefault((int(chat_id), int(msg_id)), frozenset(emojis))
+
+    def _save_state(self) -> None:
+        data = {f"{c}:{m}": sorted(e) for (c, m), e in self._active_reactions.items()}
+        err = write_json_file_atomic(self._state_file, data)
+        if err is not None:
+            self._log_warning("Failed to save reaction_state.json: %s", err)
 
     # ── Command handler ───────────────────────────────────────────────────
 
@@ -436,11 +283,6 @@ class ReactionCommands(Module):
         if cmd == "reactions":
             await self._cmd_list(event)
         elif cmd == "reaction":
-            # v3.2.2 (B-20): a bare `reaction` (no sub-command) used to fall
-            # through EVERY branch below and produce NO output at all — a
-            # silent no-op for a command the user had just typed. It now
-            # shows the usage, like every other malformed invocation in this
-            # project does.
             if len(parts) > 1:
                 subcmd = parts[1].split(maxsplit=1)
                 if subcmd[0].lower() == "add" and len(subcmd) > 1:
@@ -470,8 +312,6 @@ class ReactionCommands(Module):
         )
 
     async def _cmd_list(self, event) -> None:
-        # v3.1.9: liveness footer shown regardless of which branch runs
-        # below — see _format_liveness_line() for what it reports and why.
         liveness = self._format_liveness_line()
 
         if not self._reactions:
@@ -507,16 +347,27 @@ class ReactionCommands(Module):
             )
             return
 
-        emoji = parts[0].strip()
+        emoji = normalize_emoji(parts[0])
         command = parts[1].strip()
+        entities = getattr(event.message, "entities", None) or []
 
-        if not emoji or not command:
-            await self._safe_edit(event, "❌ emoji و command نمی‌توانند خالی باشند.")
+        if any(isinstance(e, MessageEntityCustomEmoji) for e in entities):
+            await self._safe_edit(event, "❌ ایموجی سفارشی (Premium) پشتیبانی نمی‌شود.")
             return
 
-        self._reactions[emoji] = command
+        if not emoji or emoji.isascii():
+            await self._safe_edit(event, f"❌ `{parts[0]}` یک ایموجی نیست.")
+            return
 
-        if self._save_settings():
+        if not is_valid_command(command):
+            await self._safe_edit(
+                event,
+                f"❌ دستور نامعتبر: `{command}`\n\n"
+                f"**دستورهای قابل استفاده:** {', '.join(f'`{c}`' for c in COMMANDS)}"
+            )
+            return
+
+        if self._save_settings({**self._reactions, emoji: command}):
             await self._safe_edit(
                 event,
                 f"✅ **Reaction اضافه شد!**\n\n"
@@ -524,9 +375,10 @@ class ReactionCommands(Module):
                 f"💡 حالا روی هر پیامی که `{emoji}` react کنید، `{command}` اجرا می‌شود."
             )
         else:
-            await self._safe_edit(event, "❌ خطا در ذخیره تنظیمات.")
+            await self._safe_edit(event, _SAVE_FAILED)
 
     async def _cmd_remove(self, event, emoji: str) -> None:
+        emoji = normalize_emoji(emoji)
         if emoji not in self._reactions:
             await self._safe_edit(
                 event,
@@ -535,33 +387,34 @@ class ReactionCommands(Module):
             )
             return
 
-        command = self._reactions.pop(emoji)
+        remaining = dict(self._reactions)
+        command = remaining.pop(emoji)
 
-        if self._save_settings():
+        if self._save_settings(remaining):
             await self._safe_edit(
                 event,
                 f"✅ **Reaction حذف شد!**\n\n"
                 f"• `{emoji}` → `{command}`"
             )
         else:
-            await self._safe_edit(event, "❌ خطا در ذخیره تنظیمات.")
+            await self._safe_edit(event, _SAVE_FAILED)
 
     async def _cmd_clear(self, event) -> None:
-        if not self._reactions:
+        # An unreadable file also shows as empty; `clear` may still reset it.
+        if not self._reactions and self._settings_file not in self._unreadable:
             await self._safe_edit(event, "ℹ️ هیچ reaction ای برای حذف وجود ندارد.")
             return
 
         count = len(self._reactions)
-        self._reactions.clear()
 
-        if self._save_settings():
+        if self._save_settings({}):
             await self._safe_edit(
                 event,
                 f"✅ **همه reaction ها پاک شدند!**\n\n"
                 f"📊 تعداد حذف‌شده: {count}"
             )
         else:
-            await self._safe_edit(event, "❌ خطا در ذخیره تنظیمات.")
+            await self._safe_edit(event, _SAVE_FAILED)
 
     async def _cmd_scope(self, event, arg: str) -> None:
         """
@@ -577,7 +430,7 @@ class ReactionCommands(Module):
             await self._safe_edit(
                 event,
                 "📋 **Scope فعال ری‌اکشن‌ها:**\n\n"
-                f"{self._format_scope_lines()}\n\n"
+                f"{format_scope_lines(self._active_scopes)}\n\n"
                 "💡 برای تغییر: `.reaction_scope <private|bot|group|channel|all|none>`"
             )
             return
@@ -585,14 +438,11 @@ class ReactionCommands(Module):
         value = arg.lower()
 
         if value == "all":
-            self._active_scopes = set(self.VALID_SCOPES)
+            scopes = set(VALID_SCOPES)
         elif value == "none":
-            self._active_scopes = set()
-        elif value in self.VALID_SCOPES:
-            if value in self._active_scopes:
-                self._active_scopes.discard(value)
-            else:
-                self._active_scopes.add(value)
+            scopes = set()
+        elif value in VALID_SCOPES:
+            scopes = self._active_scopes ^ {value}
         else:
             await self._safe_edit(
                 event,
@@ -601,36 +451,22 @@ class ReactionCommands(Module):
             )
             return
 
-        if self._save_scope():
+        if self._save_scope(scopes):
             await self._safe_edit(
                 event,
                 "✅ **Scope به‌روزرسانی شد!**\n\n"
-                f"{self._format_scope_lines()}"
+                f"{format_scope_lines(self._active_scopes)}"
             )
         else:
-            await self._safe_edit(event, "❌ خطا در ذخیره تنظیمات scope.")
+            await self._safe_edit(event, _SAVE_FAILED)
 
-    def _format_scope_lines(self) -> str:
-        return format_scope_lines(self._active_scopes)
-    # ── Peer classification (v3.0.8) ────────────────────────────────────────
+    # ── Peer classification ───────────────────────────────────────────────
 
     async def _classify_peer(self, peer_id, client: TelegramClient) -> str:
         """
-        Classify a peer into one of the four scope buckets: "private",
-        "bot", "group", "channel". Returns "" if the peer type is
-        unrecognized (caller should treat that as "drop").
-
-        - PeerUser: "bot" or "private", via the existing bot/user cache
-          (unchanged from the pre-v3.0.8 _check_environment_filter logic).
-        - PeerChat: always "group" (legacy basic groups are unambiguous).
-        - PeerChannel: "group" if the channel is a supergroup/megagroup,
-          "channel" if it's a broadcast channel — resolved via
-          client.get_entity() on first sight per channel_id, then cached
-          (same shape as the bot/user cache; see _channel_megagroup_cache
-          in __init__). A transient lookup failure is NOT cached — same
-          reasoning as the existing bot/user classification fallback
-          below — and defaults to "channel" (the more restrictive,
-          off-by-default bucket) rather than guessing "group".
+        "private", "bot", "group" (basic group or supergroup), "channel"
+        (broadcast), or "" for an unknown peer type. Failed lookups are
+        not cached and fall back to "private" / "channel".
         """
         if isinstance(peer_id, PeerUser):
             user_id = peer_id.user_id
@@ -661,413 +497,123 @@ class ReactionCommands(Module):
 
         return ""
 
-    # ── Method 1: UpdateMessageReactions (Primary Push Route) ─────────────
+    # ── Update routes ─────────────────────────────────────────────────────
 
-    async def _on_reaction_update(self, event) -> None:
-        """
-        Handle UpdateMessageReactions — the primary push route.
-
-        v3.0.12: this is now a thin try/except wrapper around
-        _on_reaction_update_impl(). Telethon's own docs note that
-        exceptions raised inside event-handler callbacks are hidden by
-        default unless the caller has separately configured logging for
-        Telethon's internal logger — which means a bug inside this handler
-        could previously produce *zero* log output anywhere, matching Task
-        2B's "not even a debug log" symptom exactly. This wrapper logs via
-        this project's own logger unconditionally, regardless of how
-        Telethon's logging is configured elsewhere, so that failure mode
-        can never be silent again.
-        """
+    async def _on_reaction_update(self, update) -> None:
+        """UpdateMessageReactions — the primary route."""
+        # Telethon hides handler exceptions by default, so log them here.
         try:
-            await self._on_reaction_update_impl(event)
+            await self._process_reaction_update(
+                telethon_utils.get_peer_id(update.peer), update.peer,
+                update.msg_id, update.reactions,
+            )
         except Exception as exc:
             self._log_error("Unhandled error in _on_reaction_update: %s", exc)
 
-    async def _on_reaction_update_impl(self, event) -> None:
-        """
-        Handle UpdateMessageReactions — the primary push route.
-
-        BUG FIX (v3.0.2): this used to read `event.peer_id` and
-        `event.chat_id`. Neither exists on the raw UpdateMessageReactions
-        update — its actual fields (confirmed against the Telethon
-        library's own type definition) are `peer`, `msg_id`, `reactions`,
-        `top_msg_id`, `saved_peer_id`. Reading the wrong names meant both
-        always evaluated to None via getattr's default, and this handler
-        always hit an early `return` — it never processed a single
-        reaction, silently, the entire time. All detection was actually
-        coming from Method 2 alone.
-
-        Now reads the update's real fields directly: `event.peer` (the
-        chat, converted to the standard chat_id integer via Telethon's own
-        get_peer_id() — a pure local computation, no network call) and
-        `event.reactions` (the reaction data itself, already attached to
-        the update — no need to re-fetch the message via get_messages()
-        the way the old, broken code path did on top of its two attribute
-        bugs). This removes the one unconditional extra API round-trip
-        from the hot path entirely, on top of making it functional.
-
-        Applies Funnel Architecture:
-        Gate 1: Post-Startup check (_is_ready)
-        Gate 2: Environment filter (peer type)
-        Gate 3: Self-Only filter (recent_reactions)
-        Gate 4: Mapping filter (emoji in _reactions)
-        Gate 5: Reaction-state tracking (_active_reactions)
-        Gate 5b: Per-trigger cooldown (_last_fired) — v3.0.12
-        """
-        # Gate 1: Post-Startup Filter
-        if not self._is_ready:
-            return
-
-        if not self._reactions or self._me_id is None:
-            return
-
-        client = self._client
-        if client is None:
-            # teardown() has already run on this instance (hot-reload race);
-            # there is nothing safe left to operate on.
-            return
-
-        peer = getattr(event, 'peer', None)
-        if peer is None:
-            return
-
-        # v3.1.8 (G2, revised): classify the peer exactly once here, then
-        # thread the result through both Gate 2's check and the downstream
-        # _process_reaction_update() → _execute_command_directly() call,
-        # instead of letting each of those independently reclassify the
-        # same peer later. See _check_environment_filter's docstring.
-        chat_kind = await self._classify_peer(peer, client)
-
-        # Gate 2: Environment Filter
-        if not self._check_environment_filter(chat_kind):
-            return
-
-        msg_id = getattr(event, 'msg_id', None)
-        if msg_id is None:
-            return
-
-        reactions = getattr(event, 'reactions', None)
-        chat_id = telethon_utils.get_peer_id(peer)
-
-        await self._process_reaction_update(chat_id, msg_id, reactions, chat_kind=chat_kind)
-
-    # ── Method 2: UpdateEditMessage (Secondary Push Route) ────────────────
-
-    async def _on_edit_update(self, event) -> None:
-        """
-        Handle UpdateEditMessage — secondary push route.
-
-        v3.0.12: thin try/except wrapper around _on_edit_update_impl() —
-        see _on_reaction_update's wrapper docstring for why this matters
-        (Telethon hides handler exceptions by default).
-        """
+    async def _on_edit_update(self, update) -> None:
+        """UpdateEditMessage — Telegram sometimes reports reactions this way."""
         try:
-            await self._on_edit_update_impl(event)
+            message = update.message
+            reactions = getattr(message, "reactions", None)
+            if reactions is not None:
+                await self._process_reaction_update(
+                    telethon_utils.get_peer_id(message.peer_id), message.peer_id,
+                    message.id, reactions,
+                )
         except Exception as exc:
             self._log_error("Unhandled error in _on_edit_update: %s", exc)
 
-    async def _on_edit_update_impl(self, event) -> None:
-        """
-        Handle UpdateEditMessage — secondary push route.
+    # ── Funnel ────────────────────────────────────────────────────────────
 
-        Telegram sometimes sends UpdateEditMessage instead of
-        UpdateMessageReactions when reactions change.
-
-        Only processes if message.reactions exists in the payload.
-        """
-        # Gate 1: Post-Startup Filter
-        if not self._is_ready:
-            return
-
-        if not self._reactions or self._me_id is None:
-            return
-
+    async def _process_reaction_update(self, chat_id: int, peer, msg_id: int, reactions) -> None:
         client = self._client
-        if client is None:
+        if not self._is_ready or client is None:
             return
 
-        message = getattr(event, 'message', None)
-        if not message:
+        # A `min` snapshot lacks your own reaction: it says nothing about it.
+        if not isinstance(reactions, MessageReactions) or reactions.min:
             return
 
-        # Only process if reactions exist in the payload
-        if not hasattr(message, 'reactions') or not message.reactions:
-            return
-
-        # Extract peer_id from message
-        peer_id = getattr(message, 'peer_id', None)
-        if peer_id is None:
-            # peer_id was missing on the message itself. We cannot safely
-            # assume PeerUser here — the chat could just as easily be a
-            # channel or basic group, and wrapping a channel/group ID in
-            # PeerUser would make the environment filter misclassify it.
-            # Resolve the real peer type via the client instead.
-            chat_id = getattr(message, 'chat_id', None)
-            if chat_id is None:
-                return
-            try:
-                entity = await client.get_entity(chat_id)
-            except Exception:
-                return
-            if getattr(entity, 'broadcast', False) or getattr(entity, 'megagroup', False):
-                peer_id = PeerChannel(chat_id)
-            elif hasattr(entity, 'participants_count') and not hasattr(entity, 'access_hash'):
-                # Basic Chat objects don't carry access_hash; Channels do.
-                peer_id = PeerChat(chat_id)
-            else:
-                peer_id = PeerUser(chat_id)
-
-        if peer_id is None:
-            return
-
-        # v3.1.8 (G2, revised): classify the peer exactly once here, then
-        # thread the result through both Gate 2's check and the downstream
-        # call — same pattern as Method 1 above. See
-        # _check_environment_filter's docstring for the full rationale.
-        chat_kind = await self._classify_peer(peer_id, client)
-
-        # Gate 2: Environment Filter
-        if not self._check_environment_filter(chat_kind):
-            return
-
-        # Method 2 already has the full Message, so pass it through as
-        # target_msg — commands that need the actual message content
-        # (join/left/info/whois) then skip the lazy re-fetch in
-        # _execute_command_directly() entirely, same as before.
-        await self._process_reaction_update(
-            message.chat_id, message.id, message.reactions,
-            target_msg=message, chat_kind=chat_kind,
-        )
-
-    # ── Core Reaction Processing (Gates 3-5) ──────────────────────────────
-
-    async def _process_reaction_update(
-        self,
-        chat_id: int,
-        msg_id: int,
-        reactions,
-        target_msg: Message | None = None,
-        chat_kind: str = "",
-    ) -> None:
-        """
-        Process a reaction-state snapshot for one message.
-
-        v3.1.8 (G2, revised): `chat_kind` is the classification already
-        computed once by the caller (Method 1 or Method 2), passed through
-        unchanged to _execute_command_directly() below — see
-        _check_environment_filter's docstring for why this replaced a
-        second, independent classification that used to happen there.
-
-        Takes the reactions data directly (chat_id/msg_id/reactions) rather
-        than a full Message object, since Method 1 no longer fetches one
-        (see _on_reaction_update's docstring). `target_msg` is the actual
-        Message when the caller already has one (Method 2 always does;
-        Method 1 never does) — passed straight through to
-        _execute_command_directly(), which only fetches it lazily itself if
-        the specific triggered command actually needs message content.
-
-        Applies Gates 3-5 of the Funnel:
-        Gate 3: Self-Only filter (check recent_reactions for self._me_id)
-        Gate 4: Mapping filter (emoji in self._reactions)
-        Gate 5: Reaction-state tracking (rising-edge trigger; see module
-                docstring's "Reaction state tracking" section)
-        """
-        if reactions is None or not isinstance(reactions, MessageReactions):
-            return
-
-        # v3.1.9: liveness pulse for _format_liveness_line() — marks that a
-        # genuine reaction-state snapshot reached this deep into the
-        # funnel, regardless of whether Gates 3-5 below end up triggering
-        # a command. See _last_event_at's definition in __init__.
         self._last_event_at = time.monotonic()
 
-        recent_reactions = getattr(reactions, 'recent_reactions', None) or []
-
-        # Gate 3: Self-Only Filter — the set of emojis I have reacted with
-        # on this message *right now*, per this update.
-        current_self_emojis: set[str] = set()
-
-        for recent in recent_reactions:
-            peer_id = getattr(recent, 'peer_id', None)
-            if not peer_id or not isinstance(peer_id, PeerUser):
-                continue
-
-            user_id = getattr(peer_id, 'user_id', None)
-            if user_id != self._me_id:
-                continue
-
-            recent_reaction = getattr(recent, 'reaction', None)
-            if not recent_reaction or not isinstance(recent_reaction, ReactionEmoji):
-                continue
-
-            emoji_str = getattr(recent_reaction, 'emoticon', None)
-            if emoji_str:
-                current_self_emojis.add(emoji_str)
-
-        # Gate 5: compare against what we last knew for this message, and
-        # only the emojis that are newly present count as a trigger. This
-        # is a rising-edge check, not a permanent "have I ever seen this"
-        # check — a redundant re-delivery of the SAME current state (e.g.
-        # both Method 1 and Method 2 firing for one underlying change)
-        # produces an empty `newly_added` and does nothing, same
-        # duplicate-prevention guarantee as before.
+        # State is updated before any await, so two updates for one change
+        # cannot both see it as new.
+        own = _own_reactions(reactions)
         key = (chat_id, msg_id)
-        previous_self_emojis = self._active_reactions.get(key, frozenset())
-        newly_added = current_self_emojis - previous_self_emojis
+        newly_added = own.keys() - self._active_reactions.get(key, frozenset())
+        self._remember_reaction_state(key, frozenset(own))
 
-        # Update tracked state to match current reality. Doing this
-        # unconditionally (including clearing it when current_self_emojis
-        # is empty) is the actual v3.0.2 fix for "changing or re-adding a
-        # reaction doesn't retrigger": a message this account no longer has
-        # a reaction on is forgotten entirely, so reacting with the same
-        # emoji again later is correctly treated as new, not as something
-        # already "used up" by the old permanent record.
-        #
-        # Theoretical edge case worth knowing about: Telegram truncates
-        # `recent_reactions` to a limited "recent" list for messages with
-        # many distinct reactors, so on a very popular message your own
-        # entry could in principle fall out of that window and look like
-        # "no reaction" here even though it's still technically active.
-        # Not a concern for this bot's normal use (your own messages, small
-        # group/DM chats) but noted for completeness.
-        if current_self_emojis:
-            self._remember_reaction_state(key, current_self_emojis)
-        elif key in self._active_reactions:
-            del self._active_reactions[key]
-
-        if not newly_added:
+        triggers = []
+        for emoji in newly_added:
+            if emoji not in self._reactions:
+                continue
+            added = own[emoji]
+            if added is not None and added.timestamp() < self._started_at - _STALE_REACTION_MARGIN_SECONDS:
+                self._log_debug("Old reaction ignored: chat=%d, msg=%d", chat_id, msg_id)
+                continue
+            triggers.append(emoji)
+        if not triggers:
             return
 
-        # Gate 4: Mapping filter + execute
-        for emoji_str in newly_added:
-            if emoji_str not in self._reactions:
+        chat_kind = await self._classify_peer(peer, client)
+        if chat_kind not in self._active_scopes:
+            return
+
+        for emoji in triggers:
+            command = self._reactions.get(emoji)
+            if command is None:
                 continue
 
-            # Gate 5b (v3.0.12): per-trigger cooldown. Gate 5 above is a
-            # pure state-comparison rising-edge check — it deliberately
-            # allows a genuine remove-then-re-add of the same emoji to
-            # fire again, which is correct for a deliberate re-trigger
-            # minutes later, but looks identical to a rapid double-tap /
-            # flicker seconds later. This gate suppresses an identical
-            # (chat_id, msg_id, emoji) trigger for _REACTION_COOLDOWN_SECONDS
-            # after it last actually fired, without affecting a different
-            # emoji on the same message or the same emoji on a different
-            # message (both use a different key and are unaffected).
-            cooldown_key = (chat_id, msg_id, emoji_str)
+            cooldown_key = (chat_id, msg_id, emoji)
             now = time.monotonic()
-            last_fired = self._last_fired.get(cooldown_key)
-            if last_fired is not None and (now - last_fired) < _REACTION_COOLDOWN_SECONDS:
-                self._log_debug(
-                    "⏳ Cooldown active, skipping: emoji=%s, chat=%d, msg=%d "
-                    "(%.1fs remaining)",
-                    emoji_str, chat_id, msg_id,
-                    _REACTION_COOLDOWN_SECONDS - (now - last_fired),
-                )
+            last = self._last_fired.get(cooldown_key)
+            if last is not None and now - last < _REACTION_COOLDOWN_SECONDS:
+                self._log_debug("Cooldown active: emoji=%s, chat=%d, msg=%d", emoji, chat_id, msg_id)
                 continue
             self._remember_last_fired(cooldown_key, now)
 
-            command_text = self._reactions[emoji_str]
-
-            # v3.1.8 (G7): observability instrumentation. Previously this
-            # log line showed emoji/chat/msg/action but not chat_kind, so
-            # diagnosing a reaction-triggered command that behaved
-            # differently than expected required guesswork about how the
-            # chat was classified. Now the exact classification used to
-            # build MockEvent's is_private/is_group/is_channel flags is
-            # visible right alongside the emoji and the resolved command
-            # text — if a report of "limited deletion via reaction" comes
-            # in again, this single log line (plus clearer.py's own G7
-            # instrumentation) shows immediately whether it was a
-            # classification issue (chat_kind wrong) or simply that this
-            # particular emoji is mapped to a more restrictive command
-            # (e.g. `clear self` vs `clear all`) than the user expected.
             self._log_debug(
-                "✅ Reaction detected: emoji=%s, chat=%d, msg=%d, action=%s, chat_kind=%s",
-                emoji_str, chat_id, msg_id, command_text, chat_kind
+                "Reaction detected: emoji=%s, chat=%d, msg=%d, action=%s, chat_kind=%s",
+                emoji, chat_id, msg_id, command, chat_kind,
             )
 
-            # Execute command DIRECTLY
             try:
-                await self._execute_command_directly(
-                    chat_id, msg_id, command_text, target_msg, chat_kind=chat_kind
-                )
+                await self._execute_command_directly(chat_id, msg_id, command, chat_kind)
             except Exception as exc:
                 self._log_error("Failed to execute command: %s", exc)
 
-    def _remember_reaction_state(self, key: tuple[int, int], emojis: set[str]) -> None:
-        """
-        Record *emojis* as the current known reaction state for *key*, and
-        evict the oldest tracked messages in a batch if the total count
-        exceeds `_MAX_TRACKED_MESSAGES` — same oldest-first, evict-to-half
-        pattern the old `_processed` set used, just keyed per-message
-        instead of per-message-per-emoji (so it naturally holds far fewer
-        entries for the same usage pattern). Plain dicts preserve insertion
-        order in Python 3.7+, so no separate ordering list is needed the
-        way the old design required.
-        """
-        is_new_key = key not in self._active_reactions
-        self._active_reactions[key] = frozenset(emojis)
-
-        if is_new_key and len(self._active_reactions) > _MAX_TRACKED_MESSAGES:
-            overflow = len(self._active_reactions) - (_MAX_TRACKED_MESSAGES // 2)
-            for old_key in list(self._active_reactions.keys())[:overflow]:
-                del self._active_reactions[old_key]
+    def _remember_reaction_state(self, key: tuple[int, int], emojis: frozenset[str]) -> None:
+        """Store (or forget, when empty) your reactions on a message and persist."""
+        if self._active_reactions.get(key, frozenset()) == emojis:
+            return
+        if emojis:
+            self._active_reactions[key] = emojis
+            if len(self._active_reactions) > _MAX_TRACKED_MESSAGES:
+                overflow = len(self._active_reactions) - _MAX_TRACKED_MESSAGES // 2
+                for old_key in list(self._active_reactions)[:overflow]:
+                    del self._active_reactions[old_key]
+        else:
+            del self._active_reactions[key]
+        self._save_state()
 
     def _remember_last_fired(self, key: tuple[int, int, str], when: float) -> None:
-        """
-        Record *when* (a time.monotonic() timestamp) as the last-fired time
-        for the (chat_id, msg_id, emoji) cooldown *key* — see
-        _REACTION_COOLDOWN_SECONDS / Gate 5b — and evict the oldest tracked
-        cooldown entries in a batch if the total count exceeds
-        `_MAX_TRACKED_COOLDOWNS`, same oldest-first, evict-to-half pattern
-        as `_remember_reaction_state`.
-        """
-        is_new_key = key not in self._last_fired
         self._last_fired[key] = when
-
-        if is_new_key and len(self._last_fired) > _MAX_TRACKED_COOLDOWNS:
-            overflow = len(self._last_fired) - (_MAX_TRACKED_COOLDOWNS // 2)
-            for old_key in list(self._last_fired.keys())[:overflow]:
+        if len(self._last_fired) > _MAX_TRACKED_COOLDOWNS:
+            overflow = len(self._last_fired) - _MAX_TRACKED_COOLDOWNS // 2
+            for old_key in list(self._last_fired)[:overflow]:
                 del self._last_fired[old_key]
 
     # ── Direct command execution ──────────────────────────────────────────
 
     async def _execute_command_directly(
-        self,
-        chat_id: int,
-        target_msg_id: int,
-        command_text: str,
-        target_msg: Message | None = None,
-        chat_kind: str = "",
+        self, chat_id: int, target_msg_id: int, command_text: str, chat_kind: str,
     ) -> None:
         """
-        Execute a command by directly invoking the target module's handler.
-        Uses a MockEvent (modules/_infra/bridge.py) that is fully compatible with
-        clearer.py, join_left.py, info_handler.py, and whois_handler.py.
+        Call the target module's handler with a MockEvent.
 
-        If the command cannot be run, a notice goes to Saved Messages. The
-        command text is never posted to the chat: Telethon does not deliver
-        a client's own sent messages to its handlers, so it would not run.
-
-        v3.1.8 (G2, revised): `chat_kind` is now a parameter, expected to be
-        the classification already computed once by the caller
-        (_on_reaction_update_impl / _on_edit_update_impl, via
-        _process_reaction_update) at the same point where Gate 2's
-        environment filter was checked. This replaced a second, independent
-        computation that used to happen right here — telethon_utils
-        .resolve_id(chat_id) followed by another _classify_peer() call —
-        purely to rebuild the exact same fact that had already been
-        established a few lines earlier in the call chain. No divergence
-        between the two was ever confirmed, but having two separate
-        computations of one fact was the only structural point in the
-        whole reaction pipeline where a future change to either could make
-        them disagree; threading a single value through removes that
-        possibility by construction and is also one fewer function call
-        (and, on a cache miss, one fewer potential client.get_entity()
-        call) per reaction. If `chat_kind` is not supplied (empty string —
-        e.g. a future caller that doesn't yet have it), this method falls
-        back to the original resolve_id()+_classify_peer() computation so
-        behavior is unchanged for any such caller.
+        If that is impossible, a notice goes to Saved Messages. The command
+        is never posted to the chat: a client's own sent messages are not
+        delivered to its handlers, so it would not run.
         """
         try:
             loader = self.context.loader_registry.get(self.cfg.index)
@@ -1084,103 +630,39 @@ class ReactionCommands(Module):
             self._log_warning("Client not connected")
             return
 
-        command_parts = command_text.strip().split()
-        if not command_parts:
+        parts = command_text.split()
+        if not parts:
             return
 
-        command_name = command_parts[0].lower()
-        self._log_debug("Executing directly: %s", command_text)
+        target = COMMANDS.get(parts[0].lower())
+        instance = loader.get_module(target.module) if target else None
+        if instance is None:
+            await self._notify_not_executed(
+                client, command_text, "دستور پشتیبانی نمی‌شود یا ماژول آن غیرفعال است."
+            )
+            return
 
-        # v3.1.8 (G2, revised): use the already-computed chat_kind passed
-        # in by the caller. Only recompute (defensive fallback) if it was
-        # not supplied at all — this preserves the pre-v3.1.8 behavior for
-        # any hypothetical caller that doesn't yet thread chat_kind through.
-        if not chat_kind:
-            real_id, peer_cls = telethon_utils.resolve_id(chat_id)
-            chat_kind = await self._classify_peer(peer_cls(real_id), client)
-
-        mock_is_private = chat_kind in ("private", "bot")
-
-        # ── clear (compatible with clearer.py) ────────────────────────────
-        if command_name == "clear":
-            clearer_instance = loader.get_module("clearer")
-            if clearer_instance is not None:
-                try:
-                    mock_event = MockEvent(
-                        client, chat_id, target_msg_id, command_text,
-                        is_private=mock_is_private,
+        try:
+            message = None
+            if target.needs_message:
+                message = await client.get_messages(chat_id, ids=target_msg_id)
+                if message is None:
+                    await self._notify_not_executed(
+                        client, command_text, "پیام ری‌اکشن‌خورده در دسترس نیست."
                     )
-                    await clearer_instance._on_command(mock_event)
-                    self._log_debug("✅ Invoked clearer directly")
                     return
-                except Exception as exc:
-                    self._log_error("Direct clearer invocation failed: %s", exc)
+            event = MockEvent(
+                client, chat_id, target_msg_id, command_text,
+                target_msg=message, is_private=chat_kind in ("private", "bot"),
+            )
+            await getattr(instance, target.method)(event)
+        except Exception as exc:
+            self._log_error("Direct %s invocation failed: %s", target.module, exc)
+            await self._notify_not_executed(client, command_text, "اجرا با خطا مواجه شد (جزئیات در لاگ).")
 
-        # ── join / left (compatible with join_left.py) ────────────────────
-        elif command_name in ("join", "left"):
-            join_left_instance = loader.get_module("join_left")
-            if join_left_instance is not None:
-                try:
-                    # Fetch the target message if not already provided
-                    if target_msg is None:
-                        target_msg = await client.get_messages(chat_id, ids=target_msg_id)
-
-                    mock_event = MockEvent(
-                        client, chat_id, target_msg_id, command_text,
-                        target_msg=target_msg,
-                        is_private=mock_is_private,
-                    )
-                    # Call _dispatch which routes to _handle_join or _handle_left
-                    await join_left_instance._dispatch(mock_event)
-                    self._log_debug("✅ Invoked join_left.%s directly", command_name)
-                    return
-                except Exception as exc:
-                    self._log_error("Direct join_left invocation failed: %s", exc)
-
-        # ── info (compatible with info_handler.py) ────────────────────────
-        elif command_name == "info":
-            info_instance = loader.get_module("info_handler")
-            if info_instance is not None:
-                try:
-                    if target_msg is None:
-                        target_msg = await client.get_messages(chat_id, ids=target_msg_id)
-                    mock_event = MockEvent(
-                        client, chat_id, target_msg_id, command_text,
-                        target_msg=target_msg,
-                        is_private=mock_is_private,
-                    )
-                    await info_instance._on_command(mock_event)
-                    self._log_debug("✅ Invoked info_handler directly")
-                    return
-                except Exception as exc:
-                    self._log_error("Direct info_handler invocation failed: %s", exc)
-
-        # ── whois (compatible with whois_handler.py) ──────────────────────
-        elif command_name == "whois":
-            whois_instance = loader.get_module("whois_handler")
-            if whois_instance is not None:
-                try:
-                    if target_msg is None:
-                        target_msg = await client.get_messages(chat_id, ids=target_msg_id)
-                    mock_event = MockEvent(
-                        client, chat_id, target_msg_id, command_text,
-                        target_msg=target_msg,
-                        is_private=mock_is_private,
-                    )
-                    await whois_instance._on_command(mock_event)
-                    self._log_debug("✅ Invoked whois_handler directly")
-                    return
-                except Exception as exc:
-                    self._log_error("Direct whois_handler invocation failed: %s", exc)
-
-        # ── Not executed: tell the owner privately ─────────────────────────
+    async def _notify_not_executed(self, client: TelegramClient, command_text: str, reason: str) -> None:
         self._log_warning("Reaction command not executed: '%s'", command_text)
         try:
-            await client.send_message(
-                "me",
-                f"⚠️ دستور ری‌اکشن اجرا نشد: `{command_text}`\n"
-                "ماژول غیرفعال است، دستور پشتیبانی نمی‌شود یا اجرا خطا داده است "
-                "(جزئیات در لاگ).",
-            )
+            await client.send_message("me", f"⚠️ دستور ری‌اکشن اجرا نشد: `{command_text}`\n{reason}")
         except Exception as exc:
             self._log_error("Failed to send notice: %s", exc)
