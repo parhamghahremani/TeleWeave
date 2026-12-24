@@ -1,6 +1,6 @@
 """
 Userbot/modules/packages/auto_clearer
-════════════════════════════════════════════════════════════════
+═════════════════════════════════════════════════════════════════
 Auto-clear — delete bot messages by type and scope.
 
 Layout
@@ -16,20 +16,12 @@ loader discovers the package through this ``__init__.py``.
 The metadata lives in ``info.py`` (data only, no imports), and is
 copied onto the class below — because ``help_handler.py`` and
 ``core/loader.py`` read it off the *instance*.
-════════════════════════════════════════════════════════════════
+═════════════════════════════════════════════════════════════════
 """
 from __future__ import annotations
 
 from Userbot.core.context import ModuleContext
 from Userbot.modules._infra.base import Module
-from Userbot.modules.packages.auto_clearer.filters import (
-    _DEFAULT,
-    _SCOPES,
-    _TYPES,
-    _default_entry,
-    _message_matches_filter,
-    _scope_matches,
-)
 from Userbot.modules.packages.auto_clearer.handlers import AutoClearer
 from Userbot.modules.packages.auto_clearer.info import (
     category,
@@ -62,10 +54,4 @@ __all__ = [
     "desc",
     "help_text",
     "help_extra",
-    "_DEFAULT",
-    "_SCOPES",
-    "_TYPES",
-    "_default_entry",
-    "_message_matches_filter",
-    "_scope_matches",
 ]

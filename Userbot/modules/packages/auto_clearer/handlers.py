@@ -1,18 +1,20 @@
 """
 Userbot/modules/packages/auto_clearer/handlers.py
-════════════════════════════════════════════════════════════════
+═════════════════════════════════════════════════════════════════
 The AutoClearer module class — the auto-delete filter and the commands.
 
-Holds the global settings, the per-bot overrides, the entity cache and
-the bot-detection cache.
+Settings precedence: the global settings apply to every bot, except for
+the types a bot explicitly overrides. An override stays until
+``autoclear reset`` is used in that bot's chat.
 
-v3.2.5: the type filters and the scope rules moved to ``filters.py``,
-and the help texts to ``info.py``.
-════════════════════════════════════════════════════════════════
+The type filters and scope rules live in ``filters.py``, the help texts
+and metadata in ``info.py``.
+═════════════════════════════════════════════════════════════════
 """
 from __future__ import annotations
 
 import asyncio
+import shutil
 import time
 
 from telethon import TelegramClient, events
@@ -20,10 +22,13 @@ from telethon.tl.types import User
 from telethon.utils import get_display_name
 
 from Userbot.core.context import ModuleContext
-from Userbot.core.logging_setup import get_logger
 from Userbot.helpers.utils import (
+    FILTER_TYPES,
+    FLOOD_ERRORS,
     MESSAGE_TYPES,
     batch_delete,
+    classify_message,
+    flood_seconds,
     read_json_file,
     safe_delete,
     write_json_file_atomic,
@@ -32,297 +37,195 @@ from Userbot.modules._infra.base import Module
 from Userbot.modules.packages.auto_clearer.filters import (
     _DEFAULT,
     _SCOPES,
-    _TYPES,
     _default_entry,
-    _message_matches_filter,
-    _scope_matches,
+    _matching_filter,
 )
 
-# Module-level logger — the free functions in filters.py have no
-# `self._log` to write to.
-log = get_logger(__name__)
+_SETTINGS_VERSION = 2
+_ENTITY_TTL = 3600.0          # successful entity lookups
+_ENTITY_FAIL_TTL = 60.0       # failed lookups
+_SCAN_FLOOD_RETRIES = 3
+_STATUS_CHUNK = 3500
 
-# Bot detection cache TTL (1 hour)
-_BOT_CACHE_TTL = 3600.0
+_TYPE_LIST = "`file`, `vid`, `pic`, `link`, `txt`, `media`, `other`"
+_TYPE_LABELS = {
+    "file":  "فایل",
+    "vid":   "ویدیو",
+    "pic":   "عکس",
+    "link":  "لینک",
+    "txt":   "متن",
+    "media": "رسانه (عکس+ویدیو+فایل)",
+    "other": "سایر (استیکر/ویس/نظرسنجی/...)",
+}
+_SCOPE_LABELS = {1: "بات", 2: "شما", 3: "هر دو"}
+_NOT_SAVED = "\n⚠️ تنظیم روی دیسک ذخیره نشد و بعد از راه‌اندازی مجدد از بین می‌رود."
 
 
-# ── Module ───────────────────────────────────────────────────────────────────
+def _is_command(text: str) -> bool:
+    parts = text.split(maxsplit=1)
+    return bool(parts) and parts[0].lower() == "autoclear"
+
+
+def _parse_entry(raw) -> dict:
+    """Validate one stored setting. Anything doubtful disables the filter."""
+    if not isinstance(raw, dict):
+        raise ValueError(f"setting is not an object: {raw!r}")
+    scope = raw.get("scope", 3)
+    valid = type(scope) is int and scope in _SCOPES
+    return {
+        "state": raw.get("state") is True and valid,
+        "scope": scope if valid else 3,
+    }
+
 
 class AutoClearer(Module):
-    name = "auto_clearer"
-    category = "cleaning"
-    desc = "پاک‌سازی خودکار"
-
     def __init__(self, context: ModuleContext) -> None:
         super().__init__(context)
-        self._global:   dict[str, dict]             = _default_entry()
-        # v3.2.2 (B-02): per-bot entries hold ONLY the types the user has
-        # explicitly overridden for that bot — never a full snapshot of every
-        # type. The effective settings for a bot are computed by merging:
-        #     effective = {**self._global, **self._bots.get(bot_id, {})}
-        # See _effective() and the module docstring's "Settings precedence"
-        # section for why the old full-snapshot design was wrong.
-        self._bots:     dict[int, dict[str, dict]]   = {}
-        self._cache:    dict[int, tuple[object, float]] = {}  # (entity, timestamp)
+        self._global: dict[str, dict] = _default_entry()
+        # bot id -> only the types explicitly set for that bot
+        self._bots: dict[int, dict[str, dict]] = {}
+        # chat id -> (entity or None, expiry)
+        self._cache: dict[int, tuple[object, float]] = {}
+        # (bot id, or None for a global sweep; type) -> running sweep
+        self._sweeps: dict[tuple[int | None, str], asyncio.Task] = {}
+        self._save_blocked = False
         self._settings_file = self.cfg.settings_dir / "autoclear.json"
 
     def setup(self, client: TelegramClient) -> None:
         self._load()
-        self._add_handler(client, events.NewMessage(incoming=True),  self._on_incoming)
-        self._add_handler(client, events.NewMessage(outgoing=True),  self._on_outgoing)
-        self._add_handler(client, events.NewMessage(outgoing=True),  self._on_command)
+        self._add_handler(client, events.NewMessage(), self._on_message)
+        self._add_handler(client, events.NewMessage(outgoing=True), self._on_command)
         self._log_info("AutoClearer ready.")
 
-    def teardown(self) -> None:
-        """Clean up on module unload."""
+    def teardown(self, client: TelegramClient) -> None:
+        for task in self._sweeps.values():
+            task.cancel()
+        self._sweeps.clear()
         self._cache.clear()
-        self._log_info("AutoClearer cache cleared.")
+        super().teardown(client)
 
-    # ── Settings persistence ──────────────────────────────────────────────
+    # ── Settings ──────────────────────────────────────────────────────────
 
     def _load(self) -> None:
-        """
-        Load settings from disk, auto-migrating old files missing `link` or `other`.
-
-        v3.2.2 (B-02): per-bot entries are now stored as OVERRIDES ONLY —
-        they contain just the types the user explicitly set for that bot.
-        Files written by 3.2.1 and earlier stored a full snapshot of every
-        type, which is indistinguishable from "the user set all of these" and
-        therefore permanently shadowed the global settings. The migration
-        below converts an old full-snapshot entry into the equivalent
-        override set: a type is kept as an override only if it actually
-        DIFFERS from the global value for that type. A type the user never
-        touched (i.e. one that equals the global) is simply dropped, so the
-        global applies to it again — which is exactly what the user meant.
-        """
+        self._global, self._bots = _default_entry(), {}
+        self._save_blocked = False
         data, err = read_json_file(self._settings_file)
+        if err is None and data is not None:
+            try:
+                self._apply_data(data)
+                return
+            except Exception as exc:
+                err = exc
         if err is not None:
             self._log_error("AutoClearer load error: %s", err)
-            return
-        if data is None:
-            return  # no file yet — keep defaults
+            self._backup_settings()
 
+    def _apply_data(self, data: dict) -> None:
+        """Parse *data* completely before replacing the current settings."""
+        stored_global = data.get("global", {})
+        settings = _default_entry()
+        for ftype in _DEFAULT:
+            if ftype in stored_global:
+                settings[ftype] = _parse_entry(stored_global[ftype])
+
+        legacy = data.get("version") != _SETTINGS_VERSION
+        bots: dict[int, dict[str, dict]] = {}
+        for bot_id, stored in data.get("bots", {}).items():
+            entry = {
+                ftype: _parse_entry(stored[ftype])
+                for ftype in _DEFAULT if ftype in stored
+            }
+            if legacy:
+                # Old files could hold full snapshots: there, only values
+                # that differ from the global are real overrides.
+                entry = {k: v for k, v in entry.items() if v != settings[k]}
+            if entry:
+                bots[int(bot_id)] = entry
+
+        self._global, self._bots = settings, bots
+        if legacy:
+            self._log_info("Settings migrated to version %d.", _SETTINGS_VERSION)
+            self._save()
+
+    def _backup_settings(self) -> None:
+        backup = self._settings_file.with_name(
+            f"{self._settings_file.name}.corrupt-{int(time.time())}"
+        )
         try:
-            g = data.get("global", {})
-            migrated = False
-            for k in _DEFAULT:
-                src = g.get(k, {})
-                self._global[k] = {
-                    "state": bool(src.get("state", False)),
-                    "scope": int(src.get("scope", 3)),
-                }
-                if k not in g:
-                    migrated = True
+            shutil.copy2(self._settings_file, backup)
+            self._log_warning("Unreadable settings backed up to %s", backup.name)
+        except OSError as exc:
+            # Never overwrite a file we could neither read nor copy.
+            self._save_blocked = True
+            self._log_error("Settings backup failed, saving disabled: %s", exc)
 
-            for bid_str, bsettings in data.get("bots", {}).items():
-                try:
-                    bid = int(bid_str)
-                except (ValueError, TypeError):
-                    continue
-                if not isinstance(bsettings, dict):
-                    continue
-                entry: dict[str, dict] = {}
-                for k in _DEFAULT:
-                    src = bsettings.get(k)
-                    if not isinstance(src, dict):
-                        # Not present in this (possibly pre-3.2.2) file —
-                        # no override for this type.
-                        continue
-                    value = {
-                        "state": bool(src.get("state", False)),
-                        "scope": int(src.get("scope", 3)),
-                    }
-                    # v3.2.2 (B-02): keep only genuine overrides. A stored
-                    # value identical to the global is not an override.
-                    if value != self._global[k]:
-                        entry[k] = value
-                if entry:
-                    self._bots[bid] = entry
-                else:
-                    # Everything this bot stored matched the global —
-                    # the bot has no overrides at all.
-                    migrated = True
-
-            # F6: also trigger migration if "other" is missing (in addition to "link")
-            old_keys = set(g.keys()) if "global" in data else set()
-            if old_keys and not (_DEFAULT.keys() <= old_keys):
-                migrated = True
-
-            if migrated:
-                self._log_info("Settings migrated: added missing types (link, other).")
-                self._save()
-
-        except Exception as exc:
-            self._log_error("AutoClearer load error: %s", exc)
-
-    def _save(self) -> None:
-        data = {
-            "global": self._global,
-            "bots":   {str(k): v for k, v in self._bots.items()},
-        }
-        # BUG FIX (v3.0.1): this previously wrote settings directly
-        # (write_text) instead of atomically like every sibling module
-        # (auto_forwarder / join_left / reaction_commands) — a crash
-        # mid-write could have left a truncated, unparseable
-        # autoclear.json. Now uses the same atomic tmp-file-then-rename
-        # helper as the others.
-        err = write_json_file_atomic(self._settings_file, data, indent=4)
+    def _save(self) -> bool:
+        if self._save_blocked:
+            return False
+        err = write_json_file_atomic(
+            self._settings_file,
+            {
+                "version": _SETTINGS_VERSION,
+                "global": self._global,
+                "bots": {str(k): v for k, v in self._bots.items()},
+            },
+            indent=4,
+        )
         if err is not None:
             self._log_error("AutoClearer save error: %s", err)
+        return err is None
 
     def _effective(self, bot_id: int) -> dict[str, dict]:
-        """
-        Return the effective settings for *bot_id*: the global settings with
-        this bot's explicit overrides layered on top.
+        """The global settings with this bot's overrides layered on top."""
+        return {**self._global, **self._bots.get(bot_id, {})}
 
-        v3.2.2 (B-02): this is the merge that the old design was missing.
-        Previously it returned ``self._bots.get(bot_id, self._global)`` —
-        i.e. a bot entry REPLACED the global wholesale. Because a bot entry
-        used to be a full snapshot of every type, a single per-bot command
-        (say ``autoclear pic on 1``) silently disabled every globally
-        enabled type for that bot, and nothing in the UI showed it.
+    def _any_filter_active(self) -> bool:
+        return any(
+            cfg["state"]
+            for settings in (self._global, *self._bots.values())
+            for cfg in settings.values()
+        )
 
-        The merge is now: ``{**self._global, **self._bots.get(bot_id, {})}``
-        — the global applies unless the bot explicitly overrides that type.
-        """
-        overrides = self._bots.get(bot_id)
-        if not overrides:
-            return self._global
-        return {**self._global, **overrides}
+    # ── Entities ──────────────────────────────────────────────────────────
 
-    def _set_bot_override(self, bot_id: int, ftype: str, value: dict) -> None:
-        """
-        Set (or clear) one type's override for a bot.
-
-        v3.2.2 (B-02): when the new value equals the global value for that
-        type, the override is REMOVED rather than stored — so a bot's
-        override set can never grow a redundant entry that shadows a later
-        global change. If the bot ends up with no overrides at all, its
-        entry is removed entirely.
-
-        Args:
-            bot_id: The bot's user id.
-            ftype:  The message type ("file", "vid", …).
-            value:  The new {"state": bool, "scope": int} for that type.
-        """
-        overrides = dict(self._bots.get(bot_id, {}))
-        if value == self._global[ftype]:
-            overrides.pop(ftype, None)
-        else:
-            overrides[ftype] = dict(value)
-        if overrides:
-            self._bots[bot_id] = overrides
-        else:
-            self._bots.pop(bot_id, None)
-
-    def _cleanup_stale_overrides(self) -> None:
-        """
-        Drop every bot override that no longer differs from the global, and
-        remove bots whose override set becomes empty.
-
-        v3.2.2 (B-02): called after a global change. An override that now
-        matches the global is redundant — the global applies anyway — so
-        keeping it would only risk shadowing a LATER global change.
-        """
-        for bot_id in list(self._bots):
-            overrides = self._bots.get(bot_id)
-            if not overrides:
-                self._bots.pop(bot_id, None)
-                continue
-            remaining = {
-                k: v for k, v in overrides.items() if v != self._global.get(k)
-            }
-            if remaining:
-                self._bots[bot_id] = remaining
-            else:
-                self._bots.pop(bot_id, None)
-
-    # ── Bot chat detection ────────────────────────────────────────────────
-
-    async def _is_bot_chat(self, client: TelegramClient, chat_id: int) -> User | None:
-        """Return the User entity if chat_id is a bot, else None."""
-        now = time.time()
-        if chat_id in self._cache:
-            ent, ts = self._cache[chat_id]
-            # Check TTL
-            if now - ts < _BOT_CACHE_TTL:
-                return ent if isinstance(ent, User) and ent.bot else None
-            # Expired - remove from cache
-            del self._cache[chat_id]
+    async def _get_entity(self, client: TelegramClient, chat_id: int):
+        """Cached ``get_entity``; returns None if the lookup fails."""
+        now = time.monotonic()
+        cached = self._cache.get(chat_id)
+        if cached and now < cached[1]:
+            return cached[0]
         try:
-            ent = await client.get_entity(chat_id)
-            self._cache[chat_id] = (ent, now)
-            return ent if isinstance(ent, User) and ent.bot else None
+            entity, ttl = await client.get_entity(chat_id), _ENTITY_TTL
         except Exception as exc:
-            log.debug("[Account%d] _is_bot_chat(%s): %s", self.cfg.index, chat_id, exc)
-            return None
+            self._log_debug("get_entity(%s) failed: %s", chat_id, exc)
+            entity, ttl = None, _ENTITY_FAIL_TTL
+        self._cache[chat_id] = (entity, now + ttl)
+        return entity
 
-    # ── Auto-delete on message ────────────────────────────────────────────
+    # ── Auto-delete on new messages ───────────────────────────────────────
 
-    async def _try_auto_delete(self, event, is_outgoing: bool, me_id: int | None = None) -> None:
-        """Check all active filters and delete the message if any match."""
+    async def _on_message(self, event) -> None:
         msg = event.message
-        if msg is None:
+        # Bot chats are always private chats.
+        if msg is None or not event.is_private or not self._any_filter_active():
             return
-
-        # v3.0.9 fix: help_extra explicitly promises pinned messages are
-        # never auto-cleared, but this check never actually existed.
         if getattr(msg, "pinned", False):
             return
-
-        # F7: Self-delete guard — prevent the `autoclear` command message
-        # itself from being deleted by an active txt/link filter (scope=2/3).
-        # When the user sends an `autoclear` command in a bot chat, both
-        # _on_command and _on_outgoing fire. If the command text is classified
-        # as `txt` or `link` and the matching filter + scope=2/3 is active,
-        # safe_delete would fire on the command message immediately after
-        # processing — the message would vanish with no confirmation visible.
-        # Guard: if the outgoing message starts with "autoclear", skip
-        # auto-deletion for this event.
-        #
-        # v3.2.2 (B-10): the "sent within the last 5 seconds" condition was
-        # removed. It compared the message's SERVER timestamp against the
-        # LOCAL clock, so any machine whose clock was more than 5 s ahead of
-        # Telegram's silently lost the guard — and since _on_outgoing is
-        # registered BEFORE _on_command (Telethon dispatches callbacks in
-        # registration order), the delete attempt happens FIRST, so the
-        # command message really can vanish before the user ever sees the
-        # confirmation. The command text is distinctive enough on its own;
-        # no age check is needed to make the guard reliable.
-        if is_outgoing:
-            msg_text_raw = (
-                getattr(msg, "text", None) or getattr(msg, "message", None) or ""
-            ).strip()
-            if msg_text_raw.lower().startswith("autoclear"):
-                return
-
-        bot = await self._is_bot_chat(event.client, event.chat_id)
-        if bot is None:
+        # The command message must survive long enough to show its reply.
+        if msg.out and _is_command(msg.message or ""):
             return
 
-        settings = self._effective(bot.id)
-        for ftype, cfg in settings.items():
-            if not cfg["state"]:
-                continue
-            # Pass message and me_id to _scope_matches for correct scope evaluation
-            if not _scope_matches(cfg["scope"], msg, me_id):
-                continue
-            if _message_matches_filter(msg, ftype):
-                await safe_delete(event.client, event.chat_id, msg.id)
-                return
+        bot = await self._get_entity(event.client, event.chat_id)
+        if not (isinstance(bot, User) and bot.bot):
+            return
+        if _matching_filter(classify_message(msg), msg, self._effective(bot.id)):
+            await safe_delete(event.client, event.chat_id, msg.id)
 
-    async def _on_incoming(self, event) -> None:
-        await self._try_auto_delete(event, is_outgoing=False)
-
-    async def _on_outgoing(self, event) -> None:
-        me_id = await self._get_me_id(event.client)
-        await self._try_auto_delete(event, is_outgoing=True, me_id=me_id)
-
-    # ── Command handling ──────────────────────────────────────────────────
+    # ── Commands ──────────────────────────────────────────────────────────
 
     async def _on_command(self, event) -> None:
         text = (event.raw_text or "").strip()
-        if not text.lower().startswith("autoclear"):
+        if not _is_command(text):
             return
 
         client = event.client
@@ -330,263 +233,235 @@ class AutoClearer(Module):
         if me_id is None:
             self._log_error("Failed to resolve self ID.")
             return
+        is_saved = event.chat_id == me_id
+        args = [part.lower() for part in text.split()[1:]]
 
-        is_saved = (event.chat_id == me_id)
-        parts    = text.split()
-
-        if len(parts) >= 2 and parts[1].lower() == "status":
-            if not is_saved:
-                return
-            await self._cmd_status(event, client)
+        if args[:1] == ["status"]:
+            if is_saved:
+                await self._cmd_status(event, client)
             return
 
-        if len(parts) != 4:
-            await self._safe_edit(
-                event,
+        if args != ["reset"]:
+            error = self._validate(args)
+            if error:
+                await self._safe_edit(event, error)
+                return
+
+        chat = await event.get_chat()
+        if isinstance(chat, User) and chat.bot:
+            if args == ["reset"]:
+                await self._reset_bot(event, chat.id)
+            else:
+                await self._apply_bot(event, chat, args[0], args[1] == "on", int(args[2]))
+        elif is_saved and args != ["reset"]:
+            await self._apply_global(event, args[0], args[1] == "on", int(args[2]))
+        else:
+            where = "**چت یک بات**" if args == ["reset"] else "**Saved Messages** یا **چت یک بات**"
+            await self._safe_edit(event, f"ℹ️ این دستور فقط در {where} قابل استفاده است.")
+
+    @staticmethod
+    def _validate(args: list[str]) -> str | None:
+        """Return the error text for bad ``<type> <on/off> <scope>`` arguments."""
+        if len(args) != 3:
+            return (
                 "❌ **فرمت نادرست.** استفاده:\n"
                 "• `autoclear <type> <on/off> <1/2/3>`\n"
-                "• `autoclear status`\n\n"
-                "**انواع:** `file`, `vid`, `pic`, `link`, `txt`, `media`, `other`"
+                "• `autoclear status`\n"
+                "• `autoclear reset`\n\n"
+                f"**انواع:** {_TYPE_LIST}"
             )
-            return
-
-        ftype  = parts[1].lower()
-        action = parts[2].lower()
-        scope_s = parts[3]
-
-        if ftype not in _TYPES:
-            await self._safe_edit(
-                event,
-                f"❌ نوع نامعتبر: `{ftype}`.\n"
-                f"**انواع مجاز:** `file`, `vid`, `pic`, `link`, `txt`, `media`, `other`"
-            )
-            return
+        ftype, action, scope = args
+        if ftype not in FILTER_TYPES:
+            return f"❌ نوع نامعتبر: `{ftype}`.\n**انواع مجاز:** {_TYPE_LIST}"
         if action not in ("on", "off"):
-            await self._safe_edit(event, "❌ عمل نامعتبر. از `on` یا `off` استفاده کنید.")
-            return
-        try:
-            scope = int(scope_s)
-            if scope not in _SCOPES:
-                raise ValueError
-        except ValueError:
+            return "❌ عمل نامعتبر. از `on` یا `off` استفاده کنید."
+        if scope not in {str(s) for s in _SCOPES}:
+            return "❌ scope نامعتبر. از `1` (بات)، `2` (شما)، یا `3` (هر دو) استفاده کنید."
+        return None
+
+    async def _reset_bot(self, event, bot_id: int) -> None:
+        for key in [k for k in self._sweeps if k[0] == bot_id]:
+            self._sweeps.pop(key).cancel()
+        self._bots.pop(bot_id, None)
+        note = "" if self._save() else _NOT_SAVED
+        await self._safe_edit(event, "✅ این بات دوباره از تنظیمات کلی پیروی می‌کند." + note)
+
+    async def _apply_bot(self, event, bot: User, ftype: str, state: bool, scope: int) -> None:
+        self._bots.setdefault(bot.id, {})[ftype] = {"state": state, "scope": scope}
+        note = "" if self._save() else _NOT_SAVED
+
+        if not state:
+            self._cancel_sweep((bot.id, ftype))
             await self._safe_edit(
-                event,
-                "❌ scope نامعتبر. از `1` (بات)، `2` (شما)، یا `3` (هر دو) استفاده کنید."
+                event, f"✅ Auto-clear `{ftype}` برای این بات غیرفعال شد (scope {scope})." + note
             )
             return
 
-        state = action == "on"
+        await self._safe_edit(event, f"🗑️ در حال پاک کردن پیام‌های قدیمی `{ftype}` (scope {scope})...")
+        await self._run_sweep(
+            event,
+            (bot.id, ftype),
+            self._sweep_bot(event.client, bot, ftype, skip={event.id}),
+            f"Auto-clear برای این بات فعال شد (scope {scope})." + note,
+        )
 
-        target_chat = await event.get_chat()
-        if isinstance(target_chat, User) and target_chat.bot:
-            bid = target_chat.id
+    async def _apply_global(self, event, ftype: str, state: bool, scope: int) -> None:
+        self._global[ftype] = {"state": state, "scope": scope}
+        note = "" if self._save() else _NOT_SAVED
 
-            # v3.2.2 (B-02): store an OVERRIDE for this one type, not a
-            # full snapshot. _set_bot_override() drops the override again
-            # when it matches the global, and removes the bot's entry
-            # entirely once it holds no overrides.
-            self._set_bot_override(bid, ftype, {"state": state, "scope": scope})
-            self._save()
-
-            # The effective value for this bot is the merged one — it is
-            # what actually governs the live auto-delete filter.
-            effective = self._effective(bid)
-
-            if state:
-                proc = await event.respond(
-                    f"🗑️ در حال پاک کردن پیام‌های قدیمی `{ftype}` (scope {scope})..."
-                )
-                deleted = await self._clear_past(
-                    event.client, target_chat, {ftype: effective[ftype]}
-                )
-                await self._safe_edit(
-                    proc,
-                    f"✅ `{deleted}` پیام `{ftype}` قدیمی پاک شد.\n"
-                    f"Auto-clear برای این بات فعال شد (scope {scope})."
-                )
-            else:
-                await self._safe_edit(
-                    event,
-                    f"✅ Auto-clear `{ftype}` برای این بات غیرفعال شد (scope {scope})."
-                )
-
-        elif is_saved:
-            self._global[ftype]["state"] = state
-            self._global[ftype]["scope"] = scope
-
-            # v3.2.2 (B-02): a global change must not leave a bot's override
-            # set pointing at a stale value. Any bot override that now
-            # equals the global is no longer an override at all, so it is
-            # dropped — otherwise the bot would keep shadowing the global
-            # for a type the user never meant to differentiate.
-            self._cleanup_stale_overrides()
-            self._save()
-
-            if state:
-                proc = await event.respond(
-                    f"🗑️ در حال پاک کردن پیام‌های قدیمی `{ftype}` در همه بات‌ها (scope {scope})..."
-                )
-                total = 0
-                first = True
-                async for dialog in event.client.iter_dialogs():
-                    ent = dialog.entity
-                    if isinstance(ent, User) and ent.bot:
-                        # v3.0.9 fix: this used to fire a full-history scan
-                        # + batch delete for every bot dialog back-to-back
-                        # with no pacing — the single highest FloodWait
-                        # risk in this module. A short pause between bots
-                        # spreads the burst out.
-                        if not first:
-                            await asyncio.sleep(1.5)
-                        first = False
-                        # v3.2.2 (B-02/B-17): use the SAME merged view as
-                        # the live filter (_effective), not a third,
-                        # divergent precedence rule. A bot's own override
-                        # wins; otherwise the global applies.
-                        bot_setting = self._effective(ent.id)[ftype]
-                        total += await self._clear_past(
-                            event.client, ent, {ftype: bot_setting}
-                        )
-                await self._safe_edit(
-                    proc,
-                    f"✅ `{total}` پیام `{ftype}` قدیمی پاک شد.\n"
-                    f"Auto-clear کلی فعال شد (scope {scope})."
-                )
-            else:
-                await self._safe_edit(
-                    event,
-                    f"✅ Auto-clear کلی `{ftype}` غیرفعال شد (scope {scope})."
-                )
-        else:
+        if not state:
+            self._cancel_sweep((None, ftype))
             await self._safe_edit(
-                event,
-                "ℹ️ این دستور فقط در **Saved Messages** یا **چت یک بات** قابل استفاده است."
+                event, f"✅ Auto-clear کلی `{ftype}` غیرفعال شد (scope {scope})." + note
             )
+            return
 
-    # ── Clear past messages matching filter ───────────────────────────────
+        await self._safe_edit(
+            event, f"🗑️ در حال پاک کردن پیام‌های قدیمی `{ftype}` در همه بات‌ها (scope {scope})..."
+        )
+        await self._run_sweep(
+            event,
+            (None, ftype),
+            self._sweep_all(event.client, ftype),
+            f"Auto-clear کلی فعال شد (scope {scope})." + note,
+        )
 
-    async def _clear_past(
-        self, client: TelegramClient, entity, settings: dict[str, dict]
-    ) -> int:
-        """Delete historical messages matching the given filter settings.
+    # ── History sweeps ────────────────────────────────────────────────────
 
-        F1 FIX (v3.1.7): Added scope check using msg.out before calling
-        _message_matches_filter. Previously, _clear_past deleted every message
-        matching the type filter regardless of the configured scope (1=bot,
-        2=user, 3=both), causing silent data loss when scope was not 3.
-        Example: `autoclear txt on 1` (bot messages only) would retroactively
-        delete the user's own text messages too. Now `_scope_matches()` is
-        called identically to how it is called in `_try_auto_delete()`.
+    def _cancel_sweep(self, key: tuple[int | None, str]) -> None:
+        task = self._sweeps.pop(key, None)
+        if task:
+            task.cancel()
 
-        v3.2.15 (Phase 2 Task 2.3): Fixed scope logic to use from_id for
-        incoming messages instead of relying only on msg.out.
-        """
-        ids: list[int] = []
-        history_limit = self.context.settings.history_limit
-        me_id = await self._get_me_id(client)
+    async def _run_sweep(self, event, key, sweep, footer: str) -> None:
+        """Run *sweep* as a cancellable task and report its result."""
+        self._cancel_sweep(key)
+        task = self._sweeps[key] = asyncio.create_task(sweep)
         try:
-            # v3.0.9: wait_time mirrors clearer.py's FloodWait mitigation
-            # for large scans, applied consistently here too.
-            async for msg in client.iter_messages(entity, limit=history_limit, wait_time=1):
-                if msg is None:
-                    continue
-                # v3.0.9 fix: help_extra promises pinned messages are never
-                # cleared; this historical sweep never actually checked.
-                if getattr(msg, "pinned", False):
-                    continue
-                for ftype, cfg in settings.items():
-                    if not cfg["state"]:
-                        continue
-                    # F1: Respect the configured scope during historical cleanup.
-                    # Pass msg and me_id for correct scope evaluation
-                    if not _scope_matches(cfg["scope"], msg, me_id):
-                        continue
-                    if _message_matches_filter(msg, ftype):
-                        ids.append(msg.id)
-                        break
+            deleted, complete = await task
+            result = f"✅ `{deleted}` پیام `{key[1]}` قدیمی پاک شد."
+            if not complete:
+                result += "\n⚠️ اسکن کامل نشد؛ برای ادامه دستور را دوباره اجرا کنید."
+        except asyncio.CancelledError:
+            if asyncio.current_task().cancelling():
+                raise
+            await self._safe_edit(event, "⏹️ پاک‌سازی پیام‌های قدیمی متوقف شد.")
+            return
         except Exception as exc:
-            self._log_error("_clear_past scan error: %s", exc)
+            self._log_error("Sweep failed: %s", exc)
+            result = "⚠️ پاک‌سازی پیام‌های قدیمی با خطا متوقف شد."
+        finally:
+            if self._sweeps.get(key) is task:
+                del self._sweeps[key]
+        await self._safe_edit(event, f"{result}\n{footer}")
 
-        if not ids:
-            return 0
+    async def _sweep_all(self, client: TelegramClient, ftype: str) -> tuple[int, bool]:
+        bots, complete = await self._bot_dialogs(client)
+        total, scanned = 0, False
+        for bot in bots:
+            if not self._effective(bot.id)[ftype]["state"]:
+                continue  # this bot has the type switched off
+            if scanned:
+                await asyncio.sleep(1.5)  # spread the burst between bots
+            scanned = True
+            deleted, ok = await self._sweep_bot(client, bot, ftype)
+            total += deleted
+            complete = complete and ok
+        return total, complete
 
-        # v3.0.9 fix: reuse the shared batch_delete helper (accurate
-        # pts_count-based counting, consistent FloodWait retry) instead of
-        # a separately-maintained, less accurate inline implementation.
-        return await batch_delete(client, entity, ids)
+    async def _bot_dialogs(self, client: TelegramClient) -> tuple[list[User], bool]:
+        bots: dict[int, User] = {}
+        for attempt in range(_SCAN_FLOOD_RETRIES + 1):
+            try:
+                async for dialog in client.iter_dialogs():
+                    entity = dialog.entity
+                    if isinstance(entity, User) and entity.bot:
+                        bots[entity.id] = entity
+                return list(bots.values()), True
+            except FLOOD_ERRORS as exc:
+                if attempt == _SCAN_FLOOD_RETRIES:
+                    break
+                await asyncio.sleep(flood_seconds(exc))
+        self._log_warning("Dialog scan stopped by repeated flood waits.")
+        return list(bots.values()), False
+
+    async def _sweep_bot(
+        self, client: TelegramClient, bot: User, ftype: str, skip: set[int] = frozenset()
+    ) -> tuple[int, bool]:
+        """Delete matching history in one bot chat. Returns (count, complete)."""
+        limit = self.context.settings.history_limit
+        ids: list[int] = []
+        seen, offset_id, floods, complete = 0, 0, 0, True
+
+        while limit is None or seen < limit:
+            try:
+                async for msg in client.iter_messages(
+                    bot,
+                    limit=None if limit is None else limit - seen,
+                    offset_id=offset_id,
+                    wait_time=1,
+                ):
+                    seen += 1
+                    offset_id = msg.id
+                    if msg.id in skip or getattr(msg, "pinned", False):
+                        continue
+                    wanted = {ftype: self._effective(bot.id)[ftype]}
+                    if _matching_filter(classify_message(msg), msg, wanted):
+                        ids.append(msg.id)
+                break
+            except FLOOD_ERRORS as exc:
+                floods += 1
+                if floods > _SCAN_FLOOD_RETRIES:
+                    complete = False
+                    break
+                await asyncio.sleep(flood_seconds(exc))  # then resume at offset_id
+            except Exception as exc:
+                self._log_error("History scan error: %s", exc)
+                complete = False
+                break
+
+        # The setting may have been switched off while we were scanning.
+        if not ids or not self._effective(bot.id)[ftype]["state"]:
+            return 0, complete
+        return await batch_delete(client, bot, ids), complete
 
     # ── Status display ────────────────────────────────────────────────────
 
     async def _cmd_status(self, event, client: TelegramClient) -> None:
-        lines = ["📊 **وضعیت Auto-Clear:**\n", "**تنظیمات کلی:**"]
+        order = list(MESSAGE_TYPES)
+        order.insert(order.index("pic") + 1, "media")
 
-        # v3.2.2 (B-14): the display order is derived from the canonical
-        # MESSAGE_TYPES list instead of a hand-maintained copy that had to be
-        # updated separately from every other module's copy. The "media"
-        # composite is inserted right after the real media types so the
-        # listing keeps its familiar order.
-        type_order = list(MESSAGE_TYPES)
-        type_order.insert(type_order.index("pic") + 1, "media")
-        type_labels = {
-            "file":   "فایل",
-            "vid":    "ویدیو",
-            "pic":    "عکس",
-            "link":   "لینک",
-            "txt":    "متن",
-            "media":  "رسانه (عکس+ویدیو+فایل)",
-            "other":  "سایر (استیکر/ویس/نظرسنجی/...)",
-        }
-        scope_labels = {1: "بات", 2: "شما", 3: "هر دو"}
-
-        for k in type_order:
-            cfg = self._global.get(k, {"state": False, "scope": 3})
+        def describe(ftype: str, cfg: dict) -> str:
             state = "✅ ON" if cfg["state"] else "❌ OFF"
-            scope_desc = scope_labels.get(cfg["scope"], "?")
-            label = type_labels.get(k, k)
-            lines.append(f"  • `{k}` ({label}): {state} (Scope: {scope_desc})")
+            return (
+                f"`{ftype}` ({_TYPE_LABELS.get(ftype, ftype)}): {state} "
+                f"(Scope: {_SCOPE_LABELS[cfg['scope']]})"
+            )
 
-        # v3.2.2 (B-02): the per-bot block now shows the MERGED effective
-        # settings — what actually governs the live filter for that bot —
-        # and marks which types are the bot's own OVERRIDE of the global.
-        #
-        # Before this fix, a bot entry was a full snapshot, so the status
-        # output listed only the types that were ON in that snapshot. A
-        # globally-enabled type that the bot's snapshot had turned off was
-        # invisible in the output while silently disabling the feature —
-        # the global block said "ON", the bot block said nothing, and the
-        # user's own messages survived because the global rule was being
-        # shadowed. Now the merged view is shown, and an explicit override
-        # is marked as such.
-        active_bots = {
-            bid: s for bid, s in self._bots.items()
-            if any(c["state"] for c in self._effective(bid).values())
-        }
-        if active_bots:
+        lines = ["📊 **وضعیت Auto-Clear:**\n", "**تنظیمات کلی:**"]
+        lines += [f"  • {describe(k, self._global[k])}" for k in order]
+
+        if self._bots:
             lines.append("\n**تنظیمات مخصوص بات‌ها (ادغام‌شده با کلی):**")
-            for bid, overrides in active_bots.items():
-                try:
-                    if bid in self._cache:
-                        ent = self._cache[bid]
-                    else:
-                        ent = await client.get_entity(bid)
-                        self._cache[bid] = ent
-                    bot_name = get_display_name(ent)
-                except Exception:
-                    bot_name = f"ID {bid}"
-                effective = self._effective(bid)
-                lines.append(f"  • **{bot_name}** ([ID: {bid}](tg://user?id={bid})):")
-                for k in type_order:
-                    cfg = effective.get(k, {"state": False, "scope": 3})
-                    if not cfg["state"]:
-                        continue
-                    scope_desc = scope_labels.get(cfg["scope"], "?")
-                    label = type_labels.get(k, k)
-                    mark = "✏️ " if k in overrides else ""
-                    lines.append(
-                        f"    - {mark}`{k}` ({label}): ✅ ON (Scope: {scope_desc})"
-                    )
-                if not overrides:
-                    lines.append("    - _(مطابق تنظیمات کلی)_")
+            for bot_id, overrides in list(self._bots.items()):
+                entity = await self._get_entity(client, bot_id)
+                name = get_display_name(entity) if entity else ""
+                name = name.translate(str.maketrans("", "", "[]*_`")) or f"ID {bot_id}"
+                lines.append(f"  • **{name}** ([ID: {bot_id}](tg://user?id={bot_id})):")
+                effective = self._effective(bot_id)
+                lines += [
+                    f"    - {'✏️ ' if k in overrides else ''}{describe(k, effective[k])}"
+                    for k in order
+                    if k in overrides or effective[k]["state"]
+                ]
             lines.append("\n_✏️ = تنظیم مخصوص این بات (override)_")
 
-        await self._safe_edit(event, "\n".join(lines), parse_mode="Markdown")
+        chunks = [""]
+        for line in lines:
+            if chunks[-1] and len(chunks[-1]) + len(line) >= _STATUS_CHUNK:
+                chunks.append("")
+            chunks[-1] += line + "\n"
+
+        await self._safe_edit(event, chunks[0], parse_mode="Markdown")
+        for chunk in chunks[1:]:
+            await event.respond(chunk, parse_mode="Markdown")

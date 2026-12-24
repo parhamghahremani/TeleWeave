@@ -26,6 +26,7 @@ iteration" while the loop thread adds or removes an account.
 from __future__ import annotations
 
 import threading
+import time
 from typing import TYPE_CHECKING
 
 from Userbot.config.models import AccountConfig
@@ -33,6 +34,10 @@ from Userbot.core.exceptions import LoaderNotFoundError
 
 if TYPE_CHECKING:
     from Userbot.core.loader import AccountLoader
+
+
+#: Monotonic timestamp of process start-up (this module is never hot-reloaded).
+PROCESS_STARTED_AT: float = time.monotonic()
 
 
 # ── Account registry ──────────────────────────────────────────────────────────

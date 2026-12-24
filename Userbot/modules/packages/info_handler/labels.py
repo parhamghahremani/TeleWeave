@@ -1,20 +1,23 @@
 """
 Userbot/modules/packages/info_handler/labels.py
-════════════════════════════════════════════════════════════════
+═════════════════════════════════════════════════════════════════
 Display labels for the message types and the entity types.
 
 Pure data — the Persian text the `info` command shows, kept apart from
 the logic so it can be edited (or translated) without touching any
 behaviour.
-════════════════════════════════════════════════════════════════
+═════════════════════════════════════════════════════════════════
 """
 from __future__ import annotations
 
 from telethon.tl.types import (
+    MessageEntityBankCard,
     MessageEntityBlockquote,
     MessageEntityBold,
     MessageEntityBotCommand,
+    MessageEntityCashtag,
     MessageEntityCode,
+    MessageEntityCustomEmoji,
     MessageEntityEmail,
     MessageEntityHashtag,
     MessageEntityItalic,
@@ -48,6 +51,9 @@ _ENTITY_LABELS: dict[type, str] = {
     MessageEntityMention:        "Mention",
     MessageEntityMentionName:    "Text Mention",
     MessageEntityBotCommand:     "Bot Command",
+    MessageEntityCashtag:        "Cashtag",
+    MessageEntityBankCard:       "Bank Card",
+    MessageEntityCustomEmoji:    "Custom Emoji",
 }
 
 

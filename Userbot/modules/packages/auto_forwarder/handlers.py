@@ -1,29 +1,38 @@
 """
 Userbot/modules/packages/auto_forwarder/handlers.py
-════════════════════════════════════════════════════════════════
+═════════════════════════════════════════════════════════════════
 The AutoForwarder module class — the forwarding flow and the commands.
 
-Holds the per-bot queues, the flush timers, the in-memory settings and
-the override bookkeeping.
+Settings precedence: the global settings apply to every bot, except for
+the types a bot explicitly overrides. An override stays until
+``autofor reset`` is used in that bot's chat.
 
-v3.2.5: the content classification and the defaults moved to
-``content.py``, and the help texts to ``info.py``.
-════════════════════════════════════════════════════════════════
+Loop protection: a bot usually answers what it is sent, so identical
+content is not sent back twice within a short window, and a bot that
+triggers too many sends is paused.
+
+The content classification and the defaults live in ``content.py``, the
+help texts in ``info.py``.
+═════════════════════════════════════════════════════════════════
 """
 from __future__ import annotations
 
 import asyncio
+import shutil
+import time
+from collections import deque
 
 from telethon import TelegramClient, events
-from telethon.tl.types import User
 from telethon import errors as tl_errors
+from telethon.tl.types import MessageMediaWebPage, User
 
 from Userbot.core.context import ModuleContext
 from Userbot.helpers.utils import (
+    FLOOD_ERRORS,
+    flood_seconds,
     read_json_file,
     safe_delete,
     write_json_file_atomic,
-    flood_seconds,
 )
 from Userbot.modules._infra.base import Module
 from Userbot.modules.packages.auto_forwarder.content import (
@@ -31,601 +40,422 @@ from Userbot.modules.packages.auto_forwarder.content import (
     _ALL_CONTENT_TYPES,
     _DEFAULT,
     _GROUP_DELAY,
+    _album_kind,
     _content_type,
-    _is_audio,
+    _fingerprint,
 )
 
-# ── Module ────────────────────────────────────────────────────────────────────
+_SETTINGS_VERSION = 2
+_DUPLICATE_WINDOW = 60.0     # identical content is not sent back again
+_RATE_WINDOW = 60.0
+_RATE_LIMIT = 20             # send operations (text / file / album) per bot
+_PAUSE_SECONDS = 600.0
+_FLOOD_RETRIES = 3
+_MAX_FLOOD_WAIT = 600        # longer waits are not slept through
+_STATUS_CHUNK = 3500
+
+_TYPE_LIST = "`txt`, `link`, `pic`, `vid`, `file`, `caption`, `all`"
+_NOT_SAVED = "\n⚠️ تنظیم روی دیسک ذخیره نشد و بعد از راه‌اندازی مجدد از بین می‌رود."
+
+
+def _flag(value: bool) -> str:
+    return "✅ ON" if value else "❌ OFF"
+
 
 class AutoForwarder(Module):
-    name = "auto_forwarder"
-    category = "forward"
-    desc = "فوروارد خودکار"
-
     def __init__(self, context: ModuleContext) -> None:
         super().__init__(context)
-        self._global: dict[str, bool]            = _DEFAULT.copy()
-        self._bots:   dict[int, dict[str, bool]]  = {}
-
-        # bot_id → لیست آیتم‌های در صف: (msg_id, media, original_msg, chat_id)
-        self._queues: dict[int, list]             = {}
-
-        # bot_id → task مربوط به flush timer
-        self._timers: dict[int, asyncio.Task]     = {}
-
-        # جلوگیری از queue کردن دوباره یک پیام
-        self._queued_ids: dict[int, set[int]]     = {}
-
+        self._global: dict[str, bool] = _DEFAULT.copy()
+        # bot id -> only the types explicitly set for that bot
+        self._bots: dict[int, dict[str, bool]] = {}
+        # bot id -> [(message, content type), ...] waiting to be grouped
+        self._queues: dict[int, list] = {}
+        self._timers: dict[int, asyncio.Task] = {}      # sleeping debouncers
+        self._tasks: set[asyncio.Task] = set()          # everything cancellable
+        self._locks: dict[int, asyncio.Lock] = {}       # one sender per bot
+        self._recent: dict[int, deque] = {}             # (time, fingerprint)
+        self._sends: dict[int, deque] = {}              # send times
+        self._paused: dict[int, float] = {}             # bot id -> resume time
+        self._save_blocked = False
         self._settings_file = self.cfg.settings_dir / "autoforward.json"
 
     def setup(self, client: TelegramClient) -> None:
         self._load()
         self._add_handler(client, events.NewMessage(incoming=True), self._on_incoming)
         self._add_handler(client, events.NewMessage(outgoing=True), self._on_command)
-        self._add_handler(client, events.NewMessage(outgoing=True), self._on_status)
         self._log_info("[Account%d] AutoForwarder ready.", self.cfg.index)
 
     def teardown(self, client: TelegramClient) -> None:
-        for t in self._timers.values():
-            t.cancel()
-        self._timers.clear()
-        self._queues.clear()
-        self._queued_ids.clear()
+        for task in self._tasks:
+            task.cancel()
+        for state in (self._tasks, self._timers, self._queues, self._locks,
+                      self._recent, self._sends, self._paused):
+            state.clear()
         super().teardown(client)
 
-    # ── ذخیره‌سازی تنظیمات ───────────────────────────────────────
+    # ── Settings ──────────────────────────────────────────────────────────
 
     def _load(self) -> None:
-        """Load settings from file. If file doesn't exist or is invalid, use defaults."""
+        self._global, self._bots = _DEFAULT.copy(), {}
+        self._save_blocked = False
         data, err = read_json_file(self._settings_file)
+        if err is None and data is not None:
+            try:
+                self._apply_data(data)
+                return
+            except Exception as exc:
+                err = exc
         if err is not None:
             self._log_error("[Account%d] AutoForwarder load error: %s", self.cfg.index, err)
-            return
-        if data is None:
-            self._log_info(
-                "[Account%d] AutoForwarder settings file not found, using defaults (all OFF).",
-                self.cfg.index,
-            )
-            return
+            self._backup_settings()
 
+    def _apply_data(self, data: dict) -> None:
+        """Parse *data* completely before replacing the current settings."""
+        stored_global = data.get("global", {})
+        # Only a real JSON `true` enables anything.
+        settings = {k: stored_global.get(k) is True for k in _DEFAULT}
+
+        legacy = data.get("version") != _SETTINGS_VERSION
+        bots: dict[int, dict[str, bool]] = {}
+        for bot_id, stored in data.get("bots", {}).items():
+            entry = {k: stored[k] is True for k in _DEFAULT if k in stored}
+            if legacy:
+                # Old files could hold full snapshots: there, only values
+                # that differ from the global are real overrides.
+                entry = {k: v for k, v in entry.items() if v != settings[k]}
+            if entry:
+                bots[int(bot_id)] = entry
+
+        self._global, self._bots = settings, bots
+        if legacy:
+            self._save()
+
+    def _backup_settings(self) -> None:
+        backup = self._settings_file.with_name(
+            f"{self._settings_file.name}.corrupt-{int(time.time())}"
+        )
         try:
-            # Load global settings
-            g = data.get("global", {})
-            for k in _DEFAULT:
-                if k in g:
-                    self._global[k] = bool(g[k])
+            shutil.copy2(self._settings_file, backup)
+            self._log_warning("Unreadable settings backed up to %s", backup.name)
+        except OSError as exc:
+            # Never overwrite a file we could neither read nor copy.
+            self._save_blocked = True
+            self._log_error("Settings backup failed, saving disabled: %s", exc)
 
-            # Load bot-specific settings
-            #
-            # v3.2.2 (B-02): per-bot entries are stored as OVERRIDES ONLY —
-            # just the types the user explicitly set for that bot — instead
-            # of a full snapshot of every type. Files written by 3.2.1 and
-            # earlier stored a full snapshot, which is indistinguishable
-            # from "the user set all of these" and therefore permanently
-            # shadowed the global settings. The migration keeps a type as
-            # an override only if it actually DIFFERS from the global value;
-            # a type the user never touched falls back to the global, which
-            # is exactly what the user meant.
-            for bid_str, bset in data.get("bots", {}).items():
-                try:
-                    bid = int(bid_str)
-                except (ValueError, TypeError):
-                    continue
-                if not isinstance(bset, dict):
-                    continue
-                entry: dict[str, bool] = {}
-                for k in _DEFAULT:
-                    if k not in bset:
-                        continue
-                    value = bool(bset[k])
-                    if value != self._global[k]:
-                        entry[k] = value
-                if entry:
-                    self._bots[bid] = entry
-
-            self._log_info("[Account%d] AutoForwarder settings loaded.", self.cfg.index)
-        except Exception as exc:
-            self._log_error("[Account%d] AutoForwarder load error: %s", self.cfg.index, exc)
-
-    def _save(self) -> None:
-        """Atomically persist settings to disk (see helpers.utils.write_json_file_atomic)."""
-        data = {
-            "global": self._global,
-            "bots":   {str(k): v for k, v in self._bots.items()},
-        }
-        err = write_json_file_atomic(self._settings_file, data, indent=4)
+    def _save(self) -> bool:
+        if self._save_blocked:
+            return False
+        err = write_json_file_atomic(
+            self._settings_file,
+            {
+                "version": _SETTINGS_VERSION,
+                "global": self._global,
+                "bots": {str(k): v for k, v in self._bots.items()},
+            },
+            indent=4,
+        )
         if err is not None:
             self._log_error("[Account%d] AutoForwarder save error: %s", self.cfg.index, err)
-
-    # ── ابزارهای کمکی ────────────────────────────────────────────
+        return err is None
 
     def _effective(self, bot_id: int) -> dict[str, bool]:
-        """
-        Return the effective settings for *bot_id*: the global settings with
-        this bot's explicit overrides layered on top.
+        """The global settings with this bot's overrides layered on top."""
+        return {**self._global, **self._bots.get(bot_id, {})}
 
-        v3.2.2 (B-02): this is the merge the old design was missing.
-        Previously it returned ``self._bots.get(bot_id, self._global)`` — a
-        bot entry REPLACED the global wholesale. Because a bot entry used to
-        be a full snapshot of every type, one per-bot command (say
-        ``autofor pic on``) silently disabled every globally enabled type
-        for that bot, permanently, and nothing in the status output showed
-        it.
-
-        The merge is now: ``{**self._global, **self._bots.get(bot_id, {})}``
-        — the global applies unless the bot explicitly overrides that type.
-        """
-        overrides = self._bots.get(bot_id)
-        if not overrides:
-            return self._global
-        return {**self._global, **overrides}
-
-    def _set_bot_override(self, bot_id: int, ftype: str, value: bool) -> None:
-        """
-        Set (or clear) one type's override for a bot.
-
-        v3.2.2 (B-02): when the new value equals the global value for that
-        type, the override is REMOVED rather than stored — so a bot's
-        override set can never grow a redundant entry that shadows a later
-        global change. If the bot ends up with no overrides at all, its
-        entry is removed entirely.
-        """
-        overrides = dict(self._bots.get(bot_id, {}))
-        if value == self._global[ftype]:
-            overrides.pop(ftype, None)
-        else:
-            overrides[ftype] = value
-        if overrides:
-            self._bots[bot_id] = overrides
-        else:
-            self._bots.pop(bot_id, None)
-
-    def _differs_from_global(self, bot_id: int) -> bool:
-        """
-        True if this bot has at least one override that differs from the
-        global value for that type.
-
-        v3.2.2 (B-02): under override-only storage, "differs from the global"
-        no longer means "the whole bot dict != the global dict" — the bot
-        dict holds only the overridden types, so the comparison has to be
-        made per type. An override that equals the global is not an
-        override at all.
-        """
-        overrides = self._bots.get(bot_id)
-        if not overrides:
-            return False
-        return any(overrides.get(k) != self._global.get(k) for k in overrides)
-
-    def _cleanup_if_same(self, bot_id: int) -> None:
-        """
-        Drop a bot's overrides that no longer differ from the global, and
-        remove the bot's entry entirely if nothing is left.
-
-        v3.2.2 (B-02): called after a global change. An override that now
-        matches the global is redundant — the global applies anyway — so
-        keeping it would only risk shadowing a LATER global change.
-        """
-        overrides = self._bots.get(bot_id)
-        if not overrides:
-            self._bots.pop(bot_id, None)
-            return
-        remaining = {
-            k: v for k, v in overrides.items() if v != self._global.get(k)
-        }
-        if remaining:
-            self._bots[bot_id] = remaining
-        else:
-            self._bots.pop(bot_id, None)
-
-    # ── منطق فوروارد ──────────────────────────────────────────────
+    # ── Incoming messages ─────────────────────────────────────────────────
 
     async def _on_incoming(self, event) -> None:
         msg = event.message
-        if msg is None:
-            return
-
-        # Guard: client may be disconnected during reconnection
         client = event.client
+        if msg is None or not event.is_private:
+            return
         if client is None or not client.is_connected():
             return
-
-        # فقط چت‌های خصوصی
-        try:
-            chat = await event.get_chat()
-        except tl_errors.FloodError as exc:
-            wait = flood_seconds(exc)
-            self._log_warning("[Account%d] FloodWait in get_chat: %ss", self.cfg.index, wait)
-            await asyncio.sleep(wait + 5)
-            return
-        except (OSError, OSError, asyncio.TimeoutError) as exc:
-            # Network down or other error during incoming event handling - skip gracefully
-            self._log_warning("[Account%d] Skipping forward: network error in get_chat: %s", self.cfg.index, exc)
-            return
-        except Exception as exc:
-            self._log_error("[Account%d] Unexpected error in get_chat: %s", self.cfg.index, exc)
-            return
-        if not isinstance(chat, User):
-            return
-
-        try:
-            sender = await event.get_sender()
-        except tl_errors.FloodError as exc:
-            wait = flood_seconds(exc)
-            self._log_warning("[Account%d] FloodWait in get_sender: %ss", self.cfg.index, wait)
-            await asyncio.sleep(wait + 5)
-            return
-        except (OSError, OSError, asyncio.TimeoutError) as exc:
-            self._log_warning("[Account%d] Network error in get_sender: %s", self.cfg.index, exc)
-            return
-        except Exception as exc:
-            self._log_error("[Account%d] Unexpected error in get_sender: %s", self.cfg.index, exc)
-            return
-        if sender is None or not getattr(sender, "bot", False):
-            return
-
         ctype = _content_type(msg)
         if ctype is None:
             return
-
-        settings = self._effective(sender.id)
-
-        # ── txt / link: فوروارد فوری به همان بات ── ──────────────────
-        #
-        # v3.2.2 (B-12): "link" is handled on the same immediate path as
-        # "txt" — a WebPage-preview message is sent back to the bot as text
-        # (its caption plus the URL), exactly like a plain text message.
-        if ctype in ("txt", "link"):
-            if not settings.get(ctype, False):
-                return
-            try:
-                await event.client.send_message(event.chat_id, msg.message)
-                await safe_delete(event.client, event.chat_id, msg.id)
-                self._log_debug(
-                    "[Account%d] %s forwarded to bot %d.",
-                    self.cfg.index, ctype, sender.id,
-                )
-            except tl_errors.FloodError as exc:
-                wait = flood_seconds(exc)
-                self._log_warning("[Account%d] FloodWait in send_message: %ss", self.cfg.index, wait)
-                await asyncio.sleep(wait + 5)
-            except (OSError, OSError, asyncio.TimeoutError) as exc:
-                self._log_warning("[Account%d] Network error in send_message: %s", self.cfg.index, exc)
-            except Exception as exc:
-                self._log_error(
-                    "[Account%d] %s forward error: %s", self.cfg.index, ctype, exc
-                )
+        # Nothing enables this type anywhere: skip the entity lookup.
+        if not (self._global[ctype] or any(o.get(ctype) for o in self._bots.values())):
             return
 
-        # ── media: بررسی تنظیم و افزودن به queue ─────────────────
-        if not settings.get(ctype, False):
-            return
-
-        bid = sender.id
-
-        # جلوگیری از تکراری شدن
-        if msg.id in self._queued_ids.get(bid, set()):
-            self._log_debug(
-                "[Account%d] Duplicate msg %d skipped.", self.cfg.index, msg.id
-            )
-            return
-
-        # chat_id هم ذخیره می‌کنیم تا موقع flush بدونیم کجا بفرستیم
-        self._queues.setdefault(bid, []).append((msg.id, msg.media, msg, event.chat_id))
-        self._queued_ids.setdefault(bid, set()).add(msg.id)
-
-        self._log_debug(
-            "[Account%d] Queued %s msg %d from bot %d (queue: %d).",
-            self.cfg.index, ctype, msg.id, bid, len(self._queues[bid]),
-        )
-
-        # اگه به سقف album رسیدیم، بلافاصله flush کن
-        if len(self._queues[bid]) >= _ALBUM_MAX:
-            if bid in self._timers:
-                self._timers[bid].cancel()
-                self._timers.pop(bid, None)
-            task = asyncio.create_task(
-                self._flush(event.client, bid, immediate=True),
-                name=f"autofor_flush_a{self.cfg.index}_b{bid}",
-            )
-            self._timers[bid] = task
-            return
-
-        # ریست timer
-        if bid in self._timers:
-            self._timers[bid].cancel()
-        task = asyncio.create_task(
-            self._flush(event.client, bid, immediate=False),
-            name=f"autofor_flush_a{self.cfg.index}_b{bid}",
-        )
-        self._timers[bid] = task
-
-    async def _flush(
-        self,
-        client: TelegramClient,
-        bot_id: int,
-        immediate: bool = False,
-    ) -> None:
-        """
-        پیام‌های queue شده را گروه‌بندی کرده و به همان چت بات ارسال می‌کند.
-        سپس پیام‌های اصلی را حذف می‌کند.
-        """
         try:
-            if not immediate:
-                await asyncio.sleep(_GROUP_DELAY)
-
-            queue = self._queues.pop(bot_id, [])
-            self._queued_ids.pop(bot_id, None)
-        finally:
-            # Ensure timer is removed even if task is cancelled or crashes before pop
-            self._timers.pop(bot_id, None)
-
-        if not queue:
+            bot = await event.get_chat()  # private chat: the sender
+        except Exception as exc:
+            self._log_warning("[Account%d] get_chat failed: %s", self.cfg.index, exc)
+            return
+        if not (isinstance(bot, User) and bot.bot) or not self._effective(bot.id)[ctype]:
             return
 
-        settings    = self._effective(bot_id)
-        use_caption = settings.get("caption", False)
+        if ctype in ("txt", "link"):
+            self._spawn(self._send_text(client, bot.id, event.chat_id, msg, ctype))
+            return
 
-        # chat_id یکسانه برای همه پیام‌های این queue (همه از یه بات میان)
-        bot_chat_id = queue[0][3]
+        queue = self._queues.setdefault(bot.id, [])
+        if any(queued.id == msg.id for queued, _ in queue):
+            return
+        queue.append((msg, ctype))
 
-        # جداسازی audio (audio نمی‌تونه در album با عکس/ویدیو باشه)
-        audio_items = [(mid, med, msg) for mid, med, msg, _ in queue if _is_audio(msg)]
-        other_items = [(mid, med, msg) for mid, med, msg, _ in queue if not _is_audio(msg)]
+        timer = self._timers.pop(bot.id, None)
+        if timer:
+            timer.cancel()
+        if len(queue) >= _ALBUM_MAX:
+            self._spawn(self._send_media(client, bot.id, event.chat_id, self._queues.pop(bot.id)))
+        else:
+            self._timers[bot.id] = self._spawn(self._debounce(client, bot.id, event.chat_id))
 
-        # ارسال media معمولی در batches به همان بات
-        if other_items:
-            await self._send_batched(client, other_items, bot_chat_id, use_caption, bot_id)
+    def _spawn(self, coro) -> asyncio.Task:
+        task = asyncio.create_task(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return task
 
-        # ارسال audio‌ها تک‌تک به همان بات
-        for mid, med, msg in audio_items:
+    async def _debounce(self, client: TelegramClient, bot_id: int, chat_id: int) -> None:
+        await asyncio.sleep(_GROUP_DELAY)
+        # Still the current timer: a cancelled one never gets this far.
+        self._timers.pop(bot_id, None)
+        await self._send_media(client, bot_id, chat_id, self._queues.pop(bot_id, []))
+
+    # ── Loop protection ───────────────────────────────────────────────────
+
+    def _is_duplicate(self, bot_id: int, fingerprint) -> bool:
+        recent = self._recent.setdefault(bot_id, deque())
+        now = time.monotonic()
+        while recent and now - recent[0][0] > _DUPLICATE_WINDOW:
+            recent.popleft()
+        return any(seen == fingerprint for _, seen in recent)
+
+    def _remember(self, bot_id: int, fingerprint) -> None:
+        self._recent.setdefault(bot_id, deque()).append((time.monotonic(), fingerprint))
+
+    async def _allow_send(self, client: TelegramClient, bot_id: int) -> bool:
+        now = time.monotonic()
+        if now < self._paused.get(bot_id, 0):
+            return False
+        sends = self._sends.setdefault(bot_id, deque())
+        while sends and now - sends[0] > _RATE_WINDOW:
+            sends.popleft()
+        if len(sends) < _RATE_LIMIT:
+            sends.append(now)
+            return True
+
+        self._paused[bot_id] = now + _PAUSE_SECONDS
+        sends.clear()
+        self._log_warning("[Account%d] Loop guard: bot %d paused.", self.cfg.index, bot_id)
+        try:
+            await client.send_message(
+                "me",
+                f"⚠️ فوروارد خودکار برای بات `{bot_id}` به دلیل احتمال حلقه "
+                f"{int(_PAUSE_SECONDS // 60)} دقیقه متوقف شد.",
+            )
+        except Exception as exc:
+            self._log_warning("Loop guard notice failed: %s", exc)
+        return False
+
+    # ── Sending ───────────────────────────────────────────────────────────
+
+    async def _with_flood_retry(self, send) -> None:
+        """Await ``send()``, sleeping through flood waits. Other errors propagate."""
+        for attempt in range(_FLOOD_RETRIES + 1):
             try:
-                cap = msg.message if use_caption else None
-                await client.send_file(bot_chat_id, med, caption=cap)
-                await safe_delete(client, bot_chat_id, mid)
-                self._log_debug(
-                    "[Account%d] Audio %d forwarded to bot %d.",
-                    self.cfg.index, mid, bot_id,
-                )
+                await send()
+                return
+            except FLOOD_ERRORS as exc:
+                wait = flood_seconds(exc)
+                if attempt == _FLOOD_RETRIES or wait > _MAX_FLOOD_WAIT:
+                    raise
+                self._log_warning("[Account%d] FloodWait %ss, retrying.", self.cfg.index, wait)
+                await asyncio.sleep(wait + 1)
+
+    async def _send_text(self, client, bot_id: int, chat_id: int, msg, ctype: str) -> None:
+        async with self._locks.setdefault(bot_id, asyncio.Lock()):
+            if not self._effective(bot_id)[ctype]:
+                return
+            fingerprint = (msg.message, str(msg.entities or []))
+            if self._is_duplicate(bot_id, fingerprint):
+                self._log_debug("[Account%d] Repeated text from bot %d skipped.", self.cfg.index, bot_id)
+                return
+            if not await self._allow_send(client, bot_id):
+                return
+            # Remembered before sending: an echo can arrive during the await.
+            self._remember(bot_id, fingerprint)
+            try:
+                await self._with_flood_retry(lambda: client.send_message(
+                    chat_id,
+                    msg.message,
+                    parse_mode=None,
+                    formatting_entities=msg.entities or [],
+                    link_preview=isinstance(msg.media, MessageMediaWebPage),
+                ))
             except Exception as exc:
-                self._log_error(
-                    "[Account%d] Audio forward error (msg %d, bot %d): %s",
-                    self.cfg.index, mid, bot_id, exc,
-                )
+                self._log_error("[Account%d] %s forward error: %s", self.cfg.index, ctype, exc)
+                return
+            await safe_delete(client, chat_id, msg.id)
 
-    async def _send_batched(
-        self,
-        client: TelegramClient,
-        items: list,
-        bot_chat_id: int,
-        use_caption: bool,
-        bot_id: int,
-    ) -> None:
-        """
-        رسانه‌ها را در batch‌های حداکثر ۱۰ تایی به همان چت بات ارسال می‌کند.
-        در صورت شکست album، یک‌به‌یک امتحان می‌کند.
-        """
-        for i in range(0, len(items), _ALBUM_MAX):
-            batch = items[i : i + _ALBUM_MAX]
-
-            files   = [med for _, med, _ in batch]
-            all_ids = [mid for mid, _, _ in batch]
-
-            final_cap: str | None = None
-            if use_caption:
-                parts = [msg.message for _, _, msg in batch if msg.message]
-                if parts:
-                    final_cap = "\n---\n".join(parts)
-
-            # v3.0.9 fix: track which original message IDs were actually
-            # sent successfully, per item — not one batch-wide flag. The
-            # old `sent_ok` boolean was set True/False for the *whole*
-            # batch based on the one-by-one fallback's last failure, so a
-            # single failed item among several successes caused ALL
-            # originals in the batch (including the ones that genuinely
-            # forwarded) to be left undeleted — permanent duplicate
-            # content in the bot chat. `sent_ids` now records exactly
-            # which originals may be safely deleted.
-            sent_ids: list[int] = []
-            try:
-                if len(files) == 1:
-                    await client.send_file(bot_chat_id, files[0], caption=final_cap)
+    async def _send_media(self, client, bot_id: int, chat_id: int, items: list) -> None:
+        """Send queued media in arrival order, grouping compatible neighbours."""
+        async with self._locks.setdefault(bot_id, asyncio.Lock()):
+            settings = self._effective(bot_id)
+            groups: list[tuple[str | None, list]] = []
+            for msg, ctype in items:
+                if not settings[ctype]:
+                    continue
+                fingerprint = _fingerprint(msg.media)
+                if self._is_duplicate(bot_id, fingerprint):
+                    continue
+                self._remember(bot_id, fingerprint)
+                kind = _album_kind(msg.media)
+                if kind and groups and groups[-1][0] == kind and len(groups[-1][1]) < _ALBUM_MAX:
+                    groups[-1][1].append(msg)
                 else:
-                    await client.send_file(bot_chat_id, files, caption=final_cap)
-                sent_ids = list(all_ids)
-                self._log_debug(
-                    "[Account%d] Batch of %d media forwarded to bot %d.",
-                    self.cfg.index, len(files), bot_id,
-                )
-            except Exception as exc:
-                self._log_error(
-                    "[Account%d] Album send failed (bot %d): %s — retrying one-by-one.",
-                    self.cfg.index, bot_id, exc,
-                )
-                for mid, med, msg in batch:
-                    try:
-                        cap = msg.message if use_caption else None
-                        await client.send_file(bot_chat_id, med, caption=cap)
-                        sent_ids.append(mid)
-                    except Exception as exc2:
-                        self._log_error(
-                            "[Account%d] Fallback send FAILED for msg %d: %s",
-                            self.cfg.index, mid, exc2,
-                        )
+                    groups.append((kind, [msg]))
 
-            # حذف پیام‌های اصلی فقط برای آیتم‌هایی که واقعاً ارسال شدند
-            if sent_ids:
+            for _, batch in groups:
+                if not await self._allow_send(client, bot_id):
+                    return
+                await self._send_group(client, bot_id, chat_id, batch, settings["caption"])
+
+    async def _send_group(self, client, bot_id: int, chat_id: int, batch: list, captions: bool) -> None:
+        async def send(messages: list) -> None:
+            text = [(m.message or "") if captions else "" for m in messages]
+            entities = [list(m.entities or []) if captions else [] for m in messages]
+            single = len(messages) == 1
+            await self._with_flood_retry(lambda: client.send_file(
+                chat_id,
+                messages[0].media if single else [m.media for m in messages],
+                caption=text[0] if single else list(text),
+                parse_mode=None,
+                formatting_entities=entities[0] if single else list(entities),
+            ))
+
+        sent: list[int] = []
+        try:
+            await send(batch)
+            sent = [m.id for m in batch]
+        except FLOOD_ERRORS as exc:
+            # One-by-one would only add requests to a rate limit.
+            self._log_error("[Account%d] Giving up on flood wait (bot %d): %s", self.cfg.index, bot_id, exc)
+        except (OSError, tl_errors.ServerError) as exc:
+            # The album may have arrived; resending could duplicate it.
+            self._log_error("[Account%d] Send interrupted (bot %d): %s", self.cfg.index, bot_id, exc)
+        except Exception as exc:
+            self._log_error("[Account%d] Send failed (bot %d): %s", self.cfg.index, bot_id, exc)
+            for msg in batch if len(batch) > 1 else []:
                 try:
-                    await safe_delete(client, bot_chat_id, sent_ids)
-                except Exception as exc:
-                    self._log_error(
-                        "[Account%d] Delete originals failed (bot %d): %s",
-                        self.cfg.index, bot_id, exc,
-                    )
-            if len(sent_ids) < len(all_ids):
-                self._log_warning(
-                    "[Account%d] Skipping delete for %d/%d item(s) — send failed for bot %d.",
-                    self.cfg.index, len(all_ids) - len(sent_ids), len(all_ids), bot_id,
-                )
+                    await send([msg])
+                    sent.append(msg.id)
+                except FLOOD_ERRORS:
+                    break
+                except Exception as exc2:
+                    self._log_error("[Account%d] Send failed for msg %d: %s", self.cfg.index, msg.id, exc2)
+        if sent:
+            await safe_delete(client, chat_id, sent)
 
-    # ── دستور: autofor <type> <on/off> ───────────────────────────
+    # ── Commands ──────────────────────────────────────────────────────────
 
     async def _on_command(self, event) -> None:
-        text = (event.raw_text or "").strip()
-        if not text.lower().startswith("autofor"):
+        parts = (event.raw_text or "").split()
+        words = [p.lower() for p in parts]
+        if words in (["forward", "status"], ["autofor", "status"]):
+            if await self._is_saved_messages(event):
+                await self._cmd_status(event)
+            return
+        if not words or words[0] != "autofor":
             return
 
-        parts = text.split()
-        if len(parts) < 3:
-            await event.edit(
-                "❌ فرمت نادرست.\n"
-                "استفاده: `autofor <type> <on/off>`\n"
-                "type: `txt` | `link` | `pic` | `vid` | `file` | `caption` | `all`"
-            )
-            return
-
-        ftype  = parts[1].lower()
-        action = parts[2].lower()
-
-        if ftype not in _DEFAULT and ftype != "all":
-            await event.edit(
-                f"❌ نوع نامعتبر: `{ftype}`\n"
-                "مقادیر مجاز: `txt`, `link`, `pic`, `vid`, `file`, `caption`, `all`"
-            )
-            return
-        if action not in ("on", "off"):
-            await event.edit("❌ عمل نامعتبر. از `on` یا `off` استفاده کنید.")
-            return
-
-        client   = event.client
-        me_id    = await self._get_me_id(client)
-        is_saved = (event.chat_id == me_id)
-        state    = (action == "on")
-
-        # ── Saved Messages → تنظیم کلی ───────────────────────────
-        if is_saved:
-            if ftype == "all":
-                for k in _ALL_CONTENT_TYPES:
-                    self._global[k] = state
-                label = "همه انواع (به جز caption)"
-            else:
-                self._global[ftype] = state
-                label = f"`{ftype}`"
-
-            # v3.2.2 (B-02): a global change must not leave a bot's override
-            # set pointing at a stale value. Any bot override that now
-            # equals the global is no longer an override at all, so it is
-            # dropped — otherwise the bot would keep shadowing the global
-            # for a type the user never meant to differentiate.
-            for bid in list(self._bots):
-                self._cleanup_if_same(bid)
-            self._save()
-
-            status_lines = [
-                f"✅ Auto-forward کلی {label} **{'فعال' if state else 'غیرفعال'}** شد.\n",
-                "**وضعیت فعلی:**",
-            ]
-            for k, v in self._global.items():
-                status_lines.append(f"  • `{k}`: {'✅ ON' if v else '❌ OFF'}")
-            await event.edit("\n".join(status_lines), parse_mode="Markdown")
-            self._log_info(
-                "[Account%d] Global autofor %s → %s.", self.cfg.index, ftype, action
-            )
-
-        # ── چت بات → تنظیم اختصاصی ──────────────────────────────
-        else:
-            chat = await event.get_chat()
-            if not isinstance(chat, User) or not getattr(chat, "bot", False):
+        args = words[1:]
+        if args != ["reset"]:
+            error = None
+            if len(args) != 2:
+                error = (
+                    "❌ فرمت نادرست.\n"
+                    "• `autofor <type> <on/off>`\n"
+                    "• `autofor status`\n"
+                    "• `autofor reset`\n"
+                    f"type: {_TYPE_LIST}"
+                )
+            elif args[0] not in _DEFAULT and args[0] != "all":
+                error = f"❌ نوع نامعتبر: `{args[0]}`\nمقادیر مجاز: {_TYPE_LIST}"
+            elif args[1] not in ("on", "off"):
+                error = "❌ عمل نامعتبر. از `on` یا `off` استفاده کنید."
+            if error:
+                await self._safe_edit(event, error)
                 return
 
-            bid      = chat.id
-            bot_name = f"@{chat.username}" if chat.username else str(bid)
+        if await self._is_saved_messages(event):
+            if args == ["reset"]:
+                await self._safe_edit(event, "ℹ️ `autofor reset` فقط در چت یک بات کار می‌کند.")
+                return
+            bot = None
+        else:
+            bot = await event.get_chat()
+            if not (isinstance(bot, User) and bot.bot):
+                return
+        await self._apply(event, bot, args)
 
-            # v3.2.2 (B-02): store an OVERRIDE for the affected type(s)
-            # only — never a full snapshot of the global. _set_bot_override()
-            # drops an override that matches the global and removes the
-            # bot's entry once it holds no overrides at all.
-            if ftype == "all":
-                for k in _ALL_CONTENT_TYPES:
-                    self._set_bot_override(bid, k, state)
-                label = "همه انواع (به جز caption)"
-            else:
-                self._set_bot_override(bid, ftype, state)
-                label = f"`{ftype}`"
+    async def _apply(self, event, bot: User | None, args: list[str]) -> None:
+        """Change global (bot is None) or per-bot settings and report them."""
+        if bot is None:
+            self._paused.clear()
+        else:
+            self._paused.pop(bot.id, None)
 
-            self._save()
+        if args == ["reset"]:
+            self._bots.pop(bot.id, None)
+            title = "✅ این بات دوباره از تنظیمات کلی پیروی می‌کند."
+        else:
+            ftype, action = args
+            types = _ALL_CONTENT_TYPES if ftype == "all" else (ftype,)
+            target = self._global if bot is None else self._bots.setdefault(bot.id, {})
+            for key in types:
+                target[key] = action == "on"
+            label = "همه انواع (به جز caption)" if ftype == "all" else f"`{ftype}`"
+            scope = "کلی" if bot is None else f"برای {self._bot_name(bot, bot.id)}"
+            title = f"✅ Auto-forward {label} {scope} **{'فعال' if action == 'on' else 'غیرفعال'}** شد."
 
-            # The effective value for this bot is the merged one — it is
-            # what actually governs the live forward filter.
-            effective = self._effective(bid)
-            overrides = self._bots.get(bid, {})
-            status_lines = [
-                f"✅ Auto-forward {label} برای {bot_name} **{'فعال' if state else 'غیرفعال'}** شد.\n",
-                f"**وضعیت {bot_name} (ادغام‌شده با کلی):**",
-            ]
-            for k, v in effective.items():
-                mark = "✏️ " if k in overrides else ""
-                status_lines.append(f"  • {mark}`{k}`: {'✅ ON' if v else '❌ OFF'}")
-            await event.edit("\n".join(status_lines), parse_mode="Markdown")
-            self._log_info(
-                "[Account%d] Bot-specific autofor for %d: %s → %s.",
-                self.cfg.index, bid, ftype, action,
-            )
+        note = "" if self._save() else _NOT_SAVED
+        if bot is None:
+            settings, overrides = self._global, {}
+        else:
+            settings, overrides = self._effective(bot.id), self._bots.get(bot.id, {})
+        lines = [title + note, "", "**وضعیت فعلی:**"]
+        lines += [f"  • {'✏️ ' if k in overrides else ''}`{k}`: {_flag(v)}" for k, v in settings.items()]
+        await self._safe_edit(event, "\n".join(lines), parse_mode="Markdown")
 
-    # ── دستور: forward status ─────────────────────────────────────
+    @staticmethod
+    def _bot_name(entity, bot_id: int) -> str:
+        username = getattr(entity, "username", None)
+        return f"@{username}" if username else str(bot_id)
 
-    async def _on_status(self, event) -> None:
-        text = (event.raw_text or "").strip().lower()
-        if text != "forward status":
-            return
-
-        client = event.client
-        if not await self._is_saved_messages(event):
-            return
-
+    async def _cmd_status(self, event) -> None:
         lines = ["📊 **Auto-Forward Status:**", "\n**تنظیمات کلی:**"]
-        for k, v in self._global.items():
-            lines.append(f"  • `{k}`: {'✅ ON' if v else '❌ OFF'}")
+        lines += [f"  • `{k}`: {_flag(v)}" for k, v in self._global.items()]
 
-        # v3.2.2 (B-02): the per-bot block now shows the MERGED effective
-        # settings — what actually governs the live filter for that bot —
-        # and marks which types are the bot's own OVERRIDE of the global.
-        #
-        # Before this fix, a bot entry was a full snapshot, so this block
-        # listed only the types that DIFFERED from the global. Every type
-        # the bot inherited from the global was invisible — and every type
-        # the bot's snapshot had silently turned OFF (thereby shadowing a
-        # globally-enabled rule) was invisible too. The user saw "everything
-        # follows the global" while a global rule was in fact being
-        # overridden. The merged view is shown now, with an explicit marker
-        # on genuine overrides.
-        diff_bots = {
-            bid: s for bid, s in self._bots.items()
-            if any(self._effective(bid).get(k) for k in s)
-        }
-        if diff_bots:
+        if self._bots:
             lines.append("\n**تنظیمات بات‌ها (ادغام‌شده با کلی):**")
-            for bid, overrides in diff_bots.items():
+            for bot_id, overrides in list(self._bots.items()):
                 try:
-                    ent  = await client.get_entity(bid)
-                    name = f"@{ent.username}" if ent.username else str(bid)
+                    entity = await event.client.get_entity(bot_id)
                 except Exception:
-                    name = str(bid)
-                effective = self._effective(bid)
-                lines.append(f"\n**{name}:**")
-                for k, v in effective.items():
-                    mark = "✏️ " if k in overrides else ""
-                    lines.append(
-                        f"  • {mark}`{k}`: {'✅ ON' if v else '❌ OFF'}   "
-                        f"(کلی: {'✅' if self._global.get(k) else '❌'})"
-                    )
+                    entity = None
+                lines.append(f"\n**{self._bot_name(entity, bot_id)}:**")
+                lines += [
+                    f"  • {'✏️ ' if k in overrides else ''}`{k}`: {_flag(v)}"
+                    for k, v in self._effective(bot_id).items()
+                    if v or k in overrides
+                ]
             lines.append("\n_✏️ = تنظیم مخصوص این بات (override)_")
         else:
             lines.append("\n_همه بات‌ها از تنظیمات کلی پیروی می‌کنند._")
 
         if self._queues:
             lines.append("\n**Queue های فعال:**")
-            for bid, q in self._queues.items():
-                lines.append(f"  • Bot `{bid}`: {len(q)} پیام در صف")
+            lines += [f"  • Bot `{b}`: {len(q)} پیام در صف" for b, q in self._queues.items()]
 
-        await event.edit("\n".join(lines), parse_mode="Markdown")
-        self._log_debug("[Account%d] Forward status displayed.", self.cfg.index)
+        chunks = [""]
+        for line in lines:
+            if chunks[-1] and len(chunks[-1]) + len(line) >= _STATUS_CHUNK:
+                chunks.append("")
+            chunks[-1] += line + "\n"
+        await self._safe_edit(event, chunks[0], parse_mode="Markdown")
+        for chunk in chunks[1:]:
+            await event.respond(chunk, parse_mode="Markdown")

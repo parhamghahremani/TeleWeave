@@ -3,8 +3,8 @@ Module metadata for ModuleManager.
 ============================================================
 
 DATA ONLY — this file must not import anything from the project.
-It is read by the module's __init__.py (which copies the fields
-onto the Module subclass) and by help_handler.py. Keeping it
+It is read by the sibling module, which assigns the fields to its
+Module subclass. Keeping it
 import-free makes an import cycle structurally impossible.
 
 Fields
@@ -49,4 +49,3 @@ help_extra = (
     "• ویرایش مستقیم `enabled_modules.json` هم پشتیبانی می‌شود و به‌صورت خودکار شناسایی می‌شود — نتیجه با استفاده از دستورات بالا یکسان است\n"
     "• این دستور فقط در Saved Messages کار می‌کند\n"
 )
-

@@ -11,7 +11,7 @@ from __future__ import annotations
 
 # Logging is provided by Module._log_* helpers; no module-level logger needed.
 # MockEvent (the Simple Bridge layer used by _execute_command_directly below)
-# now lives in modules/bridge.py, shared rather than private to this file.
+# now lives in modules/_infra/bridge.py, shared rather than private to this file.
 
 #: Soft cap on how many distinct (chat, message) reaction states to keep in
 #: memory at once. Evicted oldest-first, in a batch (down to half the cap),

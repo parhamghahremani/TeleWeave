@@ -1,12 +1,14 @@
 """
 Userbot/modules/packages/info_handler
-════════════════════════════════════════════════════════════════
+═════════════════════════════════════════════════════════════════
 Message info — the `info` command.
 
 Layout
 ------
 ``labels.py``   the display labels for the message and entity types
 ``handlers.py``  the InfoHandler class — dispatch and the report builder
+``details.py``   the file / video / photo / link / other sections
+``formatting.py``  escaped, length-capped HTML helpers
 ``info.py``      the help texts and metadata (data only, no imports)
 
 The module contract is the same as every other module: a ``Module``
@@ -16,7 +18,7 @@ loader discovers the package through this ``__init__.py``.
 The metadata lives in ``info.py`` (data only, no imports), and is
 copied onto the class below — because ``help_handler.py`` and
 ``core/loader.py`` read it off the *instance*.
-════════════════════════════════════════════════════════════════
+═════════════════════════════════════════════════════════════════
 """
 from __future__ import annotations
 
@@ -29,10 +31,6 @@ from Userbot.modules.packages.info_handler.info import (
     help_extra,
     help_text,
     name,
-)
-from Userbot.modules.packages.info_handler.labels import (
-    _ENTITY_LABELS,
-    _TYPE_LABELS,
 )
 
 # Copy the metadata onto the class — `help_handler.py` and
@@ -58,6 +56,4 @@ __all__ = [
     "desc",
     "help_text",
     "help_extra",
-    "_ENTITY_LABELS",
-    "_TYPE_LABELS",
 ]

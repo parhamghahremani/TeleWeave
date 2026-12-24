@@ -1042,10 +1042,12 @@ class ReactionCommands(Module):
     ) -> None:
         """
         Execute a command by directly invoking the target module's handler.
-        Uses a MockEvent (modules/bridge.py) that is fully compatible with
+        Uses a MockEvent (modules/_infra/bridge.py) that is fully compatible with
         clearer.py, join_left.py, info_handler.py, and whois_handler.py.
 
-        Falls back to send_message if direct invocation is unavailable.
+        If the command cannot be run, a notice goes to Saved Messages. The
+        command text is never posted to the chat: Telethon does not deliver
+        a client's own sent messages to its handlers, so it would not run.
 
         v3.1.8 (G2, revised): `chat_kind` is now a parameter, expected to be
         the classification already computed once by the caller
@@ -1098,8 +1100,6 @@ class ReactionCommands(Module):
             chat_kind = await self._classify_peer(peer_cls(real_id), client)
 
         mock_is_private = chat_kind in ("private", "bot")
-        mock_is_group = chat_kind == "group"
-        mock_is_channel = chat_kind == "channel"
 
         # ── clear (compatible with clearer.py) ────────────────────────────
         if command_name == "clear":
@@ -1108,8 +1108,7 @@ class ReactionCommands(Module):
                 try:
                     mock_event = MockEvent(
                         client, chat_id, target_msg_id, command_text,
-                        is_private=mock_is_private, is_group=mock_is_group,
-                        is_channel=mock_is_channel,
+                        is_private=mock_is_private,
                     )
                     await clearer_instance._on_command(mock_event)
                     self._log_debug("✅ Invoked clearer directly")
@@ -1129,8 +1128,7 @@ class ReactionCommands(Module):
                     mock_event = MockEvent(
                         client, chat_id, target_msg_id, command_text,
                         target_msg=target_msg,
-                        is_private=mock_is_private, is_group=mock_is_group,
-                        is_channel=mock_is_channel,
+                        is_private=mock_is_private,
                     )
                     # Call _dispatch which routes to _handle_join or _handle_left
                     await join_left_instance._dispatch(mock_event)
@@ -1149,8 +1147,7 @@ class ReactionCommands(Module):
                     mock_event = MockEvent(
                         client, chat_id, target_msg_id, command_text,
                         target_msg=target_msg,
-                        is_private=mock_is_private, is_group=mock_is_group,
-                        is_channel=mock_is_channel,
+                        is_private=mock_is_private,
                     )
                     await info_instance._on_command(mock_event)
                     self._log_debug("✅ Invoked info_handler directly")
@@ -1168,8 +1165,7 @@ class ReactionCommands(Module):
                     mock_event = MockEvent(
                         client, chat_id, target_msg_id, command_text,
                         target_msg=target_msg,
-                        is_private=mock_is_private, is_group=mock_is_group,
-                        is_channel=mock_is_channel,
+                        is_private=mock_is_private,
                     )
                     await whois_instance._on_command(mock_event)
                     self._log_debug("✅ Invoked whois_handler directly")
@@ -1177,17 +1173,14 @@ class ReactionCommands(Module):
                 except Exception as exc:
                     self._log_error("Direct whois_handler invocation failed: %s", exc)
 
-        # ── Fallback: send as message ─────────────────────────────────────
-        self._log_warning(
-            "Direct invocation not available for '%s', falling back to send_message",
-            command_name
-        )
+        # ── Not executed: tell the owner privately ─────────────────────────
+        self._log_warning("Reaction command not executed: '%s'", command_text)
         try:
             await client.send_message(
-                chat_id,
-                command_text,
-                reply_to=target_msg_id
+                "me",
+                f"⚠️ دستور ری‌اکشن اجرا نشد: `{command_text}`\n"
+                "ماژول غیرفعال است، دستور پشتیبانی نمی‌شود یا اجرا خطا داده است "
+                "(جزئیات در لاگ).",
             )
-            self._log_debug("Sent command as message (fallback)")
         except Exception as exc:
-            self._log_error("Failed to send command: %s", exc)
+            self._log_error("Failed to send notice: %s", exc)

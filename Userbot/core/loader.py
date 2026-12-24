@@ -72,6 +72,7 @@ been removed (see registry.py) — load/reload/unload no longer report to
 anything beyond this loader's own logging.
 ════════════════════════════════════════════════════════════════
 """
+import ast
 import asyncio
 import importlib.util
 import logging
@@ -87,7 +88,7 @@ from Userbot.core.context import ModuleContext
 from Userbot.core.exceptions import ModuleImportError
 from Userbot.core.logging_setup import get_logger
 from Userbot.helpers.utils import read_json_file, write_json_file_atomic
-from Userbot.modules.base import Module
+from Userbot.modules._infra.base import Module
 
 log = get_logger(__name__)
 
@@ -284,6 +285,31 @@ class AccountLoader:
         ]:
             sys.modules.pop(name, None)
 
+    @staticmethod
+    def _purge_info_cache(path: Path) -> None:
+        """
+        Forget the cached ``<stem>_info`` sibling of a single-file module.
+
+        The module imports it under its real dotted name, so without this a
+        reload would keep serving the old metadata. Packages need nothing
+        here: their ``info`` submodule is purged with the package itself.
+        """
+        if path.stem == "__init__":
+            return
+        # Build the dotted module name "Userbot.<subdirs...>.stem_info" by
+        # walking up from the module's folder until we reach "Userbot".
+        # This works whether the file lives in the real project source or a
+        # temp copy used by tests.
+        parts: list[str] = []
+        p = path.parent.resolve()
+        while p.name != "Userbot":
+            parts.append(p.name)
+            p = p.parent
+            if p == p.parent:  # reached filesystem root without "Userbot"
+                return
+        dotted = "Userbot." + ".".join(reversed(parts)) + f".{path.stem}{_INFO_SUFFIX}"
+        sys.modules.pop(dotted, None)
+
     def _import(self, path: Path) -> tuple[Module, ModuleType] | None:
         """
         Import a plugin and instantiate its ``Module``.
@@ -316,6 +342,7 @@ class AccountLoader:
         """
         qual = f"_modules_a{self.cfg.index}.{self._module_name_for_entry(path)}"
         self._purge_module_cache(qual, self._real_package_name(path))
+        self._purge_info_cache(path)
 
         try:
             spec = importlib.util.spec_from_file_location(qual, path)
@@ -385,6 +412,8 @@ class AccountLoader:
             self._log.exception(
                 "setup() failed for %s: %s", stem, exc
             )
+            # Drop whatever handlers setup() managed to register.
+            self._safe_teardown(stem, instance)
             # v3.2.3: purge the whole module (package + its submodules),
             # not just the top-level name — see _purge_module_cache().
             self._purge_module_cache(
@@ -417,6 +446,10 @@ class AccountLoader:
         if stem not in self._loaded:
             return
         instance, _ = self._loaded.pop(stem)
+        self._safe_teardown(stem, instance)
+
+    def _safe_teardown(self, stem: str, instance: Module) -> None:
+        """Run ``teardown()``, logging instead of raising."""
         try:
             instance.teardown(self._client)
         except Exception as exc:
@@ -700,10 +733,13 @@ class AccountLoader:
         to_enable = sorted(new_enabled - self._enabled_extra)
         to_disable = sorted(self._enabled_extra - new_enabled)
 
+        available = set(self.list_available_extra())
         for stem in to_enable:
             # v3.2.3/v3.2.4: the extra module may be a file or a package,
             # in either the new roots or the old flat layout.
-            candidate = self._find_entry(stem, extra_only=True)
+            candidate = (
+                self._find_entry(stem, extra_only=True) if stem in available else None
+            )
             if candidate is None:
                 self._log.warning(
                     "enabled_modules.json now lists '%s', but no such "
@@ -831,6 +867,36 @@ class AccountLoader:
                 names.add(stem)
         return sorted(names)
 
+    def get_extra_info(self, stem: str) -> dict[str, str]:
+        """
+        Read ``category`` and ``desc`` of an extra module without running it.
+
+        The info file is parsed, never imported, so a disabled module stays
+        unexecuted. Returns ``{}`` if nothing can be read.
+        """
+        if stem not in self.list_available_extra():
+            return {}
+        entry = self._find_entry(stem, extra_only=True)
+        if entry is None:
+            return {}
+        info = (
+            entry.with_name("info.py")
+            if entry.stem == "__init__"
+            else entry.with_name(f"{stem}{_INFO_SUFFIX}.py")
+        )
+        found: dict[str, str] = {}
+        try:
+            tree = ast.parse(info.read_text(encoding="utf-8-sig"))
+            for node in tree.body:
+                if not isinstance(node, ast.Assign):
+                    continue
+                for target in node.targets:
+                    if isinstance(target, ast.Name) and target.id in ("category", "desc"):
+                        found[target.id] = str(ast.literal_eval(node.value))
+        except (OSError, SyntaxError, ValueError) as exc:
+            self._log.debug("get_extra_info(%s): %s", stem, exc)
+        return found
+
     def is_extra_enabled(self, stem: str) -> bool:
         """Return whether *stem* is currently in this account's enabled-set."""
         return stem in self._enabled_extra
@@ -846,7 +912,12 @@ class AccountLoader:
         """
         if self.extra_modules_dir is None:
             return False, "Extra modules are not configured for this account."
-        if stem in self._enabled_extra:
+        # Only names that discovery reports are accepted: this rejects path
+        # traversal, `_private` names and `<name>_info` files.
+        if stem not in self.list_available_extra():
+            return False, f"No such extra module: '{stem}'."
+        # Enabled but not loaded (it failed at startup) may be retried.
+        if stem in self._enabled_extra and stem in self._loaded:
             return False, f"'{stem}' is already enabled."
         # v3.2.3/v3.2.4: the extra module may be a file or a package, in
         # either the new single/ + packages/ roots or the old flat layout.
@@ -987,8 +1058,46 @@ class AccountLoader:
                 "(use enable_extra_module() to enable it).", stem,
             )
             return False
-        self._do_unload(stem)
-        return self._do_load(stem, path)
+        return self._swap_module(stem, path)
+
+    def _swap_module(self, stem: str, path: Path) -> bool:
+        """
+        Replace a loaded module, keeping the old one if the new one fails.
+
+        The new code is imported *before* the old instance is torn down, so a
+        syntax error during editing no longer disables a working module.
+        """
+        old = self._loaded.get(stem)
+        if old is None:
+            return self._do_load(stem, path)
+
+        try:
+            result = self._import(path)
+        except ModuleImportError as exc:
+            self._log.error("Import failed for %s: %s", stem, exc)
+            result = None
+        if result is None:
+            self._log.warning("Keeping the previous version of %s.", stem)
+            return False
+
+        self._safe_teardown(stem, old[0])
+        instance, py_mod = result
+        try:
+            instance.setup(self._client)
+        except Exception as exc:
+            self._log.exception("setup() failed for %s: %s", stem, exc)
+            self._safe_teardown(stem, instance)
+            try:
+                old[0].setup(self._client)
+                self._log.warning("Restored the previous version of %s.", stem)
+            except Exception as restore_exc:
+                self._loaded.pop(stem, None)
+                self._log.error("Could not restore %s: %s", stem, restore_exc)
+            return False
+
+        self._loaded[stem] = (instance, py_mod)
+        self._log.info("Reloaded: %s", stem)
+        return True
 
     # v3.2.2 (B-23): `reload_all()` was removed. It had ZERO call sites —
     # hot-reload is per-file (the watchdog calls `reload_module()` for the

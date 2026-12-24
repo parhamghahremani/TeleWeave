@@ -1,12 +1,13 @@
 """
 Userbot/modules/packages/whois_handler
-════════════════════════════════════════════════════════════════
+═════════════════════════════════════════════════════════════════
 Whois — information about a user, channel or group.
 
 Layout
 ------
-``const.py``    the caption/message limits and the cache TTL
-``handlers.py``  the WhoisHandler class — dispatch and the result cache
+``const.py``     the caption limit and the cache TTL
+``builders.py``  the user / channel / group report builders
+``handlers.py``  the WhoisHandler class — commands, cache and delivery
 ``info.py``      the help texts and metadata (data only, no imports)
 
 The module contract is the same as every other module: a ``Module``
@@ -16,17 +17,12 @@ loader discovers the package through this ``__init__.py``.
 The metadata lives in ``info.py`` (data only, no imports), and is
 copied onto the class below — because ``help_handler.py`` and
 ``core/loader.py`` read it off the *instance*.
-════════════════════════════════════════════════════════════════
+═════════════════════════════════════════════════════════════════
 """
 from __future__ import annotations
 
 from Userbot.core.context import ModuleContext
 from Userbot.modules._infra.base import Module
-from Userbot.modules.packages.whois_handler.const import (
-    _CACHE_TTL_SECONDS,
-    _CAPTION_LIMIT,
-    _MESSAGE_LIMIT,
-)
 from Userbot.modules.packages.whois_handler.handlers import WhoisHandler
 from Userbot.modules.packages.whois_handler.info import (
     category,
@@ -59,7 +55,4 @@ __all__ = [
     "desc",
     "help_text",
     "help_extra",
-    "_CAPTION_LIMIT",
-    "_CACHE_TTL_SECONDS",
-    "_MESSAGE_LIMIT",
 ]

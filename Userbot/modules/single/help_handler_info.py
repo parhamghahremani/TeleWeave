@@ -3,8 +3,8 @@ Module metadata for HelpHandler.
 ============================================================
 
 DATA ONLY — this file must not import anything from the project.
-It is read by the module's __init__.py (which copies the fields
-onto the Module subclass) and by help_handler.py. Keeping it
+It is read by the sibling module, which assigns the fields to its
+Module subclass. Keeping it
 import-free makes an import cycle structurally impossible.
 
 Fields
@@ -47,17 +47,7 @@ help_extra = (
     "• اگر نام دقیق را نمی‌دانید، بخشی از نام را بنویسید\n"
     "• سیستم پیشنهاد‌های مشابه را نمایش می‌دهد\n"
     "\n"
-    "دسته‌بندی‌ها:\n"
-    "• پاک‌سازی: clearer و auto_clearer\n"
-    "• فوروارد: auto_forwarder\n"
-    "• اطلاعات: info_handler و whois_handler\n"
-    "• عضویت و ترک: join_left\n"
-    "• Reaction: reaction_commands\n"
-    "• سیستم: system\n"
-    "• عمومی: help_handler\n"
-    "\n"
     "نکات مهم:\n"
     "• این دستور فقط در Saved Messages کار می‌کند\n"
     "• همه ماژول‌ها برای همه اکانت‌ها قابل دسترسی هستند\n"
 )
-

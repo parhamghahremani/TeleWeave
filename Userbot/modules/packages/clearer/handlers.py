@@ -1,24 +1,24 @@
 """
 Userbot/modules/packages/clearer/handlers.py
-════════════════════════════════════════════════════════════════
+═════════════════════════════════════════════════════════════════
 The Clearer module class — command dispatch and the scan/delete flow.
 
 The behavioural core of the module. It holds the per-session bot-sender
-cache and the set of chats with a `clear` already running, and it
-orchestrates the filter table in ``filters.py``.
+cache and the running `clear` tasks. Argument parsing lives in
+``filters.py``.
 
 v3.2.5: the type filters and the valid-argument set moved to
 ``filters.py`` (see that file for the `clear all` fix), and the help
 texts moved to ``info.py``.
-════════════════════════════════════════════════════════════════
+═════════════════════════════════════════════════════════════════
 """
 from __future__ import annotations
 
-import re
+import asyncio
 import time
 
 from telethon import TelegramClient, events
-from telethon.tl.types import User
+from telethon.tl.types import DocumentAttributeFilename, User
 
 from Userbot.core.context import ModuleContext
 from Userbot.helpers.utils import (
@@ -27,384 +27,270 @@ from Userbot.helpers.utils import (
     batch_delete,
     classify_message,
     flood_seconds,
-    get_file_extension,
+    is_audio,
 )
 from Userbot.modules._infra.base import Module
 from Userbot.modules.packages.clearer.filters import (
     TYPE_FILTERS,
-    VALID_ARGS,
-    FILE_FORMAT_PATTERN,
-    FileFormatFilter,
+    ClearRequest,
+    parse_args,
+)
+
+_FLOOD_RETRIES = 3
+_MAX_FLOOD_WAIT = 600     # longer waits are not slept through
+_SCOPE_LABELS = {"all": "همه", "self": "خودم", "bot": "ربات‌ها"}
+_LIMIT_NOTE = (
+    "• ⚠️ اسکن به دلیل محدودیت تعداد متوقف شد — "
+    "ممکن است پیام‌های قدیمی‌تری باقی مانده باشند"
+)
+_INCOMPLETE_NOTE = (
+    "• ⚠️ اسکن ناقص ماند — ممکن است پیام‌های بیشتری باقی مانده باشند"
 )
 
 
-class Clearer(Module):
-    name = "clearer"
-    category = "cleaning"
-    desc = "پاک‌سازی دستی پیام‌ها"
+def _message_type(msg) -> str:
+    """classify_message(), except audio and voice are `other` even with a caption."""
+    return "other" if is_audio(msg.media) else classify_message(msg)
 
+
+def _file_name(msg) -> str:
+    document = getattr(msg.media, "document", None)
+    for attr in document.attributes if document else []:
+        if isinstance(attr, DocumentAttributeFilename):
+            return attr.file_name
+    return ""
+
+
+class Clearer(Module):
     def __init__(self, context: ModuleContext) -> None:
         super().__init__(context)
         # Per-session cache: sender_id → is_bot (bool).
         # Populated lazily in _is_bot_sender() to avoid per-message
         # get_entity() calls (which were a hidden FloodWait risk).
         self._bot_peer_cache: dict[int, bool] = {}
-        # v3.0.9: guards against two overlapping `clear` runs in the same
-        # chat (e.g. a double-tap or a queued duplicate command) racing
-        # each other — both scanning/deleting concurrently, overlapping
-        # IDs, and producing a misleading second report.
-        self._active_clears: set[int] = set()
+        # chat id -> running clear. One per chat: two would overlap.
+        self._active_clears: dict[int, asyncio.Task] = {}
 
     def setup(self, client: TelegramClient) -> None:
         self._add_handler(client, events.NewMessage(outgoing=True), self._on_command)
         self._log_info("Clearer ready.")
 
     def teardown(self, client: TelegramClient) -> None:
-        self._bot_peer_cache.clear()
+        for task in self._active_clears.values():
+            task.cancel()
         self._active_clears.clear()
+        self._bot_peer_cache.clear()
         super().teardown(client)
 
     # ── Command dispatcher ─────────────────────────────────────────────────
 
     async def _on_command(self, event) -> None:
-        text = (event.raw_text or "").strip()
-        parts = text.split()
-
+        parts = (event.raw_text or "").split(maxsplit=1)
         if not parts or parts[0].lower() != "clear":
             return
 
-        client = event.client
-        args = [p.lower() for p in parts[1:]]
+        # Strict validation: an invalid command is silently ignored.
+        request = parse_args(parts[1] if len(parts) > 1 else "")
+        if request is None:
+            return
 
-        # ── STRICT VALIDATION ─────────────────────────────────────────────
-        # If any argument is invalid, silently ignore the command.
-        # This prevents false positives like `clear fvjnfvo`.
-        # Also accepts file format filters: file[zip,pdf] or file(zip,pdf)
-        for arg in args:
-            if not self._is_valid_arg(arg):
-                return
-
-        # Determine filter scope and file format filter
-        scope: str = "all"  # all | self | bot
-        type_args: list[str] = []
-        file_format_filter: FileFormatFilter | None = None
-
-        for arg in args:
-            if arg in TYPE_FILTERS:
-                type_args.append(arg)
-            elif arg == "self":
-                scope = "self"
-            elif arg == "bot":
-                scope = "bot"
-            elif self._is_file_format_arg(arg):
-                file_format_filter = self._parse_file_format_arg(arg)
-                # The base "file" type must be included for the format filter to apply
-                type_args.append("file")
-
-        # BUG FIX (v3.0.1): a combined command like `clear txt link pic` must
-        # process all three types. The previous version tracked "the active
-        # type" as a single `mode` string that each recognized type keyword
-        # overwrote in turn, so only the *last* one in the command ever took
-        # effect — `clear txt link pic` silently became `clear pic`, and
-        # `txt`/`link` were never even checked. Every type keyword found is
-        # now unioned into target_types instead, so multiple types combine
-        # correctly. A single type keyword still produces exactly the same
-        # target_types as before (union of one set is that set); the
-        # scope-only and bare-`clear` defaults below are unchanged.
-        if type_args:
-            target_types: set[str] = set()
-            for t in type_args:
-                target_types |= TYPE_FILTERS[t]
-        elif scope != "all":
-            # Handle scope-only commands (clear self / clear bot without type)
-            target_types = TYPE_FILTERS["all"]
-        else:
-            target_types = TYPE_FILTERS["default"]
-
-        # v3.0.9 fix: reject a second `clear` in the same chat while one is
-        # already running, instead of letting both scan/delete concurrently.
-        if event.chat_id in self._active_clears:
+        chat_id = event.chat_id
+        if chat_id in self._active_clears:
             await self._safe_edit(
                 event,
                 "⏳ یک عملیات `clear` دیگر در همین چت در حال اجراست — لطفاً صبر کنید."
             )
             return
 
-        self._active_clears.add(event.chat_id)
+        # A separate task, so unloading can stop it without cancelling the
+        # caller (which may be the reaction handler).
+        task = asyncio.create_task(self._run_clear(event.client, event, request))
+        self._active_clears[chat_id] = task
         try:
-            await self._run_clear(client, event, target_types, scope, file_format_filter)
+            await task
+        except asyncio.CancelledError:
+            if asyncio.current_task().cancelling():
+                raise
+            await self._safe_edit(event, "⏹️ پاک‌سازی متوقف شد.")
         except FLOOD_ERRORS as exc:
-            # v3.0.11: previously _run_clear swallowed this internally and
-            # reported partial scan results as if they were complete. Now
-            # it re-raises past here, matching whois_handler.py's pattern,
-            # so the user is told the scan stopped instead of getting a
-            # silently-wrong "done" report.
-            wait_msg = (
-                f"⏳ درخواست بیش از حد — لطفاً {exc.seconds} ثانیه صبر کنید.\n"
-                f"اسکن متوقف شد؛ ممکن است پیام‌هایی بررسی نشده باشند."
+            wait = flood_seconds(exc)
+            self._log_warning("Clear FloodWait %ds.", wait)
+            await self._safe_edit(
+                event, f"⏳ درخواست بیش از حد — لطفاً {wait} ثانیه صبر کنید."
             )
-            self._log_warning("Clear FloodWait %ds.", flood_seconds(exc))
-            await self._safe_edit(event, wait_msg)
         finally:
-            self._active_clears.discard(event.chat_id)
+            if self._active_clears.get(chat_id) is task:
+                del self._active_clears[chat_id]
 
     # ── Main clear logic ───────────────────────────────────────────────────
 
     async def _run_clear(
-        self,
-        client: TelegramClient,
-        event,
-        target_types: set[str],
-        scope: str,
-        file_format_filter: FileFormatFilter | None = None,
+        self, client: TelegramClient, event, request: ClearRequest
     ) -> None:
-        """Scan chat history and delete messages matching the filter.
+        """Scan the chat history, delete the matches and report.
 
-        Chat-type-aware sender filtering (v3.0.6)
-        ──────────────────────────────────────────
-        ``event.is_private`` is True when the chat is a PeerUser entity
-        (private chat with a person or bot, or Saved Messages).
-
-        - Private / Saved Messages → fetch all messages (no ``from_user``).
-          In private chats Telegram ignores ``from_user`` server-side anyway;
-          we also intentionally want both sides of the conversation for these.
-        - Groups / supergroups / channels (``is_private`` is False) with
-          scope "all" or "self" → add ``from_user='me'`` so Telegram filters
-          server-side. Only the user's own messages are returned, making the
-          scan efficient and the deletion count accurate.
-        - scope "bot" → no ``from_user`` ever (we want bot messages, not ours).
+        In private chats both sides are processed. In groups and channels,
+        scope "all"/"self" asks Telegram for the user's own messages only
+        (``from_user='me'``); scope "bot" scans everything.
         """
         chat_id = event.chat_id
-        command_id = event.message.id
         history_limit = self.context.settings.history_limit
+        is_private = bool(event.is_private)
+        use_from_user = (not is_private) and request.scope in ("all", "self")
 
-        # Determine if this is a private/saved-messages chat.
-        # event.is_private is True for PeerUser (person, bot, Saved Messages).
-        is_private: bool = bool(event.is_private)
-
-        # Should we let Telegram filter by sender server-side?
-        # Yes for non-private chats when we only want our own messages.
-        use_from_user = (not is_private) and (scope in ("all", "self"))
-
-        # v3.1.8 (G7): Observability instrumentation. Logs the exact
-        # classification values that decide filtering behavior at the
-        # start of every scan. This is purely diagnostic — it does not change
-        # any filtering logic. If deletion is ever unexpectedly limited
-        # again (e.g. a reaction-triggered `clear` in a bot chat), these
-        # values make the cause immediately apparent instead of requiring
-        # guesswork: is_private=False when it should be True would point
-        # straight at a chat-type misclassification; use_from_user=True in a
-        # chat that should allow full deletion would point straight at the
-        # scope logic; both being correct would point elsewhere entirely
-        # (e.g. an emoji mapped to a more restrictive scope than expected).
-        #
-        # v3.2.2 (B-07): these values used to be rendered into the
-        # scan-start status message as well ("debug: private=…,
-        # from_user_filter=…"), which put internal implementation detail in
-        # front of every user in every group where `clear` ran. They are
-        # LOG-ONLY now — the diagnostic value is identical (the log line was
-        # always there), and the chat message is clean again.
         self._log_debug(
             "[Account%d] _run_clear start: chat_id=%s, is_private=%s, "
             "use_from_user=%s, scope=%s, history_limit=%d",
-            self.cfg.index, chat_id, is_private, use_from_user, scope, history_limit,
+            self.cfg.index, chat_id, is_private, use_from_user,
+            request.scope, history_limit,
         )
 
-        # Show progress
-        type_label = self._format_type_label(target_types)
-        scope_label = {"all": "همه", "self": "خودم", "bot": "ربات‌ها"}[scope]
-
+        type_label = self._format_type_label(request.target_types)
         try:
             status_msg = await event.edit(
                 f"🔍 **در حال اسکن...**\n"
                 f"• نوع: {type_label}\n"
-                f"• محدوده: {scope_label}\n"
+                f"• محدوده: {_SCOPE_LABELS[request.scope]}\n"
                 f"• حداکثر: `{history_limit}` پیام"
             )
         except Exception as exc:
             self._log_error("Failed to create status message: %s", exc)
             return
 
-        # IDs to skip: command itself + status message (they share the same ID
-        # after edit, but we keep both for safety)
-        skip_ids: set[int] = {command_id}
-        try:
-            if status_msg and status_msg.id:
-                skip_ids.add(status_msg.id)
-        except Exception:
-            pass
+        # Never delete the command or the status message.
+        skip_ids: set[int] = {event.message.id}
+        # The status may live in Saved Messages (MockEvent fallback); its
+        # id must not shield an unrelated message in this chat.
+        if status_msg and status_msg.id and getattr(status_msg, "chat_id", chat_id) == chat_id:
+            skip_ids.add(status_msg.id)
 
-        # Collect matching message IDs
-        to_delete: list[int] = []
-        scanned = 0
-        matched_by_type: dict[str, int] = {}
         start_time = time.monotonic()
+        matches, scanned, complete = await self._scan(
+            client, chat_id, request, skip_ids, use_from_user
+        )
+        limit_hit = scanned >= history_limit
 
-        scan_interrupted = False
-        try:
-            # wait_time=1: adds a 1-second pause every 100 messages to avoid
-            # hitting GetHistoryRequest FloodWait. Telethon only auto-applies
-            # this when limit > 3000; at the default 2000 we add it explicitly.
-            iter_kwargs: dict = dict(limit=history_limit, wait_time=1)
-            if use_from_user:
-                iter_kwargs["from_user"] = "me"
-
-            async for msg in client.iter_messages(chat_id, **iter_kwargs):
-                # Skip command and status message BEFORE counting
-                if msg.id in skip_ids:
-                    continue
-
-                # Count as scanned
-                scanned += 1
-
-                # Scope filter (client-side for "bot"; server-side already
-                # handled for "all"/"self" in non-private chats via from_user)
-                if not await self._matches_scope(client, msg, scope):
-                    continue
-
-                # Type classification (uses shared classify_message helper)
-                msg_type = classify_message(msg)
-                if msg_type not in target_types:
-                    continue
-
-                # File format filter (v3.2.14): apply extension-based filtering for "file" type
-                if msg_type == "file" and file_format_filter is not None:
-                    ext = get_file_extension(msg.media)
-                    if ext is None:
-                        # No extension: keep in exclude mode, skip in include mode
-                        if file_format_filter.mode == "include":
-                            continue
-                    else:
-                        ext_lower = ext.lstrip(".").lower()
-                        if file_format_filter.mode == "include":
-                            if ext_lower not in file_format_filter.extensions:
-                                continue
-                        else:  # exclude mode
-                            if ext_lower in file_format_filter.extensions:
-                                continue
-
-                to_delete.append(msg.id)
-                matched_by_type[msg_type] = matched_by_type.get(msg_type, 0) + 1
-
-        except FLOOD_ERRORS:
-            # v3.0.11 fix: this used to be caught by the broad `except
-            # Exception` below and silently swallowed, so a FloodWait
-            # partway through a scan produced a result reported as
-            # complete when it was actually partial. Re-raising here
-            # matches the pattern already used consistently in
-            # whois_handler.py / info_handler.py — _on_command now has
-            # a dedicated handler that tells the user the scan was
-            # interrupted instead of presenting partial results as final.
-            raise
-        except Exception as exc:
-            self._log_error("Scan error: %s", exc)
-            scan_interrupted = True
-
-        # No matches
-        if not to_delete:
-            elapsed = time.monotonic() - start_time
-            note = (
-                "\n• ⚠️ اسکن به‌دلیل خطا ناقص ماند — نتیجه ممکن است کامل نباشد"
-                if scan_interrupted else ""
-            )
-            # v3.1.8 (G6): Report transparency when the scan stopped exactly
-            # at history_limit. iter_messages(limit=history_limit) silently
-            # stops yielding once `limit` messages have been returned —
-            # this is indistinguishable from "reached the true end of chat
-            # history" unless we explicitly check scanned == history_limit.
-            # Without this note, a user could believe a scan that hit the
-            # cap was complete when older messages may still remain beyond
-            # the scanned window. history_limit itself is unchanged — this
-            # is observability only, applying equally to all chat types.
-            limit_note = (
-                "\n• ⚠️ اسکن به دلیل محدودیت تعداد متوقف شد — "
-                "ممکن است پیام‌های قدیمی‌تری باقی مانده باشند"
-                if scanned >= history_limit else ""
-            )
-            await self._safe_edit(
-                status_msg,
-                f"ℹ️ **پیامی یافت نشد**\n"
-                f"• اسکن شده: `{scanned}` پیام\n"
-                f"• نوع: {type_label}\n"
-                f"• زمان: `{elapsed:.2f}s`{note}{limit_note}"
-            )
+        if not matches:
+            lines = [
+                "ℹ️ **پیامی یافت نشد**",
+                f"• اسکن شده: `{scanned}` پیام",
+                f"• نوع: {type_label}",
+                f"• زمان: `{time.monotonic() - start_time:.2f}s`",
+            ]
+            if not complete:
+                lines.append(_INCOMPLETE_NOTE)
+            if limit_hit:
+                lines.append(_LIMIT_NOTE)
+            await self._safe_edit(status_msg, "\n".join(lines))
             self._track_delete_task(status_msg, 6.0)
             return
 
-        # Update status before deletion
         await self._safe_edit(
             status_msg,
-            f"🗑 **در حال حذف `{len(to_delete)}` پیام...**\n"
+            f"🗑 **در حال حذف `{len(matches)}` پیام...**\n"
             f"• اسکن شده: `{scanned}` پیام"
         )
+        deleted = await batch_delete(client, chat_id, list(matches), batch_size=100)
+        failed = len(matches) - deleted
 
-        # Batch delete — uses AffectedMessages.pts_count (v3.0.6) for exact
-        # deletion counting. Messages the server silently skipped (no permission)
-        # are now correctly reflected in failed_count.
-        deleted_count = await batch_delete(client, chat_id, to_delete, batch_size=100)
-
-        elapsed = time.monotonic() - start_time
-        failed_count = len(to_delete) - deleted_count
-
-        # Build type breakdown
-        # v3.2.2 (B-16): iterate the canonical MESSAGE_TYPES list instead of
-        # a hand-written copy of it (a sixth duplicate of the same list).
-        breakdown_lines = []
-        for t in MESSAGE_TYPES:
-            count = matched_by_type.get(t, 0)
-            if count:
-                breakdown_lines.append(f"  • `{t}`: {count}")
-        breakdown = "\n".join(breakdown_lines) if breakdown_lines else "  —"
-
-        # Choose icon/title based on outcome
-        if failed_count > 0:
-            title = "⚠️ **پاک‌سازی با محدودیت انجام شد**"
-        else:
-            title = "✅ **پاک‌سازی کامل شد**"
-
-        # Build report
-        report_lines = [
-            title,
+        lines = [
+            "⚠️ **پاک‌سازی با محدودیت انجام شد**" if failed > 0
+            else "✅ **پاک‌سازی کامل شد**",
             "",
             "📊 **آمار:**",
             f"• اسکن شده: `{scanned}`",
-            f"• حذف شده: `{deleted_count}`",
+            f"• حذف شده: `{deleted}`",
         ]
-        if failed_count > 0:
-            report_lines.append(f"• ناموفق: `{failed_count}`")
-        if scan_interrupted:
-            report_lines.append("• ⚠️ اسکن به‌دلیل خطا زودتر متوقف شد — ممکن است پیام‌های بیشتری باقی مانده باشند")
-        # v3.1.8 (G6): same history_limit-hit transparency note as the
-        # no-matches path above. history_limit stays unchanged for every
-        # chat type — this only reports whether the scan happened to hit
-        # that existing cap, so old messages beyond the scanned window
-        # aren't silently assumed to be fully cleared.
-        if scanned >= history_limit:
-            report_lines.append(
-                "• ⚠️ اسکن به دلیل محدودیت تعداد متوقف شد — "
-                "ممکن است پیام‌های قدیمی‌تری باقی مانده باشند"
+        if failed > 0:
+            lines.append(f"• ناموفق: `{failed}`")
+        if not complete:
+            lines.append(_INCOMPLETE_NOTE)
+        if limit_hit:
+            lines.append(_LIMIT_NOTE)
+        lines += [f"• زمان: `{time.monotonic() - start_time:.2f}s`", "", "🏷 **بر اساس نوع:**"]
+        found = list(matches.values())
+        lines += [f"  • `{t}`: {found.count(t)}" for t in MESSAGE_TYPES if t in found]
+        await self._send_report(client, chat_id, status_msg, "\n".join(lines))
+
+    async def _scan(
+        self,
+        client: TelegramClient,
+        chat_id: int,
+        request: ClearRequest,
+        skip_ids: set[int],
+        use_from_user: bool,
+    ) -> tuple[dict[int, str], int, bool]:
+        """
+        Return (matching id -> type, messages scanned, scan completed).
+
+        A flood wait is slept through and the scan resumes where it stopped.
+        """
+        limit = self.context.settings.history_limit
+        matches: dict[int, str] = {}
+        scanned, offset_id, floods = 0, 0, 0
+
+        while scanned < limit:
+            # wait_time=1 paces GetHistoryRequest. The extra slots are for
+            # the skipped messages, which do not count towards the limit.
+            kwargs: dict = dict(
+                limit=limit - scanned + len(skip_ids), offset_id=offset_id, wait_time=1
             )
-        report_lines.append(f"• زمان: `{elapsed:.2f}s`")
-        report_lines.append("")
-        report_lines.append("🏷 **بر اساس نوع:**")
-        report_lines.append(breakdown)
+            if use_from_user:
+                kwargs["from_user"] = "me"
+            try:
+                async for msg in client.iter_messages(chat_id, **kwargs):
+                    if msg.id not in skip_ids:
+                        msg_type = await self._match(client, msg, request)
+                        if msg_type:
+                            matches[msg.id] = msg_type
+                        scanned += 1
+                    # Advanced only once handled, so a retry skips nothing.
+                    offset_id = msg.id
+                    if scanned >= limit:
+                        break
+                return matches, scanned, True
+            except FLOOD_ERRORS as exc:
+                floods += 1
+                wait = flood_seconds(exc)
+                if floods > _FLOOD_RETRIES or wait > _MAX_FLOOD_WAIT:
+                    self._log_warning("Scan stopped by FloodWait %ds.", wait)
+                    return matches, scanned, False
+                self._log_warning("Scan FloodWait %ds, resuming after it.", wait)
+                await asyncio.sleep(wait + 1)
+            except Exception as exc:
+                self._log_error("Scan error: %s", exc)
+                return matches, scanned, False
 
-        result_text = "\n".join(report_lines)
+        return matches, scanned, True
 
-        # Try to edit status message; fall back to a new message if it was
-        # deleted. Capture the fallback message so _track_delete_task targets
-        # the correct object (v3.0.6 bug fix — previously the fallback message
-        # was never auto-deleted because status_msg was passed instead).
+    async def _match(
+        self, client: TelegramClient, msg, request: ClearRequest
+    ) -> str | None:
+        """The message's type if the request selects it, else None."""
+        if getattr(msg, "pinned", False):
+            return None
+        if not await self._matches_scope(client, msg, request.scope):
+            return None
+        msg_type = _message_type(msg)
+        if msg_type not in request.target_types:
+            return None
+        if msg_type == "file" and request.file_filter:
+            if not request.file_filter.selects(_file_name(msg)):
+                return None
+        return msg_type
+
+    async def _send_report(
+        self, client: TelegramClient, chat_id: int, status_msg, text: str
+    ) -> None:
+        """Show the report (a new message if the status one is gone), then expire it."""
         report_msg = status_msg
         try:
-            await status_msg.edit(result_text)
+            await status_msg.edit(text)
         except Exception:
             try:
-                report_msg = await client.send_message(chat_id, result_text)
+                report_msg = await client.send_message(chat_id, text)
             except Exception as exc:
                 self._log_error("Failed to send result: %s", exc)
-
-        # Auto-delete the result message after a short delay
         self._track_delete_task(report_msg, 6.0)
 
     # ── Helpers ─────────────────────────────────────────────────────────────
@@ -440,10 +326,7 @@ class Clearer(Module):
                 return False
             return getattr(msg, "sender_id", None) == me_id
 
-        if scope == "bot":
-            return await self._is_bot_sender(client, msg)
-
-        return False
+        return await self._is_bot_sender(client, msg)  # scope "bot"
 
     async def _is_bot_sender(self, client: TelegramClient, msg) -> bool:
         """Return True if the message was sent by a bot.
@@ -453,7 +336,8 @@ class Clearer(Module):
         given sender_id triggers an API call; subsequent messages from the
         same sender use the cached result.
 
-        Falls back to False on any error to avoid crashing the scan loop.
+        Flood errors propagate so the scan can wait and retry. Only definitive
+        answers are cached; other failures count as "not a bot" this time.
         """
         sender_id = getattr(msg, "sender_id", None)
         if sender_id is None:
@@ -479,53 +363,14 @@ class Clearer(Module):
             result = isinstance(entity, User) and bool(getattr(entity, "bot", False))
             self._bot_peer_cache[sender_id] = result
             return result
-        except Exception:
+        except FLOOD_ERRORS:
+            raise
+        except (ValueError, TypeError):   # the sender cannot be resolved
             self._bot_peer_cache[sender_id] = False
             return False
-
-    @staticmethod
-    def _is_valid_arg(arg: str) -> bool:
-        """Check if a command argument is valid.
-
-        Accepts standard VALID_ARGS plus file format patterns: file[...] and file(...)
-        """
-        if arg in VALID_ARGS:
-            return True
-        # File format filters: file[zip,pdf] or file(zip,pdf)
-        return bool(re.match(FILE_FORMAT_PATTERN, arg))
-
-    @staticmethod
-    def _is_file_format_arg(arg: str) -> bool:
-        """Check if argument is a file format filter (file[...] or file(...))."""
-        return bool(re.match(FILE_FORMAT_PATTERN, arg))
-
-    @staticmethod
-    def _parse_file_format_arg(arg: str) -> FileFormatFilter:
-        """
-        Parse file format filter argument.
-
-        Args:
-            arg: String like "file[zip,pdf]" (include) or "file(zip,pdf)" (exclude)
-
-        Returns:
-            FileFormatFilter with mode and extensions
-        """
-        # Determine mode: [ = include, ( = exclude
-        if arg.startswith("file["):
-            mode = "include"
-            content = arg[5:-1]  # Remove "file[" and "]"
-        else:  # file(
-            mode = "exclude"
-            content = arg[5:-1]  # Remove "file(" and ")"
-
-        # Parse extensions: split by comma, normalize
-        extensions = set()
-        for ext in content.split(","):
-            ext = ext.strip().lower().lstrip(".")
-            if ext:  # Skip empty
-                extensions.add(ext)
-
-        return FileFormatFilter(mode=mode, extensions=frozenset(extensions))
+        except Exception as exc:
+            self._log_debug("get_entity(%s) failed: %s", sender_id, exc)
+            return False
 
     @staticmethod
     def _format_type_label(target_types: set[str]) -> str:

@@ -80,11 +80,17 @@ from collections.abc import Callable
 from typing import Any
 from weakref import WeakKeyDictionary
 
-from telethon import TelegramClient, errors
+from telethon import TelegramClient, errors, events
 from telethon.events.common import EventBuilder
 
 from Userbot.core.context import ModuleContext
 from Userbot.core.logging_setup import get_logger
+from Userbot.modules._infra.router import CommandRouter
+
+# Self-ID cache shared by ALL module instances, so each client costs at most
+# one get_me() call. Weak keys let discarded clients be garbage-collected.
+_ME_IDS: WeakKeyDictionary[TelegramClient, int] = WeakKeyDictionary()
+_ME_LOCKS: WeakKeyDictionary[TelegramClient, asyncio.Lock] = WeakKeyDictionary()
 
 
 class Module:
@@ -140,16 +146,15 @@ class Module:
         self._log: logging.Logger = get_logger(
             f"_modules_a{context.cfg.index}.{self.name or 'unknown'}"
         )
+        if not self.name:
+            self._log.warning("%s has no `name` set.", type(self).__name__)
 
         # Track registered handlers per client so teardown() can remove them.
         # WeakKeyDictionary lets entries disappear when the client is GC'd,
         # preventing memory leaks across hot-reloads.
         self._handlers: WeakKeyDictionary[
-            TelegramClient, list[tuple[EventBuilder, Callable]]
+            TelegramClient, list[tuple[EventBuilder, Callable, dict[str, Any]]]
         ] = WeakKeyDictionary()
-
-        # Cached me_id per client (populated on first _get_me_id call).
-        self._me_cache: WeakKeyDictionary[TelegramClient, int] = WeakKeyDictionary()
 
         # Auto-delete tasks scheduled via _track_delete_task(), tracked so
         # teardown() can cancel any still-pending ones on hot-reload —
@@ -179,7 +184,7 @@ class Module:
         override this and call ``super().teardown(client)``.
         """
         handlers = self._handlers.pop(client, [])
-        for builder, cb in handlers:
+        for builder, cb, _ in handlers:
             try:
                 client.remove_event_handler(cb, builder)
             except Exception as exc:
@@ -202,18 +207,22 @@ class Module:
         Register *callback* for *event_builder* on *client* and remember it
         so ``teardown()`` can remove it later.
 
-        Safe to call multiple times for the same (client, builder, callback);
-        duplicates are skipped automatically.
+        Registering the same callback with an identically configured builder
+        again is a no-op. The same callback with *different* filters (e.g.
+        incoming and outgoing) is registered for each.
         """
         bucket = self._handlers.setdefault(client, [])
 
-        # Deduplicate: same (builder-type, callback) → skip.
-        for existing_builder, existing_cb in bucket:
-            if existing_cb is callback and type(existing_builder) is type(event_builder):
+        # Snapshot the filters now: Telethon mutates the builder when it
+        # resolves it on the first update.
+        spec = dict(vars(event_builder))
+        for builder, cb, old_spec in bucket:
+            # `==`, not `is`: every `self.method` access is a new bound method.
+            if cb == callback and type(builder) is type(event_builder) and old_spec == spec:
                 return
 
         client.add_event_handler(callback, event_builder)
-        bucket.append((event_builder, callback))
+        bucket.append((event_builder, callback, spec))
 
     # ── Cached self-ID ───────────────────────────────────────────────────────
 
@@ -223,16 +232,20 @@ class Module:
 
         Returns ``None`` if the client is not authorized or any error occurs.
         """
-        cached = self._me_cache.get(client)
+        cached = _ME_IDS.get(client)
         if cached is not None:
             return cached
-        try:
-            me = await client.get_me()
-            if me is not None:
-                self._me_cache[client] = me.id
-                return me.id
-        except Exception as exc:
-            self._log.debug("_get_me_id error: %s", exc)
+        async with _ME_LOCKS.setdefault(client, asyncio.Lock()):
+            cached = _ME_IDS.get(client)
+            if cached is not None:
+                return cached
+            try:
+                me = await client.get_me()
+                if me is not None:
+                    _ME_IDS[client] = me.id
+                    return me.id
+            except Exception as exc:
+                self._log.debug("_get_me_id error: %s", exc)
         return None
 
     async def _is_saved_messages(self, event) -> bool:
@@ -249,18 +262,24 @@ class Module:
 
     # ── Safe message editing ─────────────────────────────────────────────────
 
-    async def _safe_edit(self, message, text: str, **kwargs: Any) -> None:
+    async def _safe_edit(self, message, text: str, **kwargs: Any) -> bool:
         """
         Edit *message* to *text*, silently absorbing the most common errors
         (``MessageNotModifiedError``, ``MessageIdInvalidError``).
 
         Extra *kwargs* are forwarded to ``Message.edit`` (e.g. ``parse_mode``,
         ``link_preview``).
+
+        Returns True if *message* now shows *text*, False otherwise.
         """
+        if message is None:
+            self._log.debug("_safe_edit: no message to edit")
+            return False
         try:
             await message.edit(text, **kwargs)
+            return True
         except errors.MessageNotModifiedError:
-            pass
+            return True
         except errors.MessageIdInvalidError:
             self._log.debug("_safe_edit: invalid message id (already deleted?)")
         except Exception as exc:
@@ -271,19 +290,17 @@ class Module:
             # without turning on DEBUG globally. The benign cases above stay
             # at DEBUG on purpose — they are expected, not defects.
             self._log.warning("_safe_edit error: %s", exc)
+        return False
 
     # ── Auto-delete after delay ───────────────────────────────────────────────
 
     async def _auto_delete_after_delay(self, message, delay: float) -> None:
-        """Sleep for *delay* seconds, then delete *message*. Cancel-safe."""
-        try:
-            await asyncio.sleep(delay)
-        except asyncio.CancelledError:
-            return
+        """Sleep for *delay* seconds, then delete *message*."""
+        await asyncio.sleep(delay)  # cancellation propagates to the task
         try:
             await message.delete()
-        except Exception:
-            pass
+        except Exception as exc:
+            self._log.debug("auto-delete failed: %s", exc)
 
     def _track_delete_task(self, message, delay: float | None = None) -> asyncio.Task:
         """
@@ -311,24 +328,13 @@ class Module:
         **kwargs: Any,
     ) -> None:
         """
-        ``_safe_edit(event, text, **kwargs)`` then auto-delete after *delay*
-        (or ``self._auto_delete_default_delay`` if omitted).
+        ``_safe_edit(event, text, **kwargs)`` then, only if that succeeded,
+        auto-delete after *delay* (default ``_auto_delete_default_delay``).
         """
-        await self._safe_edit(event, text, **kwargs)
-        self._track_delete_task(event, delay)
+        if await self._safe_edit(event, text, **kwargs):
+            self._track_delete_task(event, delay)
 
     # ── Structured logging helpers ───────────────────────────────────────────
-    #
-    # v3.1.9: these no longer manually re-embed "[%s]" % self.cfg.index into
-    # every message. That was always redundant with this instance's own
-    # self._log, whose bound name already contains "_modules_a{index}." (see
-    # __init__ below), and it's now doubly redundant with
-    # logger.contextualize(account=...), entered once per account in
-    # composition_root.start_account() and AccountReconnector.run() — every
-    # record emitted anywhere in that account's task tree, including from
-    # here, already carries the exact account index in extra["account"].
-    # These four now simply forward to self._log so call sites (unchanged
-    # across the whole codebase) keep working exactly as before.
 
     def _log_info(self, msg: str, *args: Any) -> None:
         self._log.info(msg, *args)
@@ -348,4 +354,30 @@ class Module:
         return f"<{type(self).__name__} name={self.name!r} account={self.cfg.index}>"
 
 
-__all__ = ["Module", "ModuleContext"]
+class OwnerCommandModule(Module):
+    """
+    Base for modules whose commands work only in the owner's Saved Messages.
+
+    Subclasses register their commands on ``self._router`` in ``__init__``.
+    """
+
+    def __init__(self, context: ModuleContext) -> None:
+        super().__init__(context)
+        self._router = CommandRouter()
+
+    def setup(self, client: TelegramClient) -> None:
+        self._add_handler(client, events.NewMessage(outgoing=True), self._on_outgoing)
+        self._log_info("%s ready.", type(self).__name__)
+
+    async def _on_outgoing(self, event) -> None:
+        await self._router.dispatch(event, guard=self._is_owner_saved)
+
+    async def _is_owner_saved(self, event) -> bool:
+        return event.out and await self._is_saved_messages(event)
+
+    def _get_loader(self):
+        """This account's AccountLoader, or ``None`` if not registered yet."""
+        return self.context.loader_registry.find(self.cfg.index)
+
+
+__all__ = ["Module", "ModuleContext", "OwnerCommandModule"]

@@ -1,20 +1,13 @@
 """
 Userbot/modules/single/system.py
 ════════════════════════════════════════════════════════════════
-System — Owner management commands (read-only subset).
+Read-only owner commands (Saved Messages only). Output is deleted
+automatically after 8 seconds.
 
-All commands work only inside Saved Messages and require the message
-to be outgoing (sent by the account owner).
-
-Commands:
-• `.modules`  — list all loaded plugins
-• `.account`  — show current account info
-• `.stats`    — show system statistics (uptime, modules, etc.)
-• `.ping`     — test latency to Telegram servers
-
-Features:
-• Auto-delete command output after 8 seconds (keeps Saved Messages clean)
-• Silent logging (DEBUG level for routine operations)
+• `.modules`  — list loaded modules
+• `.account`  — current account info
+• `.stats`    — accounts, modules, uptime
+• `.ping`     — latency to Telegram
 ════════════════════════════════════════════════════════════════
 """
 from __future__ import annotations
@@ -22,12 +15,11 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
-from telethon import TelegramClient, events
+from telethon.tl.functions.updates import GetStateRequest
 
 from Userbot.core.context import ModuleContext
-from Userbot.core.exceptions import LoaderNotFoundError
-from Userbot.modules._infra.base import Module
-from Userbot.modules._infra.router import CommandRouter
+from Userbot.core.registry import PROCESS_STARTED_AT
+from Userbot.modules._infra.base import Module, OwnerCommandModule
 from Userbot.modules.single.system_info import (
     category,
     desc,
@@ -36,84 +28,23 @@ from Userbot.modules.single.system_info import (
     name,
 )
 
-# ── Constants ─────────────────────────────────────────────────────────────────
 
-_AUTO_DELETE_DELAY = 8.0  # seconds before auto-deleting command output
+class SystemModule(OwnerCommandModule):
+    """Owner management commands (read-only)."""
 
-
-# ── Module ────────────────────────────────────────────────────────────────────
-
-class SystemModule(Module):
-    """Owner management commands (Saved Messages only, read-only subset)."""
-
-    name = "system"
-    category = "system"
-    desc = "مدیریت سیستم"
-    _auto_delete_default_delay = _AUTO_DELETE_DELAY
+    name = name
+    category = category
+    desc = desc
+    help_text = help_text
+    help_extra = help_extra
+    _auto_delete_default_delay = 8.0
 
     def __init__(self, context: ModuleContext) -> None:
         super().__init__(context)
-        self._start_time: float = time.time()
-        self._router = CommandRouter()
         self._router.register(".modules", handler=self._cmd_modules)
         self._router.register(".account", handler=self._cmd_account)
         self._router.register(".stats", handler=self._cmd_stats)
         self._router.register(".ping", handler=self._cmd_ping)
-
-    def setup(self, client: TelegramClient) -> None:
-        self._add_handler(client, events.NewMessage(outgoing=True), self._on_outgoing)
-        self._log_info("SystemModule ready.")
-
-    # teardown() needs no override: Module.teardown() already removes handlers
-    # and cancels any pending _track_delete_task tasks (this module's only
-    # background work), so the base implementation is sufficient as-is.
-
-    # ── Helper: Get loader from registry ──────────────────────────────────────
-
-    def _get_loader(self):
-        """
-        Get the AccountLoader for this account from the application-scoped
-        loader registry (injected via ModuleContext).
-
-        Returns None if the loader is not registered (e.g. during startup),
-        rather than raising LoaderNotFoundError.
-        """
-        try:
-            return self.context.loader_registry.get(self.cfg.index)
-        except LoaderNotFoundError:
-            return None
-
-    # ── Owner check ───────────────────────────────────────────────────────────
-
-    async def _is_owner_saved(self, event) -> bool:
-        """
-        Return True when the message is outgoing and sent in Saved Messages.
-
-        Since this is a personal tool, all accounts belong to the owner —
-        there is no separate admin/permission system to check. The
-        `event.out` check is synchronous (no API call) and reliable.
-        """
-        return event.out and await self._is_saved_messages(event)
-
-    # ── Outgoing handler (commands) ───────────────────────────────────────────
-
-    async def _on_outgoing(self, event) -> None:
-        text = (event.raw_text or "").strip()
-        if not text:
-            return
-
-        # Cheap, synchronous command lookup first — only pay for the
-        # (cached, but still async) owner/Saved-Messages check if the text
-        # is actually one of our commands. Same short-circuit order as the
-        # original hand-rolled `cmd not in _OWNER_COMMANDS` check.
-        handler, _ = self._router.resolve(text)
-        if handler is None:
-            return
-
-        if not await self._is_owner_saved(event):
-            return
-
-        await handler(event)
 
     # ── .modules ──────────────────────────────────────────────────────────────
 
@@ -143,21 +74,22 @@ class SystemModule(Module):
             await self._safe_edit_with_auto_delete(event, f"❌ خطا در دریافت اطلاعات: `{exc}`")
             return
 
-        client = event.client
-        if client.is_connected():
-            connection_status = "✅ متصل"
+        if cfg.session_string:
+            session_status = "✅ String session"
+        elif Path(cfg.session_path + ".session").exists():
+            session_status = "✅ File session"
         else:
-            connection_status = "❌ قطع"
-
-        session_ok = Path(cfg.session_path + ".session").exists()
+            session_status = "❌ missing"
+        username = f"@{me.username}" if me.username else "N/A"
+        connection_status = "✅ متصل" if event.client.is_connected() else "❌ قطع"
 
         await self._safe_edit_with_auto_delete(event,
             f"👤 **Account #{cfg.index}**\n\n"
             f"• **User ID:** `{me.id}`\n"
-            f"• **Username:** @{me.username or 'N/A'}\n"
+            f"• **Username:** {username}\n"
             f"• **Phone:** `{cfg.phone or 'N/A'}`\n"
             f"• **API ID:** `{cfg.api_id}`\n"
-            f"• **Session:** {'✅' if session_ok else '❌ missing'}\n"
+            f"• **Session:** {session_status}\n"
             f"• **Connection:** `{connection_status}`\n"
         )
         self._log_debug("[Account%d] .account executed", self.cfg.index)
@@ -166,7 +98,7 @@ class SystemModule(Module):
 
     async def _cmd_stats(self, event) -> None:
         """Show system statistics."""
-        uptime_seconds = int(time.time() - self._start_time)
+        uptime_seconds = int(time.monotonic() - PROCESS_STARTED_AT)
         days, rem = divmod(uptime_seconds, 86400)
         hours, rem = divmod(rem, 3600)
         minutes, seconds = divmod(rem, 60)
@@ -185,7 +117,7 @@ class SystemModule(Module):
 
         await self._safe_edit_with_auto_delete(event,
             f"📊 **آمار یوزربات**\n\n"
-            f"• اکانت‌های فعال: `{len(self.context.account_registry)}`\n"
+            f"• اکانت‌های پیکربندی‌شده: `{len(self.context.account_registry)}`\n"
             f"• اکانت‌های متصل: `{connected_accounts}`\n"
             f"• ماژول‌های لود شده: `{total_modules}`\n"
             f"• Uptime: `{uptime_str}`\n"
@@ -196,35 +128,25 @@ class SystemModule(Module):
 
     async def _cmd_ping(self, event) -> None:
         """Measure latency to Telegram servers."""
-        from telethon.tl.functions.updates import GetStateRequest
-
         # Measure API call latency
         start = time.monotonic()
         try:
             await event.client(GetStateRequest())
-            end = time.monotonic()
-            api_latency = (end - start) * 1000
+            api_latency = (time.monotonic() - start) * 1000
             api_status = f"`{api_latency:.2f} ms`"
             is_success = True
-        except Exception:
+        except Exception as exc:
+            self._log_warning(".ping API request failed: %s", exc)
             api_status = "❌ خطا"
             is_success = False
-            api_latency = 0.0
 
         # Measure message edit latency
         start_edit = time.monotonic()
         try:
             await event.edit("🏓 **Pong!**")
         except Exception as exc:
-            # v3.0.9 fix: this was a bare, unhandled call — unlike every
-            # other command in this module, which uses _safe_edit /
-            # _safe_edit_with_auto_delete. A failure here (e.g. the
-            # message was deleted between receipt and this call) used to
-            # propagate uncaught and abort the command with no final
-            # report at all.
             self._log_debug("[Account%d] .ping intermediate edit failed: %s", self.cfg.index, exc)
-        end_edit = time.monotonic()
-        edit_latency = (end_edit - start_edit) * 1000
+        edit_latency = (time.monotonic() - start_edit) * 1000
 
         # Evaluate connection quality
         if is_success:
@@ -246,25 +168,6 @@ class SystemModule(Module):
             f"• **کیفیت اتصال:** {quality}"
         )
         self._log_debug("[Account%d] .ping executed", self.cfg.index)
-
-
-# ── Help Texts (در انتهای ماژول طبق قوانین) ──────────────────────────────────
-
-
-
-
-
-# ── Metadata ───────────────────────────────────────────────────────────────
-#
-# help_handler.py and core/loader.py both read these off the *instance*
-# (getattr(instance, "help_text", "")), so they must be class attributes.
-# The values live in the sibling info file so they can be edited without
-# touching any logic.
-SystemModule.name = name
-SystemModule.category = category
-SystemModule.desc = desc
-SystemModule.help_text = help_text
-SystemModule.help_extra = help_extra
 
 
 def create_module(context: ModuleContext) -> Module:

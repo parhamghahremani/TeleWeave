@@ -2129,7 +2129,7 @@ class JoinLeft(Module):
         if any_successful_left:
             # v3.2.2 (B-19): a reaction-triggered `left` arrives through
             # MockEvent, whose `message.id` is the deliberate placeholder 0
-            # (see modules/bridge.py — a real id would make the reacted-to
+            # (see modules/_infra/bridge.py — a real id would make the reacted-to
             # message immune to its own reaction-triggered clear). Deleting
             # message id 0 is rejected by Telegram, so every reaction-
             # triggered `left` wrote a bogus ERROR line to the account log

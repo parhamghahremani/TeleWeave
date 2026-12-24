@@ -9,6 +9,6 @@ See ``Userbot/modules/base.py`` for why these shims exist.
 """
 from __future__ import annotations
 
-from Userbot.modules._infra.router import CommandHandler, CommandRouter
+from Userbot.modules._infra.router import CommandGuard, CommandHandler, CommandRouter
 
-__all__ = ["CommandRouter", "CommandHandler"]
+__all__ = ["CommandRouter", "CommandHandler", "CommandGuard"]

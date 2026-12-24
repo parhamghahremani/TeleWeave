@@ -3,8 +3,8 @@ Module metadata for SystemModule.
 ============================================================
 
 DATA ONLY — this file must not import anything from the project.
-It is read by the module's __init__.py (which copies the fields
-onto the Module subclass) and by help_handler.py. Keeping it
+It is read by the sibling module, which assigns the fields to its
+Module subclass. Keeping it
 import-free makes an import cycle structurally impossible.
 
 Fields
@@ -42,14 +42,11 @@ help_extra = (
     "• `.account` | اطلاعات کامل اکانت فعلی\n"
     "\n"
     "مثال‌ها:\n"
-    "• `.modules` | نمایش ۹ ماژول فعال\n"
+    "• `.modules` | نمایش ماژول‌های فعال\n"
     "• `.ping`    | بررسی تأخیر اتصال (API و Edit Latency)\n"
     "• `.account` | نمایش User ID, API ID, Connection\n"
     "• `.stats`   | نمایش uptime و تعداد اکانت‌های متصل\n"
     "\n"
     "نکات مهم:\n"
-    "• اتصال به‌صورت مستقیم انجام می‌شود\n"
-    "• برای دور زدن محدودیت‌های شبکه از VPN سیستمی استفاده کنید\n"
     "• خروجی همه دستورات پس از ۸ ثانیه به‌صورت خودکار حذف می‌شود\n"
 )
-

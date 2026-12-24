@@ -1,6 +1,6 @@
 """
 Userbot/modules/packages/auto_forwarder
-════════════════════════════════════════════════════════════════
+═════════════════════════════════════════════════════════════════
 Auto-forward bot messages back to the same bot.
 
 Layout
@@ -17,19 +17,12 @@ loader discovers the package through this ``__init__.py``.
 The metadata lives in ``info.py`` (data only, no imports), and is
 copied onto the class below — because ``help_handler.py`` and
 ``core/loader.py`` read it off the *instance*.
-════════════════════════════════════════════════════════════════
+═════════════════════════════════════════════════════════════════
 """
 from __future__ import annotations
 
 from Userbot.core.context import ModuleContext
 from Userbot.modules._infra.base import Module
-from Userbot.modules.packages.auto_forwarder.content import (
-    _ALBUM_MAX,
-    _ALL_CONTENT_TYPES,
-    _DEFAULT,
-    _GROUP_DELAY,
-    _content_type,
-)
 from Userbot.modules.packages.auto_forwarder.handlers import AutoForwarder
 from Userbot.modules.packages.auto_forwarder.info import (
     category,
@@ -62,9 +55,4 @@ __all__ = [
     "desc",
     "help_text",
     "help_extra",
-    "_ALBUM_MAX",
-    "_ALL_CONTENT_TYPES",
-    "_DEFAULT",
-    "_GROUP_DELAY",
-    "_content_type",
 ]

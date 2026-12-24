@@ -91,6 +91,111 @@ Replaced `links.py`, `handlers.py`, and `info.py` with a hardened review pass. T
 - **Removed:** `_auto_delete_default_delay` duplicate class-level definition, repeated `name`/`category`/`desc` duplication, manual UTF-16 conversions (replaced with `telethon.helpers.add_surrogate`), three overlapping parse loops (merged into one `collect_links`), and four public link functions (`extract_quoted_links`, `find_bot_links`, `find_bot_links_in_range`, `find_bot_links_by_labels`) that had no external callers (replaced by `collect_links` + `links_from_lines`).
 - **Tests:** `tests/test_bot_link_starter.py` — 14 tests with a fake client (no network), covering domain filtering, trailing punctuation, link shapes, offset/repeated-line/whitespace cases, entity+raw-text dedup, label ambiguity, bot-only gating, old-reply filtering, join-request detection, flood retry/abort, teardown cancellation, hidden-link recovery from the original message, and long-report splitting.
 
+### 🔧 Fixed — `Userbot/modules/_infra/` + `Userbot/core/loader.py` (infra review pass on v3.2.16)
+
+Hardened the shared infra layer (base/bridge/router) and the module loader so that single-file modules and their dependants behave correctly under hot-reload and multi-account use:
+
+- **`_purge_info_cache` path-agnostic** (`loader.py`): previously only purged `<stem>_info` cache for files under the real `_PACKAGE_ROOT`, so temp-copy tests kept serving stale `system_info` on reload. Now walks up from the module's folder until it reaches `Userbot` and builds the dotted name `Userbot.<subdirs...>.stem_info` regardless of location. Fixes `test_info_file_changes_apply_on_reload` when run with other test files.
+- **Shared self-ID cache** (`base.py`): `_ME_IDS`/`_ME_LOCKS` are module-level `WeakKeyDictionary`s shared across all `Module` instances — each client costs at most one `get_me()` call, and discarded clients are garbage-collected.
+- **`OwnerCommandModule._on_outgoing`** now goes through `CommandRouter.dispatch` with an `is_owner_saved` guard, so the Saved-Messages check runs only after a command matched (ordinary messages pay nothing).
+- **`_safe_edit` returns a bool** (`True` if the edit succeeded); `_safe_edit_with_auto_delete` only schedules auto-delete when the edit actually succeeded.
+- **`CommandRouter` hardened**: `register()` is atomic (raises `ValueError` on a taken/empty command, nothing registered); `resolve()` returns the handler or `None`; `dispatch()` takes a keyword-only `guard` awaited only after a match. `CommandGuard` type exported via `modules/router.py`.
+- **`MockEvent`** (`bridge.py`): `is_private` is now keyword-only and required (a wrong `True` would drop `clear`'s own-messages filter); `FloodWaitError` re-raised; refused sends fall back to Saved Messages; placeholder `message.id` reverted to `0` (no longer shields the reacted-to message from its own reaction-triggered `clear`).
+- **Package handlers aligned with the new infra**: `AutoClearer.teardown(client)` calls `super().teardown(client)`; `Clearer` only skips a status-msg id when it belongs to the same chat; `JoinLeft` comment updated to `modules/_infra/bridge.py`; `ReactionCommands` no longer posts unexecuted commands to the chat (notice to Saved Messages instead); `WhoisHandler` deletes the placeholder only after the photo/text is delivered.
+- **Tests:** `tests/test_single_modules.py` — sys.modules is cleaned after the stubbed telethon/loguru/dotenv import (stubbed modules + `Userbot.*` purged, then clean `AccountLoader`/`AccountLoaderRegistry` re-imported from the temp copy), so subsequent test files (`test_infra.py`, `test_integration.py`) start clean with real telethon. All 30 runnable tests pass (15 + 14 + 1).
+
+### 🔧 Fixed — `Userbot/modules/packages/auto_forwarder/` (infra review pass on v3.2.16)
+
+Hardened the auto-forwarder module (forward bot messages back to the same bot):
+
+- **Settings file safety** (`handlers.py`): `autoforward.json` now carries `"version": 2`; older files are migrated once. An unreadable/corrupt settings file is backed up (`*.corrupt-<ts>`) before it can be overwritten, and saving is disabled if the backup fails. Only real JSON `true` enables a type.
+- **Loop protection** (`handlers.py`): identical content (text fingerprint / media fingerprint) is not sent back within a 60 s window; a bot exceeding 20 sends per minute is paused for 10 minutes with a notice to Saved Messages.
+- **FloodWait handling** (`handlers.py`): `_with_flood_retry` sleeps through flood waits (up to 3 retries, max 600 s per wait); longer waits are not slept through.
+- **Per-bot send lock** (`handlers.py`): one `asyncio.Lock` per bot serializes sends so a bot can't race with itself.
+- **Album grouping** (`content.py`): `_album_kind` classifies media as "visual", "document", or None (audio/voice/GIF/round video sent alone); `_fingerprint` identifies photos/documents across messages for duplicate detection.
+- **Duplicate suppression** (`handlers.py`): repeated text and media within the 60 s window are skipped.
+- **`teardown(client)` cancels all pending tasks** (`handlers.py`): tasks, timers, queues, locks, recent-fingerprints, send-times, and paused state are all cleared on unload/reload.
+- **`autofor reset`** (new command, in a bot chat): removes that bot's own settings so it falls back to the global ones.
+- **`forward status` / `autofor status`**: both forms accepted; long reports split into ~3500 char messages.
+- **`content.py`**: classification now uses `classify_message()` as the single authority for `txt`/`link` (fixes a previous drift where `is_file()` disagreed); sticker/video-check order corrected (video sticker has a video attribute).
+- **`__init__.py`**: trimmed `__all__` to public API only (content helpers removed from exports).
+
+### 🔧 Fixed — `Userbot/modules/packages/clearer/` (infra review pass on v3.2.16)
+
+Hardened the manual clear module (`clear` command):
+
+- **`clear all` fix** (`filters.py`): `VALID_ARGS` is derived from the keys of `TYPE_FILTERS`, not `FILTER_TYPES`. Previously `all` was missing from the valid-arg set, so `clear all` was silently rejected and did nothing.
+- **Argument parser** (`filters.py`): `parse_args(text)` returns a `ClearRequest` (target_types, scope, file_filter). Rejects contradictory input (two scopes, two format filters) by returning `None`, so the command is silently ignored instead of misbehaving.
+- **File-format filter hardened** (`filters.py`): brackets must match, `،` separates like `,`, multi-part extensions such as `tar.gz` work, and an empty/malformed extension list never widens what gets deleted. `FileFormatFilter.selects(file_name)` matches on the real filename via `DocumentAttributeFilename`.
+- **`teardown(client)` cancels running clears** (`handlers.py`): `_active_clears` is now `dict[int, asyncio.Task]`; pending clear tasks are cancelled on unload/reload.
+- **Scan as tracked task** (`handlers.py`): `_run_clear` runs as an `asyncio.Task`, so unloading can stop it without cancelling the caller (e.g. a reaction handler). Cancelled clears report "⏹️ پاک‌سازی متوقف شد."
+- **FloodWait handling** (`handlers.py`): scan waits out flood waits (up to 3 retries, max 600 s per wait) and resumes from the last `offset_id`; incomplete scans are reported instead of being presented as complete.
+- **Audio/voice → `other`** (`handlers.py`): `_message_type` classifies audio/voice as `other` even with a caption, matching `classify_message` expectations.
+- **Pinned messages never deleted** (`handlers.py`): `_match` returns `None` for pinned messages before any other check.
+- **Report transparency** (`handlers.py`): `limit_hit` and `incomplete` flags are shown in the final report; no-matches case distinguishes "nothing found" from "scan hit the limit."
+
+### 🔧 Fixed — `Userbot/modules/packages/auto_clearer/` (infra review pass on v3.2.16)
+
+Hardened the auto-clear module (delete bot messages by type and scope):
+
+- **`teardown(client)` now cancels running sweeps** (`handlers.py`): pending `_sweeps` tasks are cancelled on unload/reload so a sweep cannot keep running after the module is torn down.
+- **Settings file safety** (`handlers.py`): `autoclear.json` now carries `"version": 2`; older files are migrated once. An unreadable/corrupt settings file is backed up (`*.corrupt-<ts>`) before it can be overwritten, and saving is disabled if the backup fails. Non-boolean `state` or invalid `scope` disables that filter instead of crashing (`_parse_entry`).
+- **Entity cache with failure TTL** (`handlers.py`): `_get_entity` caches successful lookups for 1 h and failed lookups for only 60 s, so repeated failures don't hammer Telegram.
+- **Single `_on_message` handler** (`handlers.py`): replaces the separate `_on_incoming`/`_on_outgoing` pair; skips the `autoclear` command message itself so it survives long enough to show its reply.
+- **Sweep lifecycle** (`handlers.py`): history sweeps run as tracked `asyncio.Task`s; `off`, `reset`, and unload cancel a running sweep. Flood waits during dialog/history scans are waited out (up to 3 retries) and incomplete scans are reported. A long `status` report is split into messages of ~3500 chars.
+- **`autoclear reset`** (new command, in a bot chat): removes that bot's own settings so it falls back to the global ones.
+- **`filters.py`**: `_matching_filter` returns the first active matching filter (message classified once); `_scope_matches` simplified to `outgoing`-based scope logic for bot chats.
+- **`__init__.py`**: trimmed `__all__` to public API only (private filter helpers removed from exports).
+
+### 🔧 Fixed — `Userbot/modules/packages/info_handler/` (infra review pass on v3.2.16)
+
+Hardened the `info` command report:
+
+- **Split into focused modules**: new `details.py` (per-type sections), `formatting.py` (escaped, length-capped HTML helpers) and `labels.py` (display labels); `__init__.py` no longer re-exports private label dicts and `info.py` is import-free (no import-cycle risk).
+- **HTML-safe report**: every value is escaped and truncated before it reaches `event.edit(report, parse_mode="html")`, so user content cannot break the markup or push the report over Telegram's size limit (I10).
+- **`info` without a reply is ignored** instead of reporting an error (I5).
+- **Cross-chat replies**: a reply whose `reply_to_peer_id` points at another chat is fetched from that chat, not the local one (I9).
+- **Forum-topic guard**: a message that only points at a forum topic (`reply_to_top_id is None`) is not treated as a reply.
+- **`FLOOD_ERRORS` (whole flood family)** is re-raised for `get_sender` / `get_chat` / `get_messages` so rate limits surface instead of being swallowed.
+- **Chat member count** uses `GetFullChannelRequest` for channels; a missing `participants_count` no longer crashes (I11).
+- **Type-specific details**: progressive-photo size (I6), video-note detection, document-photos, WebPage preview/pending/empty, URL entities read from raw (UTF-16-aware) text, inline-keyboard URL buttons, sticker set name, voice vs audio file, contact/location/venue/poll/dice/game/invoice (I2/I3/I7/I8).
+- **Audio/voice → `other`**, including captioned voice; video sticker is `other` not `vid` (I7/I8).
+- **Statistics section hidden** when there is no data; `edit_date`/`fwd_from`/… flags shown only when present.
+
+### 🔧 Fixed — `Userbot/modules/packages/whois_handler/` (infra review pass on v3.2.16)
+
+Hardened the `whois` command:
+
+- **Split into focused modules**: new `builders.py` (per-entity reports), `const.py` (`_CAPTION_LIMIT`, `_CACHE_TTL_SECONDS`); `__init__.py` no longer exports private limit/constants and `info.py` is import-free.
+- **Strict argument validation**: `whois` accepts only `@username`, a signed integer ID, or a `t.me/...` link as its single trailing argument; anything else is treated as an ordinary word and left alone (H2).
+- **Cache keyed by ID shape**: `_id_cache_keys` maps a raw numeric ID to `Channel:<internal>` (for `-100…` forms), `Chat:`/`Channel:` (for negatives), or `User:<id>` (for positives) — so a lookup never returns another user's or group's result (H1). A positive ID that isn't a user is retried as `-100<id>` (channel internal form) before giving up (H10).
+- **HTML-safe report**: every value is escaped and length-capped in `builders.py`; `from_markdown` is used only for the project's own strings, never user content (H3).
+- **Photo delivery**: the most recent public profile photo is sent as one server-side photo+caption message in the same topic and as a reply where appropriate (H4); the placeholder is deleted only after successful delivery. Caption-limit check uses the *visible* (unmarked) UTF-16 length (H8). Falls back to text-only edit otherwise.
+- **Status/contact shown**: `format_user_flags` (with "خودتان" for self) and `format_user_status` (contact status, online/last-seen) are surfaced (H5/H6); profile-photo count is reported.
+- **Basic group fields trimmed**: unsupported basic-group fields removed (H7).
+- **Cross-chat replies**: a reply in another chat is read from that chat via `reply_to_peer_id`.
+- **`FLOOD_ERRORS`** (whole flood family) re-raised so rate limits surface as "please wait N seconds" instead of being swallowed (H9).
+- **Linked chat** read from the same `GetFullChannelRequest` response (no extra request).
+
+### 🔧 Fixed — `Userbot/modules/single/` (review pass on v3.2.16)
+
+Replaced `help_handler.py`, `system.py`, `module_manager.py`, their `_info.py` siblings, `Userbot/modules/_infra/base.py`, `Userbot/core/loader.py`, and `Userbot/core/registry.py` with a hardened review pass:
+
+- **`OwnerCommandModule` base** (`Userbot/modules/_infra/base.py`): new shared base for `help_handler`, `system`, `module_manager` — removes duplicated `_router` setup, `_on_outgoing` gating (router match → `_accepts()` → Saved Messages check → handler), and `_get_loader()`. `setup()` failure no longer leaves half-registered handlers.
+- **Duplicate handler registration fixed**: `_add_handler` now compares callbacks with `==` (previously `is`) so two identical handler functions on the same builder are correctly skipped — `setup()` called twice adds no duplicate handlers.
+- **`help` no longer overwrites personal messages**: `help me buy bread` etc. are left untouched when no module matches; fuzzy suggestions only shown for queries ≥ 3 chars, and very short substrings (`me`, `a`) don't match nearly anything.
+- **`help` detail**: category/desc read off the module instance directly; disabled extra modules report enable command; enabled-but-not-loaded modules show `❗`; `help_extra`/`help_text` read directly off the instance; long output split by line at ~3500 chars.
+- **`.extra enable`**: rejects path traversal (`../../modules/single/system`), `_private` names, and `<name>_info` files — only names from `list_available_extra()` accepted; case-insensitive module name lookup (`BOT_LINK_STARTER` works).
+- **`.extra disable`**: enabled-but-not-loaded module shown with `❗` and remains re-enableable.
+- **`.extra info`**: category/desc of disabled modules shown (parsed from info file without importing/running it); name is case-insensitive.
+- **`.account`**: session status shows `String session` / `File session` / `missing`; `@N/A` replaced with plain `N/A`; session string hash not leaked.
+- **`.stats`**: uptime computed from `PROCESS_STARTED_AT` (survives hot-reload); "اکانت‌های پیکربندی‌شده" label from `account_registry`; "ماژول‌های لود شده" from loader count.
+- **`.ping`**: API failure logged at WARNING; intermediate edit failure logged at DEBUG (no crash).
+- **Hot-reload**: `*_info.py` file changes now trigger module reload (new `_purge_info_cache` in loader); failed reload keeps the previous module version (never leaves a half-broken module loaded).
+- **`core/registry.py`**: added `PROCESS_STARTED_AT` (monotonic timestamp, module never hot-reloaded).
+- **`core/loader.py`**: `_purge_info_cache()` forgets cached `<stem>_info` metadata so edits to help text take effect on reload.
+- **Tests:** `tests/test_single_modules.py` — 15 regression tests (module loading, help listing/detail, system commands, `.extra` enable/disable/info, path-traversal rejection, broken-extra retry, info-file reload, failed-reload keeps old, duplicate-handler prevention).
+
 ### 🔧 Fixed — Launcher Scripts (install.sh, update.sh, run.bat)
 - **install.sh** (~1635 → ~710 lines): Complete rewrite with single linear migration (no 8-phase state machine), verified `cp -a` + `diff -r`, auto lock cleanup via EXIT trap, `.env` copied to repo root, prompts read `/dev/tty` (works under `curl | bash`), bot detection by cwd comparison.
 - **update.sh**: No `git reset --hard` anywhere (uses `git stash` for local edits, backup branch for local-only commits, `reset --keep` for branch move); real `--force` / `--yes` flags; auto rollback on pip/syntax failure; venv rebuilt on Python upgrade (Termux); re-executes after pull so new logic applies immediately; ~20 `git` spawns → 3; pip/syntax only when `requirements.txt` changed.

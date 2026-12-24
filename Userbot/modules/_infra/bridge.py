@@ -55,7 +55,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from telethon import TelegramClient
+from telethon import TelegramClient, errors
 from telethon.tl.types import Message
 
 from Userbot.core.logging_setup import get_logger
@@ -65,19 +65,13 @@ _log = get_logger(__name__)
 
 @dataclass(slots=True)
 class _MockMessage:
-    """Stand-in for the parts of a real Message that handlers read directly."""
+    """The parts of a real Message that handlers read directly."""
     id: int
-    text: str
     message: str
 
 
 class MockEvent:
-    """
-    Synthesizes a Telethon-NewMessage-event-shaped object around a command
-    string, so existing command handlers can be invoked directly (e.g. from
-    a reaction trigger) without going through a real incoming/outgoing
-    message and without duplicating each handler's parsing logic.
-    """
+    """NewMessage-event-shaped wrapper around a command string."""
 
     def __init__(
         self,
@@ -86,9 +80,8 @@ class MockEvent:
         target_msg_id: int,
         raw_text: str,
         target_msg: Message | None = None,
-        is_private: bool = True,
-        is_group: bool = False,
-        is_channel: bool = False,
+        *,
+        is_private: bool,
     ) -> None:
         self.client = client
         self.chat_id = chat_id
@@ -96,80 +89,60 @@ class MockEvent:
         self._target_msg_id = target_msg_id
         self._target_msg = target_msg
         self.is_reply = target_msg is not None
-
-        # v3.0.8: chat-type flags, mirroring the real NewMessage.Event /
-        # ChatGetter surface. Supplied by the caller (already classified
-        # for its own scope-filtering purposes — see module docstring),
-        # never computed here. Defaults lean toward "private", the
-        # least-consequential guess if a future call site ever omits
-        # these (clearer.py's `clear` — without scope filters — behaves
-        # the same for private chats regardless of self/bot).
+        # Required on purpose: a wrong True makes `clear` drop its
+        # own-messages-only filter.
         self.is_private = is_private
-        self.is_group = is_group
-        self.is_channel = is_channel
-
-        # Needed by join_left._collect_entities(), which reads
-        # event.message.message for command-text entities.
-        #
-        # Note (v3.0.9): id is intentionally a placeholder, not the real
-        # target_msg_id. clearer.py's _run_clear reads event.message.id as
-        # `command_id` and excludes it via `skip_ids` — using the real
-        # target_msg_id here would make the reacted-to message immune to
-        # its own reaction-triggered `clear`. That's not desired: if you
-        # react with an emoji mapped to e.g. `clear txt` on a text message,
-        # that message should be deletable like any other match. A prior
-        # revision of this file set id=target_msg_id specifically to
-        # protect the reacted message from deletion; per product decision
-        # this has been reverted, since it wasn't a bug — matching the
-        # active filter is the intended, expected outcome.
-        self.message = _MockMessage(id=0, text=raw_text, message=raw_text)
-
-        # Progress message — created on first edit(), reused afterward.
+        self.message = _MockMessage(id=0, message=raw_text)
         self._progress_msg = None
 
-    async def edit(self, text: str, **kwargs):
-        """
-        First call: send a new message as a reply to the target message.
-        Subsequent calls: edit that same progress message.
-        Returns the message object (which itself has a working .edit()).
-        """
+    async def _send(self, text: str, *, reply_to: int | None = None, **kwargs):
+        """Send to the chat, or to Saved Messages if the chat refuses."""
         try:
-            if self._progress_msg is None:
-                self._progress_msg = await self.client.send_message(
-                    self.chat_id, text, reply_to=self._target_msg_id, **kwargs
-                )
-                return self._progress_msg
-            await self._progress_msg.edit(text, **kwargs)
-            return self._progress_msg
+            return await self.client.send_message(
+                self.chat_id, text, reply_to=reply_to, **kwargs
+            )
+        except errors.FloodWaitError:
+            raise
         except Exception as exc:
-            _log.warning("MockEvent.edit failed: %s", exc)
-            return self._progress_msg
+            _log.warning(
+                "MockEvent: cannot send to chat %s (%s); using Saved Messages.",
+                self.chat_id, exc,
+            )
+            return await self.client.send_message("me", text, **kwargs)
+
+    async def edit(self, text: str, **kwargs):
+        """Create or update the progress message and return it."""
+        if self._progress_msg is None:
+            self._progress_msg = await self._send(
+                text, reply_to=self._target_msg_id, **kwargs
+            )
+        else:
+            await self._progress_msg.edit(text, **kwargs)
+        return self._progress_msg
 
     async def delete(self) -> None:
         """Delete the progress message, if one exists."""
-        if self._progress_msg:
+        msg, self._progress_msg = self._progress_msg, None
+        if msg is not None:
             try:
-                await self._progress_msg.delete()
-            except Exception:
-                pass
+                await msg.delete()
+            except Exception as exc:
+                _log.debug("MockEvent.delete failed: %s", exc)
 
     async def respond(self, text: str, **kwargs):
-        """Send a response message."""
-        try:
-            return await self.client.send_message(self.chat_id, text, **kwargs)
-        except Exception as exc:
-            _log.warning("MockEvent.respond failed: %s", exc)
-            return None
+        """Send a new message."""
+        return await self._send(text, **kwargs)
 
     async def get_reply_message(self):
-        """Return the target message (the one that was reacted to)."""
+        """Return the message that was reacted to."""
         return self._target_msg
 
     async def get_chat(self):
-        """Return the chat entity."""
+        """Return the chat entity, or None if it cannot be resolved."""
         try:
             return await self.client.get_entity(self.chat_id)
-        except Exception:
+        except Exception as exc:
+            _log.debug("MockEvent.get_chat failed: %s", exc)
             return None
 
 

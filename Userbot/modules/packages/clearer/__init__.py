@@ -1,6 +1,6 @@
 """
 Userbot/modules/packages/clearer
-════════════════════════════════════════════════════════════════
+═════════════════════════════════════════════════════════════════
 Manual message clearing — the `clear` command.
 
 Layout
@@ -17,7 +17,7 @@ loader discovers the package through this ``__init__.py``.
 The metadata lives in ``info.py`` (data only, no imports), and is
 copied onto the class below — because ``help_handler.py`` and
 ``core/loader.py`` read it off the *instance*.
-════════════════════════════════════════════════════════════════
+═════════════════════════════════════════════════════════════════
 """
 from __future__ import annotations
 
@@ -25,7 +25,8 @@ from Userbot.core.context import ModuleContext
 from Userbot.modules._infra.base import Module
 from Userbot.modules.packages.clearer.filters import (
     TYPE_FILTERS,
-    VALID_ARGS,
+    ClearRequest,
+    parse_args,
 )
 from Userbot.modules.packages.clearer.handlers import Clearer
 from Userbot.modules.packages.clearer.info import (
@@ -60,5 +61,6 @@ __all__ = [
     "help_text",
     "help_extra",
     "TYPE_FILTERS",
-    "VALID_ARGS",
+    "ClearRequest",
+    "parse_args",
 ]

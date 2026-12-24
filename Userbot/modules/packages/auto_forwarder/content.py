@@ -1,6 +1,6 @@
 """
 Userbot/modules/packages/auto_forwarder/content.py
-════════════════════════════════════════════════════════════════
+═════════════════════════════════════════════════════════════════
 What kind of content a message carries, and the module's defaults.
 
 Two things live here:
@@ -12,18 +12,18 @@ Two things live here:
   delay)
 
 Pure functions and data — no state, no client.
-════════════════════════════════════════════════════════════════
+═════════════════════════════════════════════════════════════════
 """
 from __future__ import annotations
 
 from telethon.tl.types import (
-    DocumentAttributeAudio,
+    DocumentAttributeAnimated,
     DocumentAttributeSticker,
     DocumentAttributeVideo,
     MessageMediaWebPage,
 )
 
-from Userbot.helpers.utils import is_audio, is_file, is_photo
+from Userbot.helpers.utils import classify_message, is_audio, is_file, is_photo
 
 # ── تنظیمات پیش‌فرض ───────────────────────────────────────────────────────────
 
@@ -57,57 +57,52 @@ def _content_type(msg) -> str | None:
     """
     نوع محتوای پیام را برمی‌گرداند.
 
-    برگشتی: 'txt' | 'pic' | 'vid' | 'file' | None
-    None یعنی نباید فوروارد بشه (sticker یا پیام خالی)
+    برگشتی: 'txt' | 'link' | 'pic' | 'vid' | 'file' | None
+    None یعنی نباید فوروارد بشه (sticker، پیام خالی یا نوع پشتیبانی‌نشده)
 
-    v3.2.2 (B-13): the final `return "file"` used to fire for ANY document
-    that carried no sticker/video/audio attribute — including a document
-    with no filename at all, which the shared `is_file()` helper does NOT
-    consider a file (it requires a DocumentAttributeFilename). The two
-    definitions of "file" disagreed, so a document with no filename was
-    classified `file` here but `other` by classify_message(). The shared
-    helper is now the single authority, exactly as `is_photo` already was.
-
-    v3.2.2 (B-12): a message carrying a WebPage preview (a link) used to
-    return None here — it is neither a photo nor a document — so it was
-    NEVER forwarded, even with `autofor all` on, which claims to cover
-    "every type except caption". classify_message() classifies the very
-    same message as `link`, so the two disagreed. It is now returned as
-    "link" and forwarded like a text message (the text, including the URL,
-    is sent back to the bot).
+    Text without media, or with a WebPage preview, is `link` or `txt` as
+    decided by classify_message().
     """
-    if msg.media is None:
-        return "txt" if msg.message else None
+    if msg.media is None or isinstance(msg.media, MessageMediaWebPage):
+        if not msg.message:
+            return None
+        return "link" if classify_message(msg) == "link" else "txt"
 
-    if isinstance(msg.media, MessageMediaWebPage):
-        # A link message: forwarded as text (the caption + URL).
-        return "link" if msg.message else None
-
+    document = getattr(msg.media, "document", None)
+    attributes = document.attributes if document else []
+    # Checked first: a video sticker also carries a video attribute.
+    if any(isinstance(a, DocumentAttributeSticker) for a in attributes):
+        return None
     if is_photo(msg.media):
         return "pic"
-
-    if hasattr(msg.media, "document") and msg.media.document:
-        for attr in msg.media.document.attributes:
-            if isinstance(attr, DocumentAttributeSticker):
-                return None   # sticker → فوروارد نمی‌شود
-            if isinstance(attr, DocumentAttributeVideo):
-                return "vid"
-            if isinstance(attr, DocumentAttributeAudio):
-                return "file"
-        # v3.2.2 (B-13): use the shared is_file() — a document without a
-        # filename is not a "file" (it lands in `other`).
-        return "file" if is_file(msg.media) else None
-
+    if any(isinstance(a, DocumentAttributeVideo) for a in attributes):
+        return "vid"
+    if is_audio(msg.media) or is_file(msg.media):
+        return "file"
     return None
 
 
-def _is_audio(msg) -> bool:
-    """بررسی می‌کند که آیا media پیام audio است (نه video/sticker).
+# ── گروه‌بندی album ─────────────────────────────────────────────────────────
 
-    v3.2.2 (B-11): this was a byte-for-byte re-implementation of the shared
-    `helpers.utils.is_audio()` helper, living right next to an import of the
-    shared `is_photo` in the same file — the exact "two copies of a media
-    predicate drift apart" shape the project has been bitten by before. It
-    is now a thin delegation to the shared helper.
+def _album_kind(media) -> str | None:
     """
-    return is_audio(msg.media)
+    Which album *media* may join: "visual" (photo/video), "document", or
+    None for items sent on their own (audio, voice, GIF, round video).
+    """
+    document = getattr(media, "document", None)
+    attributes = document.attributes if document else []
+    if is_audio(media) or any(
+        isinstance(a, DocumentAttributeAnimated)
+        or (isinstance(a, DocumentAttributeVideo) and a.round_message)
+        for a in attributes
+    ):
+        return None
+    if is_photo(media) or any(isinstance(a, DocumentAttributeVideo) for a in attributes):
+        return "visual"
+    return "document"
+
+
+def _fingerprint(media) -> tuple:
+    """Identify a photo or document across messages."""
+    item = getattr(media, "document", None) or getattr(media, "photo", None)
+    return ("media", getattr(item, "id", id(media)))

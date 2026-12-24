@@ -1,34 +1,20 @@
 """
 Userbot/modules/single/module_manager.py
 ════════════════════════════════════════════════════════════════
-Module Manager (v3.1.0) — per-account control over modules_extra/.
+Per-account control over modules_extra/ (Saved Messages only).
 
-Commands (Saved Messages only, outgoing — same gating as system.py):
-- `.extra`                — list every available extra module + status
+- `.extra`                — list extra modules and their status
 - `.extra enable <name>`  — enable a module for this account
 - `.extra disable <name>` — disable a module for this account
-- `.extra info <name>`    — status, category, and description for one
+- `.extra info <name>`    — status, category and description
 
-This module lives in the core `modules/` folder (not modules_extra/)
-because it must always be loaded — it's the thing that controls the
-extra-module system, not a part of it.
-
-It never touches AccountLoader internals directly — only the public
-methods added for this purpose: list_available_extra(),
-is_extra_enabled(), enable_extra_module(), disable_extra_module()
-(see core/loader.py). Core modules in modules/ are completely
-unaffected by anything here; this only ever touches modules_extra/
-and this account's own enabled_modules.json.
+Uses only the public AccountLoader methods.
 ════════════════════════════════════════════════════════════════
 """
 from __future__ import annotations
 
-from telethon import TelegramClient, events
-
 from Userbot.core.context import ModuleContext
-from Userbot.core.exceptions import LoaderNotFoundError
-from Userbot.modules._infra.base import Module
-from Userbot.modules._infra.router import CommandRouter
+from Userbot.modules._infra.base import Module, OwnerCommandModule
 from Userbot.modules.single.module_manager_info import (
     category,
     desc,
@@ -37,96 +23,31 @@ from Userbot.modules.single.module_manager_info import (
     name,
 )
 
-# ── Constants ─────────────────────────────────────────────────────────────────
 
-_AUTO_DELETE_DELAY = 8.0  # matches system.py — this is the same class of
-                          # owner/system utility, not a user-facing feature.
+class ModuleManager(OwnerCommandModule):
+    """Per-account enable/disable control for modules_extra/."""
 
-
-# ── Module ────────────────────────────────────────────────────────────────────
-
-class ModuleManager(Module):
-    """Per-account enable/disable control for modules_extra/ (Saved Messages only)."""
-
-    name = "module_manager"
-    category = "system"
-    desc = "مدیریت ماژول‌های اضافی"
-    _auto_delete_default_delay = _AUTO_DELETE_DELAY
+    name = name
+    category = category
+    desc = desc
+    help_text = help_text
+    help_extra = help_extra
+    _auto_delete_default_delay = 8.0
 
     def __init__(self, context: ModuleContext) -> None:
         super().__init__(context)
-        self._router = CommandRouter()
-        # Single top-level route — `.extra` alone lists, everything else
-        # (enable/disable/info + module name) is parsed out of the
-        # remaining text inside _cmd_extra, same shape help_handler.py
-        # uses for `help` vs `help <module>`.
         self._router.register(".extra", handler=self._cmd_extra)
-
-    def setup(self, client: TelegramClient) -> None:
-        self._add_handler(client, events.NewMessage(outgoing=True), self._on_outgoing)
-        self._log_info("ModuleManager ready.")
-
-    # teardown() needs no override: Module.teardown() already removes
-    # handlers and cancels any pending _track_delete_task tasks, which is
-    # this module's only cleanup need — same as system.py.
-
-    # ── Helper: get loader from registry ────────────────────────────────────
-
-    def _get_loader(self):
-        """
-        Get the AccountLoader for this account from the application-scoped
-        loader registry (injected via ModuleContext). Returns None if the
-        loader is not yet registered (e.g. during startup) rather than
-        raising LoaderNotFoundError — same pattern as system.py /
-        help_handler.py.
-        """
-        try:
-            return self.context.loader_registry.get(self.cfg.index)
-        except LoaderNotFoundError:
-            return None
-
-    # ── Owner check ───────────────────────────────────────────────────────────
-
-    async def _is_owner_saved(self, event) -> bool:
-        """
-        True when the message is outgoing and sent in Saved Messages — same
-        single-owner model as every other management command in this
-        project (see system.py).
-        """
-        return event.out and await self._is_saved_messages(event)
-
-    # ── Outgoing handler (commands) ─────────────────────────────────────────
-
-    async def _on_outgoing(self, event) -> None:
-        text = (event.raw_text or "").strip()
-        if not text:
-            return
-
-        # Cheap, synchronous lookup first — only pay for the (cached, but
-        # still async) owner/Saved-Messages check once we know the message
-        # is actually `.extra ...`. Same short-circuit order as system.py.
-        handler, _ = self._router.resolve(text)
-        if handler is None:
-            return
-
-        if not await self._is_owner_saved(event):
-            return
-
-        await handler(event)
 
     # ── `.extra` dispatcher ──────────────────────────────────────────────────
 
     async def _cmd_extra(self, event) -> None:
         parts = (event.raw_text or "").strip().split()
-        # parts[0] == ".extra" is guaranteed by the router match that got
-        # us here; anything after it is a subcommand + optional module name.
-
         if len(parts) == 1:
             await self._show_list(event)
             return
 
         sub = parts[1].lower()
-        arg = parts[2] if len(parts) > 2 else None
+        arg = parts[2].lower() if len(parts) > 2 else None
 
         if sub == "enable" and arg:
             await self._do_enable(event, arg)
@@ -163,7 +84,11 @@ class ModuleManager(Module):
 
         lines = [f"📦 **ماژول‌های اضافی ({len(available)}):**\n"]
         for stem in available:
-            mark = "✅" if loader.is_extra_enabled(stem) else "❌"
+            if not loader.is_extra_enabled(stem):
+                mark = "❌"
+            else:
+                # Enabled but not loaded means the load failed.
+                mark = "✅" if loader.get_module(stem) else "❗"
             lines.append(f"{mark} `{stem}`")
         lines.append("")
         lines.append("جزئیات: `.extra info <name>`")
@@ -210,43 +135,21 @@ class ModuleManager(Module):
             return
 
         enabled = loader.is_extra_enabled(name)
-        instance = loader.get_module(name)
+        info = loader.get_extra_info(name)
 
         lines = [
             f"ℹ️ **اطلاعات ماژول `{name}`:**\n",
             f"• وضعیت: {'✅ فعال' if enabled else '❌ غیرفعال'}",
+            f"• دسته: `{info.get('category', 'general')}`",
+            f"• توضیح: {info.get('desc') or '—'}",
         ]
-        if instance is not None:
-            desc = getattr(instance, "desc", "") or "—"
-            category = getattr(instance, "category", "general")
-            lines.append(f"• دسته: `{category}`")
-            lines.append(f"• توضیح: {desc}")
-        elif enabled:
-            # Enabled but not in _loaded — shouldn't normally happen (enable
-            # only marks it enabled after a successful load), but surface it
-            # plainly rather than silently show a half-true status.
-            lines.append("• ⚠️ فعال است اما در حال حاضر لود نشده — لاگ‌ها را بررسی کنید.")
+        if enabled and loader.get_module(name) is None:
+            lines.append(
+                "• ❗ فعال است اما لود نشده — لاگ را بررسی کنید و دوباره "
+                f"`.extra enable {name}` را بزنید."
+            )
 
         await self._safe_edit_with_auto_delete(event, "\n".join(lines), delay=12.0)
-
-
-# ── Help Texts (در انتهای ماژول طبق قوانین) ─────────────────────────────────
-
-
-
-
-
-# ── Metadata ───────────────────────────────────────────────────────────────
-#
-# help_handler.py and core/loader.py both read these off the *instance*
-# (getattr(instance, "help_text", "")), so they must be class attributes.
-# The values live in the sibling info file so they can be edited without
-# touching any logic.
-ModuleManager.name = name
-ModuleManager.category = category
-ModuleManager.desc = desc
-ModuleManager.help_text = help_text
-ModuleManager.help_extra = help_extra
 
 
 def create_module(context: ModuleContext) -> Module:
