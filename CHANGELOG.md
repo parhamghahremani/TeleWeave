@@ -72,6 +72,25 @@ Format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/) an
 - **README updates**: Account Management CLI section with process lock rules; Worker egress IP limitation documented.
 - **CHANGELOG.md**: Comprehensive phase-by-phase documentation.
 
+### 🔧 Fixed — `modules_extra/packages/bot_link_starter/` (review pass on v3.2.16)
+
+Replaced `links.py`, `handlers.py`, and `info.py` with a hardened review pass. The core contract (Quote & Reply → `start`, only Telegram bot links) is unchanged; the bugs below were fixed:
+
+- **B1:** Only `@bot` usernames that resolve to a `User` with `bot=True` receive `/start`. Users, groups, and channels are rejected before anything is sent (previously plain users and supergroups could receive it).
+- **B2:** `about.me/x` no longer matches as `t.me/x` (look-behind on the URL regex).
+- **B3:** `quote_offset` is counted in UTF-16 code units (`add_surrogate`); when the same words appear more than once, the occurrence closest to `quote_offset` is chosen.
+- **B4:** The original message is now read first, limited to the quoted stretch; quotes built from multiple pieces no longer miss links hidden behind text ("create link").
+- **B5:** `.extra disable` now cancels the in-progress run (`self._run_task`) and writes a "متوقف شد" report instead of leaving it unfinished.
+- **B6:** FloodWait ≤ 120 s is slept through with up to 2 retries; longer waits abort the run with a clear message (previously: fail on first flood wait).
+- **B7:** Two consecutive `start` commands can no longer overlap — a single `self._run_task` guard refuses the second while the first runs.
+- **B8:** Trailing punctuation (`.,;:!?*~`) is stripped from pasted URLs so payloads like `ref123.` no longer leak into the `?start=` value; `_` and `-` are kept.
+- **B9:** `share`, `addlist`, `?startgroup=`, `?startapp=`, `?startchannel=`, `?startattach=`, `game`, `t.me/channel/12`, `t.me/+hash`, `t.me/s/...`, `tg://join`, `telegram.org` are all rejected; `telegram.dog` added; the invalid `*.t.me` wildcard removed.
+- **B10:** Replies older than the just-sent `/start` are ignored; up to 3 s of bot silence is waited; a probable "join channel first" (no media, URL button without payload) is reported separately as "نیاز به بررسی".
+- **B11:** When a quote span is located, nothing outside it is ever read; ambiguous labels (one line matching several different targets) are skipped and counted rather than guessed at.
+- **B12:** The report is chunked at Telegram's ~4096-char limit (UTF-16 aware) and each link shows its payload so several starts of one bot stay distinguishable.
+- **Removed:** `_auto_delete_default_delay` duplicate class-level definition, repeated `name`/`category`/`desc` duplication, manual UTF-16 conversions (replaced with `telethon.helpers.add_surrogate`), three overlapping parse loops (merged into one `collect_links`), and four public link functions (`extract_quoted_links`, `find_bot_links`, `find_bot_links_in_range`, `find_bot_links_by_labels`) that had no external callers (replaced by `collect_links` + `links_from_lines`).
+- **Tests:** `tests/test_bot_link_starter.py` — 14 tests with a fake client (no network), covering domain filtering, trailing punctuation, link shapes, offset/repeated-line/whitespace cases, entity+raw-text dedup, label ambiguity, bot-only gating, old-reply filtering, join-request detection, flood retry/abort, teardown cancellation, hidden-link recovery from the original message, and long-report splitting.
+
 ### 🔧 Fixed — Launcher Scripts (install.sh, update.sh, run.bat)
 - **install.sh** (~1635 → ~710 lines): Complete rewrite with single linear migration (no 8-phase state machine), verified `cp -a` + `diff -r`, auto lock cleanup via EXIT trap, `.env` copied to repo root, prompts read `/dev/tty` (works under `curl | bash`), bot detection by cwd comparison.
 - **update.sh**: No `git reset --hard` anywhere (uses `git stash` for local edits, backup branch for local-only commits, `reset --keep` for branch move); real `--force` / `--yes` flags; auto rollback on pip/syntax failure; venv rebuilt on Python upgrade (Termux); re-executes after pull so new logic applies immediately; ~20 `git` spawns → 3; pip/syntax only when `requirements.txt` changed.

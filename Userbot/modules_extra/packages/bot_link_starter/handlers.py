@@ -3,90 +3,141 @@ Userbot/modules_extra/packages/bot_link_starter/handlers.py
 ════════════════════════════════════════════════════════════════
 The BotLinkStarter module class — the command and the start loop.
 
-Reads the links out of the quoted part of the message, then starts each
-bot in order, reporting the result back on the command message.
-
-Getting at the links is the hard part, and it is deliberately kept in
-one place (:meth:`BotLinkStarter._collect_links`) because Telegram
-delivers a quote in more than one shape:
-
-  * ``quote_text`` AND ``quote_entities`` — the complete quote, straight
-    from the reply header.
-  * ``quote_text`` only, entities missing — the text is there but a link
-    that lives *behind* that text (Telegram's "create link") has lost
-    its target, because the target is stored in the entity and nowhere
-    else.
-  * ``quote_text`` missing entirely — the whole message was quoted, so
-    the quote carries no text and the replied message is the source.
-
-Only the first shape can be read from the header alone. The other two
-need the replied message, and the module says which source it used, so
-the choice is never invisible to the user.
+Which links the command is about
+────────────────────────────────
+A link made with "create link" lives only in a message entity, and Telegram
+keeps just the formatting entities in a quote. So the ORIGINAL message is
+always read first, limited to the quoted stretch. The quote's own text is
+used on its own only when the original cannot be fetched, and the user is
+told that hidden links may be missing.
 """
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 
 from telethon import TelegramClient, events
+from telethon.tl.types import MessageMediaDocument, MessageMediaPhoto, User
 
 from Userbot.core.context import ModuleContext
-from Userbot.helpers.utils import FLOOD_ERRORS, flood_seconds
+from Userbot.helpers.utils import FLOOD_ERRORS, flood_seconds, get_inline_button_url
 from Userbot.modules._infra.base import Module
 from Userbot.modules_extra.packages.bot_link_starter.links import (
     BotLink,
-    find_bot_links,
-    find_bot_links_by_labels,
-    find_bot_links_in_range,
+    collect_links,
+    links_from_lines,
     locate_quote,
+    parse_bot_link,
 )
 
-#: The command that triggers the module.
-_COMMAND = "start"
+_COMMANDS = ("start", "/start")
 
-#: Seconds to wait between two `start` messages. Telegram rate-limits
-#: consecutive messages to bots, so a short pause keeps the whole batch
-#: from being flagged.
+#: Seconds between two starts.
 DEFAULT_DELAY = 3.0
-
-#: How long to wait for a bot to answer before moving on. A bot that
-#: sends a file may take a moment; a bot that never answers should not
-#: hold up the rest of the batch. This only costs a timer — the answer
-#: arrives as an event, not by polling — so it can afford to be
-#: generous.
+#: Seconds to wait for a bot's answer.
 DEFAULT_TIMEOUT = 30.0
+#: A bot often sends several messages; it is done after this much silence.
+QUIET_PERIOD = 3.0
+#: A flood wait up to this long is slept through; a longer one ends the run.
+MAX_FLOOD_WAIT = 120
+#: How many flood waits one request may sit out.
+FLOOD_RETRIES = 2
+#: Kept below Telegram's 4096 limit (counted in UTF-16 units).
+REPORT_LIMIT = 3800
 
-#: Outcome of one start.
-_ANSWERED = "answered"   # the bot sent something back
-_SILENT = "silent"       # the start was delivered, the bot said nothing
-_FAILED = "failed"       # the start could not be delivered at all
+# Outcome of one start.
+_ANSWERED = "answered"
+_GATED = "gated"      # answered with a join button and no media
+_SILENT = "silent"
+_FAILED = "failed"
 
-#: Where the links came from.
-_SRC_QUOTE = "quote"            # the quoted part, read from its own entities
-_SRC_QUOTE_ORIGIN = "origin"    # the quoted RANGE of the original message
-_SRC_FULL = "full"              # the whole message being replied to
+# Where the links came from.
+_SRC_RANGE = "range"
+_SRC_QUOTE_ONLY = "quote_only"
+_SRC_FULL = "full"
+
+_SOURCE_LABELS = {
+    _SRC_RANGE: "بخش Quote‌شده",
+    _SRC_QUOTE_ONLY: "متن Quote (پیام اصلی در دسترس نبود؛ لینک‌های پشت متن ممکن است جا مانده باشند)",
+    _SRC_FULL: "کل پیام Reply‌شده",
+}
+
+
+@dataclass(slots=True)
+class _Selection:
+    links: list[BotLink]
+    source: str
+    #: Quoted labels skipped because they match several different links.
+    ambiguous: int = 0
+
+
+class _FloodAbort(Exception):
+    def __init__(self, seconds: int) -> None:
+        super().__init__(seconds)
+        self.seconds = seconds
+
+
+def _utf16_len(text: str) -> int:
+    return len(text.encode("utf-16-le")) // 2
+
+
+def _chunks(lines: list[str]) -> list[str]:
+    """Join report lines into messages that fit Telegram's size limit."""
+    chunks: list[str] = []
+    current = ""
+    for line in lines:
+        candidate = f"{current}\n{line}" if current else line
+        if current and _utf16_len(candidate) > REPORT_LIMIT:
+            chunks.append(current)
+            current = line
+        else:
+            current = candidate
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def _describe(link: BotLink) -> str:
+    """``@bot · payload`` — tells several starts of one bot apart."""
+    text = f"`@{link.username}`"
+    if link.payload:
+        payload = link.payload.replace("`", "")
+        text += f" · `{payload[:40]}{'…' if len(payload) > 40 else ''}`"
+    return text
+
+
+def _is_join_request(replies: list) -> bool:
+    """
+    Heuristic for "join our channel first": no reply carries a file, and one
+    of them has a URL button to a Telegram chat that is not a start link.
+    """
+    # A link preview is not a file, so only real photo/document media count.
+    if any(isinstance(getattr(m, "media", None), (MessageMediaDocument, MessageMediaPhoto)) for m in replies):
+        return False
+    for message in replies:
+        for row in getattr(getattr(message, "reply_markup", None), "rows", None) or ():
+            for button in row.buttons:
+                url = (get_inline_button_url(button) or "").lower()
+                if "t.me/" not in url and "telegram.me/" not in url:
+                    continue
+                link = parse_bot_link(url)
+                if link is None or link.payload is None:
+                    return True
+    return False
 
 
 class BotLinkStarter(Module):
     """Start the bot links inside a Quote & Reply, one after another."""
 
-    name = "bot_link_starter"
-    category = "general"
-    desc = "استارت خودکار لینک‌های بات"
-    _auto_delete_default_delay = 30.0
-
     def __init__(self, context: ModuleContext) -> None:
         super().__init__(context)
-        #: Seconds between two start messages.
         self.delay: float = DEFAULT_DELAY
-        #: How long to wait for a bot to answer.
         self.timeout: float = DEFAULT_TIMEOUT
-        #: Chats with a start run in progress, so a second `start` in the
-        #: same chat cannot interleave with the first.
-        self._active: set[int] = set()
-        #: bot user id -> future resolved when that bot answers. Keyed by
-        #: the bot's own id (not its username), because one bot can
-        #: legitimately be started several times in a single run.
-        self._pending: dict[int, asyncio.Future] = {}
+        self.quiet: float = QUIET_PERIOD
+        #: The one run in progress (commands only come from Saved Messages).
+        self._run_task: asyncio.Task | None = None
+        #: (bot id, queue of its messages) while a start awaits an answer.
+        self._waiting: tuple[int, asyncio.Queue] | None = None
 
     def setup(self, client: TelegramClient) -> None:
         self._add_handler(client, events.NewMessage(outgoing=True), self._on_command)
@@ -94,32 +145,35 @@ class BotLinkStarter(Module):
         self._log_info("BotLinkStarter ready.")
 
     def teardown(self, client: TelegramClient) -> None:
-        self._active.clear()
-        for future in self._pending.values():
-            if not future.done():
-                future.cancel()
-        self._pending.clear()
+        # Stops the run wherever it is: waiting, sleeping or sending.
+        if self._run_task is not None and not self._run_task.done():
+            self._run_task.cancel()
+        self._waiting = None
         super().teardown(client)
 
     # ── Command ───────────────────────────────────────────────────────────
 
     async def _on_command(self, event) -> None:
-        text = (event.raw_text or "").strip().lower()
-        if text not in (_COMMAND, f"/{_COMMAND}"):
+        if (event.raw_text or "").strip().lower() not in _COMMANDS:
             return
-
-        # Only in the owner's own Saved Messages, like the other owner
-        # commands in this project.
         if not await self._is_saved_messages(event):
             return
 
-        if event.chat_id in self._active:
+        # No await between the check and the claim, so two quick commands
+        # cannot both get through.
+        if self._run_task is not None and not self._run_task.done():
             await self._safe_edit(
-                event,
-                "⏳ یک اجرای `start` دیگر در همین چت در حال انجام است — لطفاً صبر کنید.",
+                event, "⏳ یک اجرای `start` دیگر در حال انجام است — لطفاً صبر کنید.",
             )
             return
+        task = self._run_task = asyncio.current_task()
+        try:
+            await self._handle(event)
+        finally:
+            if self._run_task is task:
+                self._run_task = None
 
+    async def _handle(self, event) -> None:
         reply_to = getattr(event.message, "reply_to", None)
         if reply_to is None:
             await self._safe_edit(
@@ -129,336 +183,212 @@ class BotLinkStarter(Module):
             )
             return
 
-        bot_links, source = await self._collect_links(event, reply_to)
-        if not bot_links:
-            await self._safe_edit(event, self._no_links_message(event, reply_to, source))
+        selection = await self._collect_links(event, reply_to)
+        if not selection.links:
+            await self._safe_edit(event, self._no_links_message(selection))
             return
+        await self._run_starts(event, selection)
 
-        self._active.add(event.chat_id)
-        try:
-            await self._run_starts(event, bot_links, source)
-        finally:
-            self._active.discard(event.chat_id)
-
-    def _no_links_message(self, event, reply_to, source: str) -> str:
-        """Explain WHY nothing was found — the reasons differ."""
-        if not getattr(reply_to, "quote_text", None):
+    @staticmethod
+    def _no_links_message(selection: _Selection) -> str:
+        if selection.ambiguous:
             return (
-                "❌ در پیامی که به آن Reply کرده‌اید هیچ لینک باتِ تلگرامی پیدا نشد.\n\n"
-                "لینک‌هایی مثل `https://t.me/MyBot?start=ref123` پشتیبانی می‌شوند."
+                "❌ متن انتخاب‌شده با چند لینک متفاوت هم‌خوانی دارد و مشخص نیست "
+                "منظور کدام است.\n\nبخش بزرگ‌تری از پیام را Quote کنید."
             )
-
         return (
-            "❌ در بخش Quote‌شده هیچ لینک باتِ تلگرامی پیدا نشد.\n\n"
+            f"❌ هیچ لینک باتِ تلگرامی پیدا نشد.\nبررسی‌شده: {_SOURCE_LABELS[selection.source]}\n\n"
             "لینک‌هایی مثل `https://t.me/MyBot?start=ref123` پشتیبانی می‌شوند."
         )
 
-    async def _collect_links(self, event, reply_to) -> tuple[list[BotLink], str]:
-        """
-        Find the bot links the command is about.
+    # ── Finding the links ─────────────────────────────────────────────────
 
-        Returns ``(links, source)``, where *source* is one of
-        :data:`_SRC_QUOTE`, :data:`_SRC_QUOTE_ORIGIN` or
-        :data:`_SRC_FULL`.
-
-        The quoted part is preferred — that is the point of Quote &
-        Reply, and it lets the user pick three lines out of a message
-        holding thirty. But a quote is only *readable* when it arrives
-        with its entities, and Telegram does not always send them. When
-        the quote's text contains no URLs of its own and its entities
-        are missing, every link in it is a "create link" whose target
-        was left behind — there is genuinely nothing there to start, and
-        widening to the whole message is the only way to honour the
-        request. That case is reported to the user rather than silently
-        guessed at, and it is the one case where the selection is
-        widened.
-        """
+    async def _collect_links(self, event, reply_to) -> _Selection:
         quote_text = getattr(reply_to, "quote_text", None)
-        quote_entities = getattr(reply_to, "quote_entities", None)
+        replied = await self._fetch_replied(event, reply_to)
 
-        if quote_text:
-            # 1. A quote that carried its own entities is fully readable.
-            links = find_bot_links(quote_text, quote_entities)
-            if links:
-                return links, _SRC_QUOTE
+        if not quote_text:
+            links = [] if replied is None else collect_links(replied.message, replied.entities)
+            return _Selection(links, _SRC_FULL)
 
-            # 2. The quote's text alone is not enough. A link created with
-            #    Telegram's "create link" stores its target ONLY in the
-            #    entity — the quoted words look like ordinary text — and
-            #    the server does not store quote_entities at all (verified
-            #    against the live API). The original message always has
-            #    them, so its entities are matched to the quote.
-            links = await self._links_from_replied(
-                event, quote_text, getattr(reply_to, "quote_offset", None),
-            )
-            if links:
-                return links, _SRC_QUOTE_ORIGIN
-
-            return [], _SRC_QUOTE
-
-        # 3. No quoted text at all — the whole message was quoted.
-        return await self._links_from_replied(event), _SRC_FULL
-
-    async def _fetch_replied(self, event):
-        """
-        Fetch the message the command replied to, from whichever chat it
-        actually lives in.
-
-        ``event.get_reply_message()`` only ever looks in the **current**
-        chat. A quote can point somewhere else entirely: reply in Saved
-        Messages to a message that was forwarded from a channel and the
-        header carries ``reply_to_peer_id = PeerChannel(...)``, so the
-        lookup runs against Saved Messages, finds nothing, and returns
-        ``None`` — even though the message is perfectly readable at the
-        peer the header names.
-
-        That is the normal case for this module: the user copies a post
-        into Saved Messages, quotes it, and the reply header points at
-        the original channel message. Reading only the current chat made
-        the module find nothing on exactly those messages.
-
-        So: try the normal path first; if it yields nothing, follow
-        ``reply_to_peer_id`` and fetch the message there.
-        """
-        try:
-            replied = await event.get_reply_message()
-        except Exception as exc:
-            self._log_debug("get_reply_message failed: %s", exc)
-            replied = None
-
-        if replied is not None:
-            return replied
-
-        message = getattr(event, "message", None)
-        reply_to = getattr(message, "reply_to", None)
-        peer = getattr(reply_to, "reply_to_peer_id", None)
-        msg_id = getattr(reply_to, "reply_to_msg_id", None)
-        if peer is None or msg_id is None:
-            return None
-
-        # get_messages accepts the raw peer, but resolving it first turns a
-        # bare channel id into a real entity and warms the cache — and the
-        # two exceptions are worth telling apart in the log.
-        try:
-            entity = await event.client.get_entity(peer)
-        except Exception as exc:
-            self._log_debug("Could not resolve reply peer %r: %s", peer, exc)
-            entity = peer
-
-        try:
-            fetched = await event.client.get_messages(entity, ids=msg_id)
-        except Exception as exc:
-            self._log_debug("Could not fetch the replied message from %r: %s", peer, exc)
-            return None
-
-        if isinstance(fetched, list):
-            fetched = fetched[0] if fetched else None
-        if fetched is None:
-            self._log_debug("Replied message %s not found at %r.", msg_id, peer)
-        return fetched
-
-    async def _links_from_replied(
-        self,
-        event,
-        quote_text: str | None = None,
-        quote_offset: int | None = None,
-    ) -> list[BotLink]:
-        """
-        Read the bot links out of the message this command replied to.
-
-        With no *quote_text*, the whole message is read (the whole-message
-        quote case). With one, only the part of the message the quote
-        covers is read — located by matching the quoted text inside the
-        original, and falling back to ``quote_offset``.
-        """
-        replied = await self._fetch_replied(event)
         if replied is None:
-            return []
+            links = collect_links(quote_text, getattr(reply_to, "quote_entities", None))
+            return _Selection(links, _SRC_QUOTE_ONLY)
 
-        if quote_text is None:
-            return find_bot_links_in_range(replied.message, replied.entities, None)
-
-        span = locate_quote(quote_text, quote_offset, replied.message)
+        span = locate_quote(quote_text, getattr(reply_to, "quote_offset", None), replied.message)
         if span is not None:
-            links = find_bot_links_in_range(replied.message, replied.entities, span)
-            if links:
-                return links
+            # The selection is known exactly; never look outside it.
+            return _Selection(collect_links(replied.message, replied.entities, span), _SRC_RANGE)
 
-        # The quote could not be located as a contiguous stretch — which
-        # is the normal case on real messages, because clients rewrite
-        # whitespace and the server drops quote_entities. Fall back to
-        # matching by what the quote SAYS: an entity whose visible text
-        # (e.g. "Chapter 557") is named by a quoted line belongs to the
-        # selection.
-        #
-        # This still never widens to the whole message: an entity that
-        # the quote does not name is not started.
-        self._log_debug(
-            "Quote not locatable as a range; matching entities by their text.",
-        )
-        return find_bot_links_by_labels(replied.message, replied.entities, quote_text)
+        self._log_debug("Quote not locatable as a range; matching line by line.")
+        links, ambiguous = links_from_lines(quote_text, replied.message, replied.entities)
+        return _Selection(links, _SRC_RANGE, ambiguous)
 
-    # ── The start loop ─────────────────────────────────────────────────────
-
-    async def _run_starts(self, event, bot_links: list[BotLink], source: str) -> None:
-        """Start every bot in order, reporting as we go."""
-        total = len(bot_links)
-        source_label = {
-            _SRC_QUOTE: "بخش Quote‌شده",
-            _SRC_QUOTE_ORIGIN: "بخش Quote‌شده (از روی پیام اصلی)",
-            _SRC_FULL: "کل پیام Reply‌شده",
-        }[source]
-        await self._safe_edit(
-            event,
-            f"🚀 شروع {total} لینک از {source_label}…\n"
-            f"فاصلهٔ بین هر استارت: `{self.delay:g}` ثانیه",
-        )
-
-        answered: list[str] = []
-        silent: list[str] = []
-        failed: list[str] = []
-
-        for index, bot_link in enumerate(bot_links, 1):
-            label = f"`@{bot_link.username}`"
-            await self._safe_edit(
-                event,
-                f"🚀 شروع {total} لینک…\n"
-                f"**({index}/{total})** در حال استارت {label}…",
-            )
-
-            outcome, error = await self._start_one(event.client, bot_link)
-            if outcome == _ANSWERED:
-                answered.append(bot_link.username)
-            elif outcome == _SILENT:
-                silent.append(bot_link.username)
-            else:
-                failed.append(f"{bot_link.username} ({error})")
-
-            # Pause before the next bot, but not after the last one.
-            if index < total and self.delay > 0:
-                await asyncio.sleep(self.delay)
-
-        await self._report(event, answered, silent, failed, total)
-
-    async def _start_one(self, client: TelegramClient, bot_link: BotLink) -> tuple[str, str]:
+    async def _fetch_replied(self, event, reply_to):
         """
-        Send the start command to one bot.
+        Fetch the replied-to message from the chat it actually lives in.
 
-        Returns ``(outcome, error)`` — one of :data:`_ANSWERED`,
-        :data:`_SILENT`, or :data:`_FAILED`.
+        When the header names another peer, only that peer is asked: message
+        ids repeat between chats, so looking the id up locally could return
+        an unrelated message.
         """
+        peer = getattr(reply_to, "reply_to_peer_id", None)
         try:
-            entity = await client.get_entity(bot_link.username)
+            if peer is None:
+                return await event.get_reply_message()
+            msg_id = getattr(reply_to, "reply_to_msg_id", None)
+            if msg_id is None:
+                return None
+            return await event.client.get_messages(peer, ids=msg_id)
+        except Exception as exc:
+            self._log_warning("Could not fetch the replied message: %s", exc)
+            return None
+
+    # ── The start loop ────────────────────────────────────────────────────
+
+    async def _run_starts(self, event, selection: _Selection) -> None:
+        links = selection.links
+        total = len(links)
+        done: list[tuple[BotLink, str, str]] = []
+        note = ""
+        head = f"🚀 شروع {total} لینک از {_SOURCE_LABELS[selection.source]}"
+        if selection.ambiguous:
+            head += f"\n⚠️ {selection.ambiguous} عنوانِ مبهم نادیده گرفته شد."
+
+        try:
+            for index, link in enumerate(links, 1):
+                await self._safe_edit(
+                    event, f"{head}\n**({index}/{total})** در حال استارت {_describe(link)}…",
+                )
+                done.append((link, *await self._start_one(event.client, link)))
+                if index < total:
+                    await asyncio.sleep(self.delay)
+        except _FloodAbort as flood:
+            note = f"⛔ توقف: تلگرام {flood.seconds} ثانیه محدودیت (FloodWait) اعمال کرد."
+        except asyncio.CancelledError:
+            await self._report(event, done, total, "⛔ اجرا متوقف شد (ماژول غیرفعال یا بارگذاری مجدد شد).")
+            raise
+
+        if selection.ambiguous:
+            note += f"\n⚠️ {selection.ambiguous} عنوانِ مبهم نادیده گرفته شد."
+        await self._report(event, done, total, note.strip())
+
+    async def _with_flood_retry(self, request):
+        """Await ``request()``, sitting out short flood waits."""
+        for attempt in range(FLOOD_RETRIES + 1):
+            try:
+                return await request()
+            except FLOOD_ERRORS as exc:
+                wait = flood_seconds(exc)
+                if wait > MAX_FLOOD_WAIT or attempt == FLOOD_RETRIES:
+                    raise _FloodAbort(wait) from exc
+                self._log_warning("FloodWait %ds — waiting.", wait)
+                await asyncio.sleep(wait + 1)
+
+    async def _start_one(self, client: TelegramClient, link: BotLink) -> tuple[str, str]:
+        """Send the start command to one bot; return ``(outcome, error)``."""
+        try:
+            entity = await self._with_flood_retry(lambda: client.get_entity(link.username))
+        except _FloodAbort:
+            raise
         except Exception as exc:
             return _FAILED, f"resolve failed: {exc}"
 
-        # A bare "t.me/name" is ambiguous until resolved: it may be a bot,
-        # a user, or a CHANNEL. Only a bot can be started. Sending
-        # "/start" into a channel would post that text into a channel the
-        # account owns or administers — a real, visible side effect, and
-        # not something a link in a message should ever cause.
-        from telethon.tl.types import Channel as ChannelEntity
-
-        if isinstance(entity, ChannelEntity) and entity.broadcast:
-            return _FAILED, "not a bot (channel)"
-        if not getattr(entity, "bot", False) and not getattr(entity, "username", None):
-            # A user account with no username at all — nothing to start.
+        # A t.me/name link may be a person, a group or a channel. Sending
+        # "/start" to any of those would be a visible, unwanted message.
+        if not (isinstance(entity, User) and entity.bot):
             return _FAILED, "not a bot"
 
-        # Register the answer slot BEFORE sending, so a fast bot cannot
-        # reply in the gap between "sent" and "listening" and be missed.
-        loop = asyncio.get_running_loop()
-        future: asyncio.Future = loop.create_future()
-        self._pending[entity.id] = future
-
+        # Listen BEFORE sending, so a fast answer cannot be missed.
+        queue: asyncio.Queue = asyncio.Queue()
+        self._waiting = (entity.id, queue)
         try:
-            # The payload must arrive EXACTLY as it was in the link, so
-            # the default markdown parsing is turned off.
             try:
-                await client.send_message(entity, bot_link.command, parse_mode=None)
-            except FLOOD_ERRORS as exc:
-                wait = flood_seconds(exc)
-                self._log_warning(
-                    "[Account%d] FloodWait %ds while starting @%s.",
-                    self.cfg.index, wait, bot_link.username,
+                # parse_mode=None keeps the payload exactly as written.
+                sent = await self._with_flood_retry(
+                    lambda: client.send_message(entity, link.command, parse_mode=None)
                 )
-                return _FAILED, f"flood wait: {wait}s"
+            except _FloodAbort:
+                raise
             except Exception as exc:
                 return _FAILED, str(exc)
 
-            try:
-                await asyncio.wait_for(future, timeout=self.timeout)
-            except TimeoutError:
-                return _SILENT, "no answer"
-            return _ANSWERED, ""
+            replies = await self._wait_replies(queue, sent.id)
         finally:
-            # Drop the slot whether we answered, timed out, or failed —
-            # otherwise a later message from the same bot could resolve a
-            # future nobody is waiting on any more.
-            if self._pending.get(entity.id) is future:
-                del self._pending[entity.id]
+            self._waiting = None
 
-    # ── Answer detection ──────────────────────────────────────────────────
+        if not replies:
+            return _SILENT, ""
+        return (_GATED if _is_join_request(replies) else _ANSWERED), ""
+
+    async def _wait_replies(self, queue: asyncio.Queue, sent_id: int) -> list:
+        """
+        Collect the bot's messages newer than ours, until it goes quiet.
+
+        Older ids are late answers to an earlier start and are ignored.
+        ``self.timeout`` caps the whole wait.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.timeout
+        replies: list = []
+        while (remaining := deadline - loop.time()) > 0:
+            wait = min(self.quiet, remaining) if replies else remaining
+            try:
+                message = await asyncio.wait_for(queue.get(), wait)
+            except TimeoutError:
+                break
+            if message.id > sent_id:
+                replies.append(message)
+        return replies
 
     async def _on_bot_message(self, event) -> None:
-        """
-        Wake whoever is waiting for this bot.
-
-        A bot answering our ``/start`` sends a message; this handler
-        turns that into the future's result. Doing it this way — rather
-        than polling ``iter_messages`` in a loop — means a start costs
-        one API call instead of one every half second, and the answer is
-        noticed the instant it arrives.
-        """
-        # The cheap check first: with no run in progress this fires on
-        # every incoming message on the account, and must cost nothing.
-        if not self._pending:
+        # Fires for every incoming message, so the idle case must cost nothing.
+        if self._waiting is None:
             return
-
-        sender_id = getattr(event, "sender_id", None)
-        if sender_id is None:
-            return
-
-        future = self._pending.get(sender_id)
-        if future is not None and not future.done():
-            future.set_result(event)
+        bot_id, queue = self._waiting
+        if event.sender_id == bot_id and event.is_private:
+            queue.put_nowait(event.message)
 
     # ── Reporting ─────────────────────────────────────────────────────────
 
     async def _report(
-        self,
-        event,
-        answered: list[str],
-        silent: list[str],
-        failed: list[str],
-        total: int,
+        self, event, done: list[tuple[BotLink, str, str]], total: int, note: str = "",
     ) -> None:
-        """Write the final report on the command message."""
-        lines = ["**📋 نتیجهٔ استارت لینک‌ها**\n"]
+        lines = ["**📋 نتیجهٔ استارت لینک‌ها**"]
+        if note:
+            lines.append(note)
 
-        if answered:
-            lines.append(f"✅ پاسخ گرفت ({len(answered)}):")
-            lines.extend(f"  • `@{name}`" for name in answered)
-        else:
-            lines.append("✅ پاسخ گرفت: هیچ")
+        counts = {}
+        for outcome, title in (
+            (_ANSWERED, "✅ پاسخ گرفت"),
+            (_GATED, "🔒 نیاز به بررسی (احتمالاً عضویت اجباری)"),
+            (_SILENT, "⚠️ ارسال شد، پاسخی نیامد"),
+            (_FAILED, "❌ ناموفق"),
+        ):
+            items = [(link, error) for link, result, error in done if result == outcome]
+            counts[outcome] = len(items)
+            if not items:
+                continue
+            lines.append(f"\n{title} ({len(items)}):")
+            for link, error in items:
+                reason = f" — {' '.join(error.split())[:120]}" if error else ""
+                lines.append(f"  • {_describe(link)}{reason}")
 
-        if silent:
-            lines.append(f"\n⚠️ ارسال شد، پاسخی نیامد ({len(silent)}):")
-            lines.extend(f"  • `@{name}`" for name in silent)
-
-        if failed:
-            lines.append(f"\n❌ ناموفق ({len(failed)}):")
-            lines.extend(f"  • {item}" for item in failed)
-
-        if not silent and not failed:
-            lines.append("\n⚠️ ارسال شد، پاسخی نیامد: هیچ")
-            lines.append("❌ ناموفق: هیچ")
-
-        sent = len(answered) + len(silent)
+        sent = len(done) - counts[_FAILED]
         lines.append(f"\nمجموع: `{sent}` از `{total}` لینک ارسال شد")
+        if len(done) < total:
+            lines.append(f"انجام‌نشده: `{total - len(done)}`")
 
-        await self._safe_edit(event, "\n".join(lines))
+        first, *rest = _chunks(lines)
+        await self._safe_edit(event, first)
+        for chunk in rest:
+            try:
+                await event.respond(chunk)
+            except Exception as exc:
+                self._log_warning("Could not send the rest of the report: %s", exc)
+                break
+
         self._log_info(
-            "[Account%d] BotLinkStarter finished: %d/%d answered, %d silent, %d failed.",
-            self.cfg.index, len(answered), total, len(silent), len(failed),
+            "BotLinkStarter finished: %d/%d answered, %d gated, %d silent, %d failed.",
+            counts[_ANSWERED], total, counts[_GATED], counts[_SILENT], counts[_FAILED],
         )
