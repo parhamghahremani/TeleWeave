@@ -15,13 +15,14 @@ from typing import TYPE_CHECKING
 
 from telethon import errors
 from telethon.tl.functions.messages import UpdateDialogFilterRequest
-from telethon.tl.types import DialogFilter, InputPeerSelf
+from telethon.tl.types import DialogFilter, InputPeerSelf, User
 
 from Userbot.core.logging_setup import get_logger
 from Userbot.helpers.utils import flood_seconds as _flood_seconds
 from Userbot.helpers.utils import leave_dialog
 from Userbot.modules.packages.join_left.const import (
     _FLOOD_PAD,
+    _JOINED_FOLDER_NAME,
     _LEFT_INTER_DELAY,
     _LEFT_MAX_FW_RETRIES,
 )
@@ -32,7 +33,7 @@ from Userbot.modules.packages.join_left.folders import (
     _get_folders,
     _invalidate_folder_cache,
     _peer_id,
-    _sweep_legacy_exclusions,
+    _remove_left_from_folders,
 )
 
 if TYPE_CHECKING:
@@ -48,33 +49,29 @@ async def _leave_and_reset_joined_folder(
     client: TelegramClient,
     account_index: int,
     cache: dict[int, tuple[float, list[DialogFilter]]],
-) -> tuple[int, int]:
+) -> tuple[int, int, list[int]]:
     """
-    I1: Leave all chats from ALL joined* folders (joined, joined2, joined3, …),
-    delete ALL joined* folders, then recreate only the base 'joined' folder.
+    Leave the groups and channels of every joined* folder, delete the folders
+    that were fully handled and make sure the base 'joined' folder exists.
 
-    v3.2.0: the per-chat exclusion cleanup is gone with the exclusion system; what
-    remains is the scoped legacy sweep for the chats just left (see
-    _sweep_legacy_exclusions). Failures to delete a folder are logged at WARNING.
-    Req 5: Uses paced loop (_LEFT_INTER_DELAY) instead of a tight loop.
+    A folder with a chat that could not be left is kept, holding that chat,
+    so it stays visible and can be retried. Private chats are never deleted.
 
-    Returns (left_count, failed_count).
+    Returns (left_count, failed_count, ids_of_left_chats).
     """
     folders    = await _get_folders(client, cache)
     all_joined = _find_all_joined_folders(folders)
 
-    left_count   = 0
     failed_count = 0
+    left_ids: list[int] = []
     left_entities: list = []
 
     for folder in all_joined:
-        peers_to_leave = [
-            p for p in (folder.include_peers or [])
-            if not isinstance(p, InputPeerSelf)
-        ]
+        peers = [p for p in (folder.include_peers or []) if not isinstance(p, InputPeerSelf)]
         folder_label = _folder_title(folder)
+        folder_failed = False
 
-        for idx, peer in enumerate(peers_to_leave):
+        for idx, peer in enumerate(peers):
             pid = _peer_id(peer)
             if not pid:
                 continue
@@ -83,32 +80,29 @@ async def _leave_and_reset_joined_folder(
             while True:
                 try:
                     entity = await client.get_entity(peer)
+                    if isinstance(entity, User):
+                        break  # a private chat has no membership to leave
                     await leave_dialog(client, entity)
-                    left_count += 1
+                    left_ids.append(pid)
                     left_entities.append(entity)
                     break
                 except errors.UserNotParticipantError:
-                    left_count += 1  # already left — still counts as handled
-                    left_entities.append(peer)  # its legacy exclusions still need sweeping
+                    left_ids.append(pid)  # already left
+                    left_entities.append(peer)
                     break
                 except errors.FloodError as exc:
                     fw_retries += 1
                     if fw_retries > _LEFT_MAX_FW_RETRIES:
+                        folder_failed = True
                         failed_count += 1
                         log.warning(
                             "[Account%d] Folder reset: FloodWait retry cap on peer id=%d "
-                            "in '%s' — skipping.",
-                            account_index, pid, folder_label,
+                            "in '%s' — kept.", account_index, pid, folder_label,
                         )
                         break
-                    log.debug(
-                        "[Account%d] Folder reset: FloodWait %ds on peer id=%d "
-                        "in '%s' (retry %d/%d).",
-                        account_index, _flood_seconds(exc), pid, folder_label,
-                        fw_retries, _LEFT_MAX_FW_RETRIES,
-                    )
                     await asyncio.sleep(_flood_seconds(exc) + _FLOOD_PAD)
                 except Exception as exc:
+                    folder_failed = True
                     failed_count += 1
                     log.warning(
                         "[Account%d] Folder reset: could not leave peer id=%d in '%s': %s: %s",
@@ -116,13 +110,13 @@ async def _leave_and_reset_joined_folder(
                     )
                     break
 
-            # Req 5: inter-leave pacing
-            if idx < len(peers_to_leave) - 1:
+            if idx < len(peers) - 1:
                 await asyncio.sleep(_LEFT_INTER_DELAY)
 
-        # Delete this folder (no filter= argument = delete operation)
+        if folder_failed:
+            continue
         try:
-            await client(UpdateDialogFilterRequest(id=folder.id))
+            await client(UpdateDialogFilterRequest(id=folder.id))  # no filter = delete
         except Exception as exc:
             log.warning(
                 "[Account%d] Could not delete folder '%s': %s: %s",
@@ -130,18 +124,10 @@ async def _leave_and_reset_joined_folder(
             )
         _invalidate_folder_cache(client, cache)
 
-    # v3.2.0: scoped legacy sweep for everything we left (never raises)
-    if left_entities:
-        try:
-            await _sweep_legacy_exclusions(client, left_entities, account_index, cache)
-        except Exception as exc:
-            log.warning(
-                "[Account%d] Legacy-exclusion sweep after folder reset failed: %s: %s",
-                account_index, type(exc).__name__, exc,
-            )
+    # Removes the left chats from kept folders and sweeps legacy exclusions.
+    await _remove_left_from_folders(client, left_entities, account_index, cache)
 
-    # Recreate only the base 'joined' folder
-    await _create_joined_folder(client, account_index, cache, number=1)
-    return left_count, failed_count
-
-
+    remaining = _find_all_joined_folders(await _get_folders(client, cache))
+    if not any(_folder_title(f).strip().lower() == _JOINED_FOLDER_NAME for f in remaining):
+        await _create_joined_folder(client, account_index, cache, number=1)
+    return len(left_ids), failed_count, left_ids

@@ -15,14 +15,16 @@ Layout
 ``entities.py``   pulling chat identifiers out of free-form text
 ``folders.py``    the joined* folders and the exclude_archived protection
 ``post_join.py``  mute + archive right after a join
+``joining.py``    joining one chat, per identifier kind
+``pacing.py``     delays, FloodWait slow-down and `human` cooldowns
 ``leave.py``      leaving everything and resetting the folders
 ``handlers.py``   the JoinLeft class — dispatch and the join/left flows
 ``info.py``       help texts and metadata (data only, no imports)
 
 Why the split
 -------------
-``handlers.py`` is the only stateful file; every other module in the
-package is a set of free functions over plain arguments. That means
+``handlers.py`` holds the module state; the other files are functions over
+plain arguments (``pacing.Pacer`` keeps state for one batch only). That means
 the interesting pieces — folder handling, post-join actions, entity
 extraction — can be read (and reasoned about) without walking through
 the whole command flow, and a change to one of them cannot
@@ -46,18 +48,6 @@ from __future__ import annotations
 
 from Userbot.core.context import ModuleContext
 from Userbot.modules._infra.base import Module
-from Userbot.modules.packages.join_left.entities import (
-    _extract_invite_hash,
-    extract_telegram_entities,
-)
-from Userbot.modules.packages.join_left.folders import (
-    _add_single_peer_to_joined_folder,
-    _create_joined_folder,
-    _find_all_joined_folders,
-    _remove_left_from_folders,
-    _write_folder_with_retry,
-    ensure_exclude_archived,
-)
 from Userbot.modules.packages.join_left.handlers import JoinLeft
 from Userbot.modules.packages.join_left.info import (
     category,
@@ -65,18 +55,6 @@ from Userbot.modules.packages.join_left.info import (
     help_extra,
     help_text,
     name,
-)
-from Userbot.modules.packages.join_left.leave import (
-    _leave_and_reset_joined_folder,
-)
-from Userbot.modules.packages.join_left.post_join import (
-    _archive_chat,
-    _call_with_flood_retry,
-    _mute_chat,
-)
-from Userbot.modules.packages.join_left.types import (
-    EnsureResult,
-    PostJoinResult,
 )
 
 # Copy the metadata onto the class. `help_handler.py` and `core/loader.py`
@@ -103,22 +81,4 @@ __all__ = [
     "desc",
     "help_text",
     "help_extra",
-    # Result records
-    "PostJoinResult",
-    "EnsureResult",
-    # Entity extraction
-    "extract_telegram_entities",
-    "_extract_invite_hash",
-    # Folder management
-    "_add_single_peer_to_joined_folder",
-    "_create_joined_folder",
-    "_find_all_joined_folders",
-    "_leave_and_reset_joined_folder",
-    "_remove_left_from_folders",
-    "_write_folder_with_retry",
-    "ensure_exclude_archived",
-    # Post-join actions
-    "_archive_chat",
-    "_call_with_flood_retry",
-    "_mute_chat",
 ]

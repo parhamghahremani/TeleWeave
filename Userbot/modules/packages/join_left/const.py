@@ -19,6 +19,9 @@ _FOLDER_CACHE_TTL      = 30.0   # seconds
 _EDIT_THROTTLE         = 2.5    # seconds between message edits to avoid FloodWait
 _AUTO_DELETE_DELAY     = 5.0    # seconds before auto-deleting command output
 _LIST_CHUNK_SIZE       = 3500   # I6: max chars per list message
+_REPORT_DELETE_DELAY   = 60.0   # seconds before join / left / list reports are removed
+_MAX_JOIN_DELAY        = 3600.0  # seconds: largest accepted `join delay`
+_TRACKING_VERSION      = 2      # bump when joined_chats timestamps must be restarted
 
 # ── Anti-FloodWait constants ──────────────────────────────────────────────────
 

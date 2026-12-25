@@ -86,28 +86,20 @@ async def _fetch_all_filters(client: TelegramClient) -> list:
     messages.DialogFilters wrapper (current layers; has .filters and
     .tags_enabled) and a bare list (older Telethon).
     """
-    # B-JL-03 (fix): Retry with backoff on FloodWait instead of returning empty.
-    # Returning [] corrupts the cache and causes duplicate folder creation.
-    last_exc = None
-    for attempt in range(_MAX_FLOODWAIT_RETRIES):
+    # Never returns an empty list on failure: callers would read that as
+    # "no folders" and create duplicates. The last FloodWait propagates.
+    for attempt in range(1, _MAX_FLOODWAIT_RETRIES + 1):
         try:
             result = await client(GetDialogFiltersRequest())
-            # Extract filters from messages.DialogFilters wrapper (current Telethon)
-            # or return as-is if it's already a list (older Telethon).
-            filters = getattr(result, "filters", result)
-            return list(filters or [])
+            break
         except errors.FloodError as exc:
-            seconds = _flood_seconds(exc)
-            last_exc = exc
-            if attempt + 1 < _MAX_FLOODWAIT_RETRIES:
-                await asyncio.sleep(seconds + _FLOOD_PAD)
-            else:
-                log.warning(
-                    "_fetch_all_filters: FloodWait retry cap (%d) exceeded after %ds — returning empty.",
-                    _MAX_FLOODWAIT_RETRIES, seconds,
-                )
-                return []
-    return []  # Should never reach here, but satisfies type checker
+            if attempt == _MAX_FLOODWAIT_RETRIES:
+                log.warning("_fetch_all_filters: FloodWait retry cap reached.")
+                raise
+            await asyncio.sleep(_flood_seconds(exc) + _FLOOD_PAD)
+    # messages.DialogFilters wrapper, or a bare list on older Telethon.
+    filters = getattr(result, "filters", result)
+    return list(filters or [])
 
 
 async def _get_folders(
@@ -301,7 +293,7 @@ async def _create_joined_folder(
     cache: dict[int, tuple[float, list[DialogFilter]]],
     number: int = 1,
     extra_peers: list | None = None,
-) -> DialogFilter:
+) -> int | None:
     """
     I1: Create a joined folder with the given ordinal number.
     number=1 → title "joined"  (base folder)
@@ -309,8 +301,8 @@ async def _create_joined_folder(
     number=3 → title "joined3"
     etc.
     """
-    folders      = await _get_folders(client, cache)
-    existing_ids = {f.id for f in folders}
+    # Every filter kind: a shared folder's id must not be overwritten.
+    existing_ids = {getattr(f, "id", None) for f in await _fetch_all_filters(client)}
 
     # Find a free filter ID (Req 1 fix: start from 2, skip any already-used IDs)
     new_id = 2
@@ -367,8 +359,7 @@ async def _create_joined_folder(
                     account_index, _MAX_FLOODWAIT_RETRIES, seconds,
                 )
                 return None
-    return None  # Should never reach here, but satisfies type checker
-    return new_folder
+    return None
 
 
 async def _collect_peer_ids(client: TelegramClient, entities: list) -> set[int]:
@@ -489,8 +480,10 @@ async def _add_single_peer_to_joined_folder(
 
             if not all_joined:
                 # No joined* folder exists — create base folder with this peer
-                await _create_joined_folder(client, account_index, cache, number=1, extra_peers=[ip])
-                return True
+                created = await _create_joined_folder(
+                    client, account_index, cache, number=1, extra_peers=[ip]
+                )
+                return created is not None
 
             # Check if peer is already in ANY joined* folder. Safe to trust since
             # v3.2.0: the cache only ever holds state Telegram has accepted.
@@ -505,9 +498,10 @@ async def _add_single_peer_to_joined_folder(
             if active is None:
                 # All joined* folders are at capacity — create the next one
                 next_num = _get_next_joined_folder_number(all_joined)
-                await _create_joined_folder(
+                if await _create_joined_folder(
                     client, account_index, cache, number=next_num, extra_peers=[ip]
-                )
+                ) is None:
+                    return False
                 log.debug(
                     "[Account%d] All joined* folders full — created '%s' for peer id=%d.",
                     account_index, _joined_folder_title(next_num), pid,

@@ -35,26 +35,33 @@ import re
 #: button produces in some clients) are recognised, and `t.me/c/<id>/<msg>`
 #: is recognised as a private-channel link instead of falling through to
 #: the generic numeric-id pass.
-_TG_HOST = r'(?:www\.)?(?:t\.me|telegram\.me|telegram\.org)'
+_TG_HOST = r'(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)'
+#: A link must start here: not inside a longer domain, path or e-mail address.
+_START = r'(?<![A-Za-z0-9_./@-])'
 _SCHEME = r'(?:https?://)?'
 
 #: The combined alternation. Group names:
-#:   ``priv``   — t.me/c/<channel id>/<message id>   (private channel)
+#:   ``priv``   — t.me/c/<channel id>[/<message id>]  (private channel)
 #:   ``invite`` — t.me/+<hash> or t.me/joinchat/<hash>
-#:   ``user``   — @<name> or t.me/<name>
-#:   ``num``    — a bare 9-14 digit id
+#:   ``user``   — @<name>, t.me/<name> or a message link t.me/<name>/<id>
+#:   ``num``    — a bare 9-14 digit id (optionally -100 prefixed)
 _ENTITY_RE = re.compile(
-    r'(?P<priv>' + _SCHEME + _TG_HOST + r'/c/(?P<priv_id>\d{10,15})/\d+)'
-    r'|(?P<invite>' + _SCHEME + _TG_HOST + r'/(?:joinchat/|\+)(?P<invite_hash>[a-zA-Z0-9_-]{10,64}))'
-    r'|(?P<user>@(?P<user_at>[a-zA-Z0-9_]{5,32})(?![a-zA-Z0-9_/])'
-    r'|' + _SCHEME + _TG_HOST + r'/(?P<user_path>[a-zA-Z0-9_]{5,32})(?![a-zA-Z0-9_/]))'
-    r'|(?P<num>\b\d{9,14}\b)',
+    r'(?P<priv>' + _START + _SCHEME + _TG_HOST + r'/c/(?P<priv_id>\d{5,15})(?:/\d+)*)'
+    r'|(?P<invite>' + _START + _SCHEME + _TG_HOST
+    + r'/(?:joinchat/|\+)(?P<invite_hash>[a-zA-Z0-9_-]{10,64}))'
+    r'|(?P<user>(?<![A-Za-z0-9_.+-])@(?P<user_at>[a-zA-Z0-9_]{5,32})(?![a-zA-Z0-9_/])'
+    r'|' + _START + _SCHEME + _TG_HOST + r'/(?P<user_path>[a-zA-Z0-9_]{5,32})(?![a-zA-Z0-9_])'
+    r'(?:/\d+){0,2}(?!/?[a-zA-Z0-9_]))'
+    # A leading "+" or "0" means a phone number, not a chat id.
+    r'|(?<![A-Za-z0-9_+./=-])(?P<num>(?:-100)?[1-9]\d{8,13})(?![A-Za-z0-9_-])(?!\.\d)',
     re.IGNORECASE,
 )
 
 #: Usernames that are really t.me *paths*, not usernames.
 _RESERVED_PATH_NAMES: frozenset[str] = frozenset({
-    'joinchat', 'c', 'proxy', 's', 'addstickers',
+    'joinchat', 'c', 'proxy', 's', 'share', 'socks', 'addstickers', 'addemoji',
+    'addlist', 'addtheme', 'invoice', 'login', 'setlanguage', 'boost',
+    'contact', 'confirmphone',
 })
 
 
@@ -118,7 +125,11 @@ def extract_telegram_entities(text: str | None) -> list[tuple[str, str | int]]:
             # Bare numeric id. A t.me/c/<id>/<msg> link is matched by the
             # "priv" branch above, so the same id is never emitted twice
             # (v3.0.9 fix).
-            _add('numeric_id', int(m.group('num')))
+            number = m.group('num')
+            if number.startswith('-100'):
+                _add('channel_id', int(number[4:]))
+            else:
+                _add('numeric_id', int(number))
 
     return entities
 
@@ -128,3 +139,21 @@ def _extract_invite_hash(identifier: str) -> str | None:
     return m.group(1) if m else None
 
 
+def is_command(text: str) -> bool:
+    """
+    True when *text* is a join_left command and not an ordinary sentence
+    that merely starts with one of its words.
+    """
+    parts = text.split()
+    if not parts:
+        return False
+    command, args = parts[0].lower(), parts[1:]
+    if command in ("folder", "list"):
+        return not args
+    if command == "autoleave":
+        return len(args) <= 1
+    if command == "join" and len(args) == 2 and args[0].lower() in ("delay", "mode"):
+        return True
+    if command in ("join", "left"):
+        return all(extract_telegram_entities(arg) for arg in args)
+    return False

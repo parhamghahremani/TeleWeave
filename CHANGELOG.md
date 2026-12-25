@@ -177,6 +177,24 @@ Hardened the `whois` command:
 - **`FLOOD_ERRORS`** (whole flood family) re-raised so rate limits surface as "please wait N seconds" instead of being swallowed (H9).
 - **Linked chat** read from the same `GetFullChannelRequest` response (no extra request).
 
+### 🔧 Fixed — `Userbot/modules/packages/join_left/` (infra review pass on v3.2.16)
+
+Hardened the join/leave module:
+
+- **`join`/`left`/`folder` are actual commands now**: ordinary sentences (`join us tomorrow!`, `left the office`, `folder of photos`, `list of things`) are left alone via a new `is_command()` guard.
+- **Entity extraction tightened**: `telegram.dog` domain added; look-behind prevents matching inside longer domains/e-mails/phone numbers (`+98…`, `0912…`); reserved paths (`share`, `addlist`, `login`, …) skipped; `t.me/name/` and `-100…` ids recognized; private-channel links kept.
+- **`autoleave` doesn't immediately leave synced folder chats**: timestamps reset on upgrade (`tracking_version = 2`) so countdowns start fresh.
+- **`left` never deletes private chats**; reports no longer rewrite your message text to `.`.
+- **Folder creation failure reported honestly** (retry with backoff instead of silent `None`); shared-folder ids never reused; reset keeps folders whose leave failed, forgets only really-left chats.
+- **`InviteRequestSentError` is no longer an error** ("درخواست ارسال شد" reported as in-progress).
+- **Whole-batch stop** on any invalid/expired link or nonexistent username/numeric id (pre-validation before any join).
+- **Long reports split at ~3500 chars**; delete-delay raised 5s → 60s; successful `left` still auto-deleted immediately.
+- **One `join`/`left`/`folder` at a time** (`_op_lock`); second attempt gets "busy" instead of racing.
+- **Folder writes are copy-then-commit** (cache updated only after Telegram accepts); failed folder writes no longer counted as success.
+- **4-layer anti-FloodWait** extracted into `joining.py` (per-identifier join) and `pacing.py` (`Pacer`: delays, multiplier decay, `human` cooldowns).
+- `folders.py`, `leave.py`, `post_join.py`, `types.py` hardened accordingly.
+- **New files**: `joining.py` (JoinOutcome per identifier kind), `pacing.py` (Pacer).
+
 ### 🔧 Fixed — `Userbot/modules/packages/reaction_commands/` (infra review pass on v3.2.16)
 
 Hardened the reaction-to-command funnel:
